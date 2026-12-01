@@ -395,7 +395,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 2,
+            config_version: 3,
 
             // Appearance
             shape: IslandShape::Island,
@@ -450,7 +450,7 @@ impl Default for AppConfig {
             send_to_phone_enabled: true,
             send_to_phone_port: 47829,
             clipboard_history_enabled: true,
-            clipboard_max_items: 50,
+            clipboard_max_items: 100,
             downloads_watch_enabled: true,
             keep_awake_enabled: false,
 
@@ -519,6 +519,13 @@ impl AppConfig {
                 if cfg.config_version < 2 {
                     cfg.taskbar_reserve_space = true;
                     cfg.config_version = 2;
+                    migrated = true;
+                }
+                if cfg.config_version < 3 {
+                    if cfg.clipboard_max_items <= 50 {
+                        cfg.clipboard_max_items = 100;
+                    }
+                    cfg.config_version = 3;
                     migrated = true;
                 }
                 cfg.clamp();

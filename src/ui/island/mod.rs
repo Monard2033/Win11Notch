@@ -209,6 +209,7 @@ pub(super) struct LocalUiView<'a> {
     pub(super) tab_t: f32,
     pub(super) tab_pill_x: f32,
     pub(super) openness: f32,
+    pub(super) orbit_tooltip_t: f32,
 }
 
 pub(super) struct RenderSnapshot {
@@ -293,6 +294,9 @@ struct IslandInner {
     hover_close_timer: f32,
     tracking_mouse: bool,
     hover_pos: Option<(f32, f32)>,
+    orbit_hover_key: Option<String>,
+    orbit_hover_started: Option<Instant>,
+    orbit_tooltip_t: f32,
     dragging: Option<DragTarget>,
 
     // Hit regions rebuilt on every render
@@ -404,6 +408,9 @@ impl IslandWindow {
             hover_close_timer: 0.0,
             tracking_mouse: false,
             hover_pos: None,
+            orbit_hover_key: None,
+            orbit_hover_started: None,
+            orbit_tooltip_t: 0.0,
             dragging: None,
             hit_regions: Vec::with_capacity(64),
             sys_sub_tab: SysSubTab::Overview,
@@ -663,8 +670,8 @@ impl IslandInner {
                 let m = (12.0 * dpi_scale).round() as i32;
                 (m, m, m)
             } else {
-                let m = (4.0 * dpi_scale).round() as i32;
-                (m, m, m)
+                // Keep collapsed hover strictly inside the visible Notch/Island body
+                (0, (2.0 * dpi_scale).round() as i32, 0)
             };
             let left = self.win_x + self.body_local_x.round() as i32 - mx;
             let top = self.win_y + self.body_local_y.round() as i32 - my_top;
@@ -818,6 +825,52 @@ impl IslandInner {
             }
         }
 
+        // 40ms-debounced soft hover tooltip for orbiting Quick Access buttons
+        let hovered_orbit_key = if self.openness.value > 0.35 && cfg.orbit_buttons {
+            self.hover_pos.and_then(|(px, py)| {
+                self.hit_regions
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        r.contains(px, py)
+                            && (r.x + r.w <= self.body_local_x
+                                || r.x >= self.body_local_x + self.body_local_w
+                                || r.y >= self.body_local_y + self.body_local_h)
+                    })
+                    .map(|r| format!("{:?}", r.action))
+            })
+        } else {
+            None
+        };
+
+        if let Some(key) = hovered_orbit_key {
+            if self.orbit_hover_key.as_deref() != Some(key.as_str()) {
+                self.orbit_hover_key = Some(key);
+                self.orbit_hover_started = Some(Instant::now());
+                self.orbit_tooltip_t = 0.0;
+                self.local_dirty = true;
+            } else if let Some(started) = self.orbit_hover_started {
+                if started.elapsed() >= std::time::Duration::from_millis(40)
+                    && self.orbit_tooltip_t < 1.0
+                {
+                    self.orbit_tooltip_t = if cfg.reduce_motion {
+                        1.0
+                    } else {
+                        (self.orbit_tooltip_t + dt / 0.09).min(1.0)
+                    };
+                    self.local_dirty = true;
+                }
+            }
+        } else if self.orbit_hover_key.is_some()
+            || self.orbit_hover_started.is_some()
+            || self.orbit_tooltip_t > 0.0
+        {
+            self.orbit_hover_key = None;
+            self.orbit_hover_started = None;
+            self.orbit_tooltip_t = 0.0;
+            self.local_dirty = true;
+        }
+
         if springs_moving || dirty_island || self.local_dirty || !self.visible {
             self.render_now();
         }
@@ -909,7 +962,8 @@ impl IslandInner {
         let animating = !self.openness.is_settled()
             || !self.cur_w.is_settled()
             || !self.cur_h.is_settled();
-        let is_animating_perf = animating || self.tab_t < 1.0;
+        let is_animating_perf =
+            animating || self.tab_t < 1.0 || (self.orbit_tooltip_t > 0.0 && self.orbit_tooltip_t < 1.0);
 
         let snap: Rc<RenderSnapshot> = {
             let Ok(mut state_guard) = self.state.lock() else {
@@ -970,7 +1024,7 @@ impl IslandInner {
         } else {
             0.0
         };
-        let pad_x = (14.0 + 44.0 * orbit_t) * dpi_scale;
+        let pad_x = (14.0 + 44.0 * orbit_t + 42.0 * orbit_t) * dpi_scale;
         let pad_top = if stealth_hidden {
             0.0
         } else {
@@ -979,7 +1033,7 @@ impl IslandInner {
                 IslandShape::Island => 8.0 * dpi_scale,
             }
         };
-        let pad_bottom = (16.0 + 40.0 * orbit_t) * dpi_scale;
+        let pad_bottom = (16.0 + 40.0 * orbit_t + 24.0 * orbit_t) * dpi_scale;
 
         let body_w = self.cur_w.value.max(40.0);
         let body_h = self.cur_h.value.max(6.0);
@@ -1034,6 +1088,7 @@ impl IslandInner {
             tab_t: self.tab_t,
             tab_pill_x: self.tab_pill_x.pos,
             openness,
+            orbit_tooltip_t: self.orbit_tooltip_t,
         };
 
         let frame_now = if is_animating_perf {
@@ -1636,7 +1691,7 @@ impl IslandInner {
                     .ok()
                     .and_then(|s| s.clipboard.get(idx).cloned());
                 if let Some(it) = item {
-                    let _ = clipboard::set_clipboard_text(&it.text);
+                    let _ = crate::services::clipboard::copy_clipboard_item(&it);
                     notifications::push_toast(
                         &self.state,
                         "Copied",

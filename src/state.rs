@@ -201,6 +201,9 @@ pub struct ClipboardItem {
     pub pinned: bool,
     pub color_hex: Option<String>,
     pub is_file_list: bool,
+    pub image_thumb_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub image_png: Option<Vec<u8>>,
+    pub image_dims: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -750,7 +753,11 @@ impl SharedState {
         if trimmed.is_empty() {
             return;
         }
-        if let Some(existing_idx) = self.clipboard.iter().position(|c| c.text == text) {
+        if let Some(existing_idx) = self
+            .clipboard
+            .iter()
+            .position(|c| c.image_png.is_none() && c.text == text)
+        {
             if existing_idx == 0 {
                 return;
             }
@@ -782,9 +789,65 @@ impl SharedState {
                 pinned: false,
                 color_hex,
                 is_file_list,
+                image_thumb_rgba: None,
+                image_png: None,
+                image_dims: None,
             },
         );
 
+        self.trim_clipboard();
+        self.dirty_island = true;
+    }
+
+    /// Add a newly copied clipboard image entry with PNG deduplication.
+    pub fn add_clipboard_image(
+        &mut self,
+        dims: (u32, u32),
+        thumb_rgba: (u32, u32, Vec<u8>),
+        png_bytes: Vec<u8>,
+    ) {
+        if dims.0 == 0 || dims.1 == 0 || png_bytes.is_empty() {
+            return;
+        }
+        if let Some(existing_idx) = self
+            .clipboard
+            .iter()
+            .position(|c| c.image_png.as_deref() == Some(png_bytes.as_slice()))
+        {
+            if existing_idx == 0 {
+                return;
+            }
+            let item = self.clipboard.remove(existing_idx);
+            self.clipboard.insert(0, item);
+            self.dirty_island = true;
+            return;
+        }
+
+        let id = self.next_uid();
+        let timestamp = Local::now().format("%H:%M").to_string();
+        let preview = format!("Image · {}×{}", dims.0, dims.1);
+
+        self.clipboard.insert(
+            0,
+            ClipboardItem {
+                id,
+                text: String::new(),
+                preview,
+                timestamp,
+                pinned: false,
+                color_hex: None,
+                is_file_list: false,
+                image_thumb_rgba: Some(thumb_rgba),
+                image_png: Some(png_bytes),
+                image_dims: Some(dims),
+            },
+        );
+
+        self.trim_clipboard();
+        self.dirty_island = true;
+    }
+
+    fn trim_clipboard(&mut self) {
         let max_items = self.config.clipboard_max_items.max(10);
         while self.clipboard.len() > max_items {
             if let Some(pos) = self.clipboard.iter().rposition(|c| !c.pinned) {
@@ -793,7 +856,6 @@ impl SharedState {
                 break;
             }
         }
-        self.dirty_island = true;
     }
 
     /// Add a file or folder path to the Files shelf.

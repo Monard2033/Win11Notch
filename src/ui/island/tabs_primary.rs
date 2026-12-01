@@ -1252,7 +1252,7 @@ pub(super) fn render_tab_clipboard(
 
     if state.clipboard.is_empty() {
         canvas.draw_text(
-            "Copy text or #HEX colors to build history",
+            "Copy text, images, or #HEX colors to build history",
             x,
             list_y,
             w,
@@ -1295,7 +1295,30 @@ pub(super) fn render_tab_clipboard(
         );
 
         let mut tx = x + 10.0 * scale;
-        if let Some(sw_col) = item.color_hex.as_deref().and_then(parse_hex_rgba) {
+        if let Some((iw, ih, ref rgba)) = item.image_thumb_rgba {
+            let max_th = (row_h - 8.0 * scale).max(16.0 * scale);
+            let max_tw = (max_th * 1.5).min(48.0 * scale);
+            let aspect = if ih > 0 { iw as f32 / ih as f32 } else { 1.0 };
+            let (tw, th) = if aspect >= max_tw / max_th {
+                (max_tw, (max_tw / aspect).max(10.0 * scale))
+            } else {
+                ((max_th * aspect).max(10.0 * scale), max_th)
+            };
+            let ty = ry + (row_h - th) * 0.5;
+            let r = 4.0 * scale;
+            canvas.draw_rgba_bitmap(rgba, iw, ih, tx, ty, tw, th, r);
+            canvas.stroke_rounded_rect(
+                tx,
+                ty,
+                tw,
+                th,
+                r,
+                r,
+                hairline,
+                Rgba::WHITE.with_alpha(0.18),
+            );
+            tx += tw + 8.0 * scale;
+        } else if let Some(sw_col) = item.color_hex.as_deref().and_then(parse_hex_rgba) {
             let sw = 14.0 * scale;
             let sy = ry + (row_h - sw) * 0.5;
             canvas.fill_rounded_rect(tx, sy, sw, sw, 4.0 * scale, 4.0 * scale, sw_col);
@@ -1324,8 +1347,13 @@ pub(super) fn render_tab_clipboard(
         }
 
         let preview_w = (x + w - 74.0 * scale - tx).max(40.0);
+        let label = if let Some((dw, dh)) = item.image_dims {
+            format!("Image · {dw}×{dh}")
+        } else {
+            item.preview.clone()
+        };
         canvas.draw_text(
-            &item.preview,
+            &label,
             tx,
             ry,
             preview_w,

@@ -152,6 +152,10 @@ struct TaskbarInner {
     win_y: i32,
     win_w: u32,
     win_h: u32,
+    bar_screen_x: i32,
+    bar_screen_y: i32,
+    bar_w_px: i32,
+    bar_h_px: i32,
     visible: bool,
 
     mouse_inside: bool,
@@ -255,6 +259,10 @@ impl TaskbarWindow {
             win_y: 0,
             win_w: initial_w,
             win_h: initial_h,
+            bar_screen_x: 0,
+            bar_screen_y: 0,
+            bar_w_px: initial_w as i32,
+            bar_h_px: initial_h as i32,
             visible: false,
             mouse_inside: false,
             hover_entered_at: None,
@@ -502,12 +510,12 @@ impl TaskbarWindow {
                             } else {
                                 0
                             };
-                        // Safe-zone: if the resting Notch/Island is always visible, reserve enough height
-                        // so neither the 35px Taskbar nor the resting Notch overlaps maximized window controls.
+                        // Safe-zone: reserve +5px padding below the 35px Taskbar / resting Notch
+                        // so browser tabs and window controls stay cleanly separated.
                         if cfg.island_enabled && !cfg.hidden_until_hover {
-                            base.max(40)
+                            base.max(40) + 5
                         } else {
-                            base
+                            base + 5
                         }
                     }
                     TaskbarPosition::Bottom => BOTTOM_BAR_H.ceil() as i32,
@@ -720,6 +728,10 @@ impl TaskbarInner {
         self.win_y = win_y;
         self.win_w = win_w;
         self.win_h = win_h;
+        self.bar_screen_x = win_x + bar_rect.x.round() as i32;
+        self.bar_screen_y = win_y + bar_rect.y.round() as i32;
+        self.bar_w_px = bar_rect.w.round() as i32;
+        self.bar_h_px = bar_rect.h.round() as i32;
 
         let now = Local::now();
         let time_str = now.format("%H:%M").to_string();
@@ -908,22 +920,14 @@ impl TaskbarInner {
         match target {
             Some(HitTarget::DragHandle) | Some(HitTarget::Background) => {
                 let cur = dpi::cursor_pos();
-                let (pos, det_x, det_y) = self
+                let pos = self
                     .state
                     .lock()
-                    .map(|s| {
-                        (
-                            s.config.taskbar_position,
-                            s.config.taskbar_detached_x,
-                            s.config.taskbar_detached_y,
-                        )
-                    })
-                    .unwrap_or((TaskbarPosition::Top, self.win_x, self.win_y));
-                let grab_offset = if pos == TaskbarPosition::Detached {
-                    (cur.0 - det_x, cur.1 - det_y)
-                } else {
-                    (cur.0 - self.win_x, cur.1 - self.win_y)
-                };
+                    .map(|s| s.config.taskbar_position)
+                    .unwrap_or(TaskbarPosition::Top);
+                // Always anchor grab_offset to the actual rendered bar's top-left on screen
+                // so clamping or right-half tooltip margins never cause a horizontal/vertical jump.
+                let grab_offset = (cur.0 - self.bar_screen_x, cur.1 - self.bar_screen_y);
                 self.drag = Some(DragSession {
                     start_cursor: cur,
                     grab_offset,
@@ -970,20 +974,22 @@ impl TaskbarInner {
                 }
                 if let Ok(mut s) = self.state.lock() {
                     s.config.taskbar_position = TaskbarPosition::Detached;
-                    // Center floating pill comfortably around cursor on detach
+                    // Keep the grabbed point (e.g. DragGrip) under the cursor, clamped within the detached pill
                     let approx_w = if s.config.taskbar_detached_vertical {
                         (SIDE_BAR_W * taskbar_res_scale()).round() as i32
                     } else {
-                        420
+                        self.bar_w_px.clamp(320, 640)
                     };
                     let approx_h = if s.config.taskbar_detached_vertical {
-                        340
+                        self.bar_h_px.clamp(240, 480)
                     } else {
-                        46
+                        BOTTOM_BAR_H.round() as i32
                     };
-                    s.config.taskbar_detached_x = cx - approx_w / 2;
-                    s.config.taskbar_detached_y = cy - approx_h / 2;
-                    drag.grab_offset = (approx_w / 2, approx_h / 2);
+                    let anchored_x = drag.grab_offset.0.clamp(14, (approx_w - 14).max(14));
+                    let anchored_y = drag.grab_offset.1.clamp(12, (approx_h - 12).max(12));
+                    drag.grab_offset = (anchored_x, anchored_y);
+                    s.config.taskbar_detached_x = cx - anchored_x;
+                    s.config.taskbar_detached_y = cy - anchored_y;
                     s.dirty_settings = true;
                     s.dirty_taskbar = true;
                 }
@@ -1039,6 +1045,17 @@ impl TaskbarInner {
                         );
                     } else {
                         s.config.taskbar_position = TaskbarPosition::Detached;
+                        // Clamp saved detached coordinates within monitor work bounds
+                        let bar_w = self.bar_w_px.max(48);
+                        let bar_h = self.bar_h_px.max(36);
+                        s.config.taskbar_detached_x = s
+                            .config
+                            .taskbar_detached_x
+                            .clamp(mon.left + 4, (mon.right - bar_w - 4).max(mon.left + 4));
+                        s.config.taskbar_detached_y = s
+                            .config
+                            .taskbar_detached_y
+                            .clamp(mon.top + 4, (mon.bottom - bar_h - 4).max(mon.top + 4));
                         if drag.started_docked {
                             s.push_notice(
                                 "Taskbar Detached",

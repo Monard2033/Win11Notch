@@ -381,13 +381,56 @@ fn toggle_json_hooks(path: &Path, canonical: &str, port: u16) -> Result<bool, St
         .as_object_mut()
         .ok_or_else(|| "Root config JSON must be an object".to_string())?;
 
+    if canonical == "antigravity" {
+        if currently_connected {
+            root_obj.remove("win11notch");
+            if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+                for (_ev, arr_val) in hooks_obj.iter_mut() {
+                    if let Some(arr) = arr_val.as_array_mut() {
+                        arr.retain(|item| !is_notchmonard_entry(item));
+                    }
+                }
+                hooks_obj.retain(|_, v| v.as_array().map(|a| !a.is_empty()).unwrap_or(true));
+                if hooks_obj.is_empty() {
+                    root_obj.remove("hooks");
+                }
+            }
+            write_json_atomic(path, &root)?;
+            return Ok(false);
+        } else {
+            let cmd = hook_command_for(canonical, port);
+            // Antigravity hooks.json uses top-level named groups; register PreInvocation (status) + Stop (final completion only)
+            root_obj.insert(
+                "win11notch".to_string(),
+                json!({
+                    "PreInvocation": [
+                        {
+                            "type": "command",
+                            "command": cmd,
+                            "timeout": 3
+                        }
+                    ],
+                    "Stop": [
+                        {
+                            "type": "command",
+                            "command": cmd,
+                            "timeout": 3
+                        }
+                    ]
+                }),
+            );
+            write_json_atomic(path, &root)?;
+            return Ok(true);
+        }
+    }
+
     let hooks_obj = root_obj
         .entry("hooks")
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| "`hooks` field in config JSON is not an object".to_string())?;
 
-    let event_keys = ["PreToolUse", "PostToolUse", "Notification", "Stop"];
+    let event_keys = ["PreToolUse", "Notification", "Stop"];
 
     if currently_connected {
         // Remove ONLY NotchMonard entries while preserving all user hooks

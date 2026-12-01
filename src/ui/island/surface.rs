@@ -70,6 +70,7 @@ pub fn draw_island_preview(
         tab_t: 1.0,
         tab_pill_x: active_tab_idx,
         openness: if open { 1.0 } else { 0.0 },
+        orbit_tooltip_t: 0.0,
     };
 
     let snap = RenderSnapshot::from_shared(state);
@@ -333,11 +334,20 @@ pub(super) fn render_island_surface(
             h,
             scale,
             openness,
+            view.orbit_tooltip_t,
+            font,
             state,
             hover_pos,
             &mut hits,
         );
     }
+}
+
+#[derive(Clone, Copy)]
+enum OrbitTooltipSide {
+    Left,
+    Right,
+    Bottom,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -349,6 +359,8 @@ fn render_orbit_buttons(
     h: f32,
     scale: f32,
     openness: f32,
+    orbit_tooltip_t: f32,
+    font: &str,
     state: &RenderSnapshot,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
@@ -362,8 +374,9 @@ fn render_orbit_buttons(
     let icon_sz = 15.0 * scale * (0.72 + 0.28 * anim_t);
     let stroke_w = 1.5 * scale;
     let rim_w = (1.0 * scale).max(0.75);
+    let mut hovered_tooltip: Option<(f32, f32, &str, OrbitTooltipSide)> = None;
 
-    let draw_orb = |cx: f32, cy: f32, icon: IconId, active: bool, action: HitAction, hits: &mut Option<&mut Vec<HitRegion>>| {
+    let draw_orb = |cx: f32, cy: f32, icon: IconId, active: bool, action: HitAction, hits: &mut Option<&mut Vec<HitRegion>>| -> bool {
         let bx = cx - r;
         let by = cy - r;
         let hov = is_hovered(hover_pos, bx, by, btn_d, btn_d);
@@ -391,60 +404,134 @@ fn render_orbit_buttons(
             stroke_w,
         );
         push_hit(hits, bx, by, btn_d, btn_d, action);
+        hov
     };
 
     // Left side: 3 circular buttons staggered in a gentle arc
     let left_items = [
-        (IconId::Grid, state.active_tab == IslandTab::Controls, HitAction::SelectTab(IslandTab::Controls)),
-        (IconId::Battery, state.active_tab == IslandTab::System, HitAction::SelectTab(IslandTab::System)),
-        (IconId::Timer, state.active_tab == IslandTab::Timer, HitAction::SelectTab(IslandTab::Timer)),
+        (IconId::Grid, state.active_tab == IslandTab::Controls, HitAction::SelectTab(IslandTab::Controls), "Controls"),
+        (IconId::Battery, state.active_tab == IslandTab::System, HitAction::SelectTab(IslandTab::System), "System"),
+        (IconId::Timer, state.active_tab == IslandTab::Timer, HitAction::SelectTab(IslandTab::Timer), "Timer"),
     ];
-    for (i, (icon, active, action)) in left_items.into_iter().enumerate() {
+    for (i, (icon, active, action, label)) in left_items.into_iter().enumerate() {
         let frac = (i as f32 + 0.5) / 3.0;
         let cy = y + h * (0.16 + frac * 0.68);
         let arc_offset = (if i == 1 { 34.0 } else { 28.0 }) * scale * anim_t;
         let cx = x - arc_offset;
-        draw_orb(cx, cy, icon, active, action, hits);
+        if draw_orb(cx, cy, icon, active, action, hits) {
+            hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Left));
+        }
     }
 
     // Right side: 3 circular buttons staggered in a gentle arc
     let right_items = [
-        (IconId::VolumeHigh, state.active_tab == IslandTab::Mixer, HitAction::SelectTab(IslandTab::Mixer)),
+        (IconId::VolumeHigh, state.active_tab == IslandTab::Mixer, HitAction::SelectTab(IslandTab::Mixer), "Mixer"),
         (
             if state.audio.mic_muted { IconId::MicMute } else { IconId::Mic },
             state.audio.mic_muted,
             HitAction::ToggleMicMute,
+            if state.audio.mic_muted { "Unmute Mic" } else { "Mute Mic" },
         ),
-        (IconId::Gear, false, HitAction::OpenSettings),
+        (IconId::Gear, false, HitAction::OpenSettings, "Settings"),
     ];
-    for (i, (icon, active, action)) in right_items.into_iter().enumerate() {
+    for (i, (icon, active, action, label)) in right_items.into_iter().enumerate() {
         let frac = (i as f32 + 0.5) / 3.0;
         let cy = y + h * (0.16 + frac * 0.68);
         let arc_offset = (if i == 1 { 34.0 } else { 28.0 }) * scale * anim_t;
         let cx = x + w + arc_offset;
-        draw_orb(cx, cy, icon, active, action, hits);
+        if draw_orb(cx, cy, icon, active, action, hits) {
+            hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Right));
+        }
     }
 
     // Bottom arc: 7 circular buttons evenly spaced along a subtle downward curve
     let bottom_items = [
-        (IconId::Folder, state.active_tab == IslandTab::Files, HitAction::SelectTab(IslandTab::Files)),
-        (IconId::Sparkles, state.active_tab == IslandTab::Agents, HitAction::SelectTab(IslandTab::Agents)),
-        (IconId::Music, state.active_tab == IslandTab::Music, HitAction::SelectTab(IslandTab::Music)),
-        (IconId::Clipboard, state.active_tab == IslandTab::Clipboard, HitAction::SelectTab(IslandTab::Clipboard)),
-        (IconId::Monitor, state.active_tab == IslandTab::Downloads, HitAction::SelectTab(IslandTab::Downloads)),
-        (IconId::Eyedropper, false, HitAction::PickColor),
-        (IconId::Sliders, state.active_tab == IslandTab::Tools, HitAction::SelectTab(IslandTab::Tools)),
+        (IconId::Folder, state.active_tab == IslandTab::Files, HitAction::SelectTab(IslandTab::Files), "Files"),
+        (IconId::Sparkles, state.active_tab == IslandTab::Agents, HitAction::SelectTab(IslandTab::Agents), "AI Agents"),
+        (IconId::Music, state.active_tab == IslandTab::Music, HitAction::SelectTab(IslandTab::Music), "Music"),
+        (IconId::Clipboard, state.active_tab == IslandTab::Clipboard, HitAction::SelectTab(IslandTab::Clipboard), "Clipboard"),
+        (IconId::Monitor, state.active_tab == IslandTab::Downloads, HitAction::SelectTab(IslandTab::Downloads), "Downloads"),
+        (IconId::Eyedropper, false, HitAction::PickColor, "Color Picker"),
+        (IconId::Sliders, state.active_tab == IslandTab::Tools, HitAction::SelectTab(IslandTab::Tools), "Tools"),
     ];
     let n = bottom_items.len() as f32;
     let span = (w - 48.0 * scale).max(220.0 * scale);
     let start_x = x + (w - span) * 0.5;
-    for (i, (icon, active, action)) in bottom_items.into_iter().enumerate() {
+    for (i, (icon, active, action, label)) in bottom_items.into_iter().enumerate() {
         let t = (i as f32) / (n - 1.0); // 0..1
         let cx = start_x + t * span;
         // Subtle downward curve: deeper at center, slightly higher at edges
         let curve = 1.0 - (2.0 * t - 1.0).powi(2);
         let cy = y + h + (24.0 + 7.0 * curve) * scale * anim_t;
-        draw_orb(cx, cy, icon, active, action, hits);
+        if draw_orb(cx, cy, icon, active, action, hits) {
+            hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Bottom));
+        }
+    }
+
+    // 40ms-debounced soft dark-glass pill tooltip rendered on top of all orbit buttons
+    if orbit_tooltip_t > 0.01 {
+        if let Some((cx, cy, label, side)) = hovered_tooltip {
+            let t = orbit_tooltip_t.clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - t).powi(3); // easeOutCubic
+            let slide = (1.0 - e) * 4.0 * scale;
+            let font_sz = 10.5 * scale;
+            let (tw, _) =
+                canvas.measure_text(label, font, font_sz, false, 160.0 * scale, 24.0 * scale);
+            let tip_w = (tw + 16.0 * scale).max(36.0 * scale);
+            let tip_h = 20.0 * scale;
+            let tip_r = tip_h * 0.5;
+            let win_w = x * 2.0 + w;
+
+            let (tip_x, tip_y) = match side {
+                OrbitTooltipSide::Left => (
+                    (cx - r - 6.0 * scale - tip_w).max(4.0 * scale) + slide,
+                    cy - tip_h * 0.5,
+                ),
+                OrbitTooltipSide::Right => (
+                    (cx + r + 6.0 * scale).min((win_w - tip_w - 4.0 * scale).max(4.0 * scale))
+                        - slide,
+                    cy - tip_h * 0.5,
+                ),
+                OrbitTooltipSide::Bottom => (
+                    (cx - tip_w * 0.5).clamp(4.0 * scale, (win_w - tip_w - 4.0 * scale).max(4.0 * scale)),
+                    cy + r + 5.0 * scale - slide,
+                ),
+            };
+
+            canvas.set_alpha_mul(e * anim_t);
+            canvas.fill_rounded_rect(
+                tip_x,
+                tip_y,
+                tip_w,
+                tip_h,
+                tip_r,
+                tip_r,
+                Rgba::from_hex_alpha(0x0E0E12, 0.95),
+            );
+            canvas.stroke_rounded_rect(
+                tip_x,
+                tip_y,
+                tip_w,
+                tip_h,
+                tip_r,
+                tip_r,
+                (1.0 * scale).max(0.75),
+                Rgba::WHITE.with_alpha(0.18),
+            );
+            canvas.draw_text(
+                label,
+                tip_x,
+                tip_y,
+                tip_w,
+                tip_h,
+                font,
+                font_sz,
+                false,
+                Rgba::WHITE.with_alpha(0.95),
+                TextAlign::Center,
+            );
+            canvas.set_alpha_mul(1.0);
+        }
     }
 }
 

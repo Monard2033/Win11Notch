@@ -117,6 +117,9 @@ pub(super) fn draw_top_bar(
         (bar, bar)
     };
 
+    // Distinct 1px boundary line below Top Bar + Notch safe-zone so users can clearly see where the taskbar ends and apps begin
+    c.fill_rect(bar.x, bar.y + bar.h + 2.0, bar.w, 1.0, p.accent.with_alpha(0.38));
+
     // --- LEFT SIDE: Drag grip + Start + Running/Pinned Apps ---
     let cy = bar.y + bar.h * 0.5;
     let pad_l = 14.0 * s;
@@ -942,17 +945,49 @@ fn draw_bar_shell(
     _cfg: &AppConfig,
     p: &SurfacePalette,
     rect: RectF,
-    _radius: f32,
+    radius: f32,
     edge: NotchEdge,
     border: Rgba,
 ) {
-    // Docked bars are flush against the screen edge (0px gap, full-edge fill + 1px inner hairline)
-    c.fill_rect(rect.x, rect.y, rect.w, rect.h, p.bg);
     match edge {
-        NotchEdge::Top => c.fill_rect(rect.x, rect.y + rect.h - 1.0, rect.w, 1.0, border),
-        NotchEdge::Bottom => c.fill_rect(rect.x, rect.y, rect.w, 1.0, border),
-        NotchEdge::Left => c.fill_rect(rect.x + rect.w - 1.0, rect.y, 1.0, rect.h, border),
-        NotchEdge::Right => c.fill_rect(rect.x, rect.y, 1.0, rect.h, border),
+        NotchEdge::Top => {
+            c.fill_rect(rect.x, rect.y, rect.w, rect.h, p.bg);
+            c.fill_rect(rect.x, rect.y + rect.h - 1.0, rect.w, 1.0, border);
+        }
+        NotchEdge::Bottom => {
+            c.fill_rect(rect.x, rect.y, rect.w, rect.h, p.bg);
+            c.fill_rect(rect.x, rect.y, rect.w, 1.0, border);
+        }
+        NotchEdge::Left => {
+            // Keep screen-touching left edge flush while rounding the inner top/bottom corners (>= 5px)
+            let r = radius.max(5.0);
+            c.fill_rounded_rect(rect.x - r, rect.y, rect.w + r, rect.h, r, r, p.bg);
+            c.stroke_rounded_rect(
+                rect.x - r,
+                rect.y + 0.5,
+                rect.w + r - 0.5,
+                rect.h - 1.0,
+                r,
+                r,
+                1.0,
+                border,
+            );
+        }
+        NotchEdge::Right => {
+            // Keep screen-touching right edge flush while rounding the inner top/bottom corners (>= 5px)
+            let r = radius.max(5.0);
+            c.fill_rounded_rect(rect.x, rect.y, rect.w + r, rect.h, r, r, p.bg);
+            c.stroke_rounded_rect(
+                rect.x + 0.5,
+                rect.y + 0.5,
+                rect.w + r - 0.5,
+                rect.h - 1.0,
+                r,
+                r,
+                1.0,
+                border,
+            );
+        }
     }
 }
 
