@@ -60,8 +60,8 @@ Check server health via `GET http://127.0.0.1:47824/health`.
 
 ## Download & Releases
 
-Pre-built portable Windows x64 binaries (`NotchMonard-v*-win64.zip` and `notch_monard.exe`) are published on [GitHub Releases](https://github.com/Monard2033/Win11Notch/releases).
-Extract the ZIP (including `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto) and run `notch_monard.exe`.
+Pre-built portable Windows x64 binaries (`Win11Notch-v*-win64.zip` and `Win11Notch.exe`) are published on [GitHub Releases](https://github.com/Monard2033/Win11Notch/releases).
+Extract the ZIP (including `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto) and run `Win11Notch.exe`.
 
 ## Build & Run
 
@@ -72,12 +72,12 @@ cargo test
 # Build optimized release binary (no console window)
 cargo build --release
 
-# Launch NotchMonard
-.\target\release\notch_monard.exe
+# Launch Win11Notch
+.\target\release\Win11Notch.exe
 
 # Launch directly into Settings
-.\target\release\notch_monard.exe --settings
+.\target\release\Win11Notch.exe --settings
 
 # Run automated live smoke test & RAM telemetry check (writes %TEMP%\notchmonard_smoke.txt)
-.\target\release\notch_monard.exe --smoke-test 2500
+.\target\release\Win11Notch.exe --smoke-test 2500
 ```
