@@ -1,0 +1,83 @@
+# NotchMonard
+
+Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Detachable & Top-Bar-Dockable Taskbar** + **Desktop Utility Suite**, built in pure Rust with Win32, Direct2D, DirectWrite, and WIC (zero Electron / WebView2 overhead).
+
+## Key Features
+
+- **Dynamic Island / MacBook Notch (`src/ui/island_window.rs`)**
+  - Spring-physics pill/notch expansion with 9 surface materials (`Glass`, `Graphite`, `Acrylic`, `Pure Black`, `Rose`, `Lavender`, `Peach`, `Sakura`, `Candy`) and 7 font families.
+  - 5 resting modes (`Clock`, `Pet` with Cat/Dog/Bunny, `Metrics`, `Music Mini`, `Nothing`) and 12 interactive tabs: **Music**, **Controls**, **Alerts**, **Files**, **Clip**, **Timer**, **System**, **Notes**, **Agents**, **Mixer**, **Downloads**, **Tools**.
+  - Drag-and-drop Files Shelf + built-in local Wi-Fi **Send to Phone** HTTP server with native Direct2D QR code.
+- **Top-Bar & Detachable Taskbar (`src/ui/taskbar_window.rs`)**
+  - Docks seamlessly to **Top Bar** (default, auto-coexisting with the centered Dynamic Island), **Bottom**, **Left**, **Right**, or **Detached (Floating)** in horizontal or vertical orientation.
+  - Grab the drag handle (`⋮⋮`) to peel off into a floating bar and drag near any screen edge to snap-dock.
+  - Optional Windows `SHAppBarMessage` work-area reservation and safe RAII Windows taskbar replacement (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd` are unconditionally restored on exit, shutdown, or panic).
+  - Live running-window enumeration with extracted app icons, pinned apps, media pill, CPU/RAM metrics, volume control, clock, and Start/Notification Center triggers.
+- **Click-Through Gamer Telemetry Strip (`src/ui/gamer_overlay.rs`)**
+  - Lightweight FPS, CPU, GPU, RAM, and Network HUD strip (fullscreen-only or always-on).
+- **Native Dark Settings Window (`src/ui/settings_window.rs`)**
+  - Live interactive preview + 11 categorized sections (`General`, `Appearance`, `Island`, `Taskbar`, `Panels`, `HUDs & Audio`, `Gaming`, `Streaming`, `AI Agents`, `Utilities`, `About`).
+- **Capture Privacy & Streaming**
+  - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` toggle across all 4 windows + OBS WebSocket probe.
+- **Live AI Coding Agent Hooks (`127.0.0.1:47824`)**
+  - Local HTTP JSON hook server (`POST /hook`, `GET /health`) for Claude Code, Codex, Cursor, and Gemini CLI with real-time status & completion alerts on the Island.
+
+## Architecture
+
+| Layer | Modules | Role |
+|---|---|---|
+| Core | `src/config.rs`, `src/state.rs`, `src/theme.rs` | Persisted JSON config (`%APPDATA%\NotchMonard\config.json`), shared state, palettes, spring physics |
+| Win32 / Graphics | `src/win32/{d2d,dpi,hotkeys,taskbar_ctrl,tray}.rs` | Direct2D/DirectWrite/WIC layered surfaces, Per-Monitor DPI v2, global hotkeys, AppBar & taskbar guard, procedural tray icon |
+| Background Services | `src/services/*.rs` | Media (SMTC), Audio/WASAPI mixer, System Monitor, Clipboard history, Files Shelf & Send-to-Phone, Timer/Pomodoro, Downloads watcher, Scratchpad, AI Agents hook server, Quick Tools |
+| Native UI | `src/ui/{island,taskbar,settings,start_menu}/`, `gamer_overlay.rs`, `color_picker_overlay.rs`, `icons.rs` | Event-driven Direct2D windows, Mini Start search launcher, interactive 15×15 Color Picker loupe, 46 monochrome vector icons |
+| Entrypoint | `src/main.rs` | Panic-safe taskbar recovery, single-instance mutex, 1ms timer resolution (`ProcessPowerThrottling` opt-out), `--settings` & `--smoke-test` |
+
+## Global Hotkeys
+
+| Shortcut | Action |
+|---|---|
+| `Alt + Space` | Toggle Dynamic Island expanded / collapsed |
+| `Alt + Shift + T` | Cycle Taskbar position (`Top` → `Detached` → `Bottom` → `Left` → `Right`) |
+| `Alt + Shift + S` | Open Settings window |
+| `Alt + Shift + C` | Pick screen pixel hex color under cursor & copy to clipboard |
+| `Alt + Shift + X` | Launch Windows Snipping Tool (`ms-screenclip:`) |
+
+## AI Agents Hook Endpoint (`127.0.0.1:47824`)
+
+Send JSON POST payloads to `http://127.0.0.1:47824/hook` (or install hooks directly from **Settings → AI Agents**):
+
+```json
+{
+  "source": "Claude Code",
+  "status": "finished",
+  "detail": "Build succeeded",
+  "event": "Stop",
+  "needs_attention": true
+}
+```
+
+Check server health via `GET http://127.0.0.1:47824/health`.
+
+## Download & Releases
+
+Pre-built portable Windows x64 binaries (`NotchMonard-v*-win64.zip` and `notch_monard.exe`) are published on [GitHub Releases](https://github.com/Monard2033/Win11Notch/releases).
+Extract the ZIP (including `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto) and run `notch_monard.exe`.
+
+## Build & Run
+
+```powershell
+# Run unit tests
+cargo test
+
+# Build optimized release binary (no console window)
+cargo build --release
+
+# Launch NotchMonard
+.\target\release\notch_monard.exe
+
+# Launch directly into Settings
+.\target\release\notch_monard.exe --settings
+
+# Run automated live smoke test & RAM telemetry check (writes %TEMP%\notchmonard_smoke.txt)
+.\target\release\notch_monard.exe --smoke-test 2500
+```

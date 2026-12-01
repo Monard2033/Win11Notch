@@ -1,0 +1,1456 @@
+use chrono::Local;
+
+use crate::config::{AppConfig, IslandShape, PetKind, RestingMode, SurfaceStyle, TaskbarPosition};
+use crate::state::{ActiveNotice, IslandTab, PetAction, PetState, SharedState};
+use crate::theme::{lerp_f32, resolve_font_family, Rgba, SurfacePalette};
+use crate::ui::icons::{self, IconId};
+use crate::win32::d2d::{extract_dominant_color, Canvas, NotchEdge, TextAlign};
+
+use super::tabs_primary::{
+    draw_album_art, draw_visualizer, render_tab_clipboard, render_tab_controls, render_tab_files,
+    render_tab_music, render_tab_notifications, render_tab_timer,
+};
+use super::tabs_secondary::{
+    render_tab_agents, render_tab_downloads, render_tab_mixer, render_tab_scratchpad,
+    render_tab_system, render_tab_tools,
+};
+use super::{
+    is_hovered, metric_load_color, notice_kind_color, notice_kind_icon, push_hit, HitAction,
+    HitRegion, LocalUiView, RenderSnapshot, SysSubTab,
+};
+
+/// Shared live Island preview renderer for `settings_window.rs` (renders the exact same
+/// Notch/Island geometry, surface palette, resting mode, pet, visualizer, or expanded card).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_island_preview(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    config: &AppConfig,
+    state: &SharedState,
+    open: bool,
+) {
+    if w <= 8.0 || h <= 8.0 {
+        return;
+    }
+
+    let scale = if open {
+        (w / 486.0).min(h / 228.0).clamp(0.45, 2.0)
+    } else {
+        (h / 34.0).min(w / 210.0).clamp(0.60, 2.0)
+    };
+
+    let dominant_glow = if state.media.has_session {
+        state
+            .media
+            .thumbnail_rgba
+            .as_ref()
+            .filter(|(_, _, rgba)| !rgba.is_empty())
+            .map(|(_, _, rgba)| extract_dominant_color(rgba))
+    } else {
+        None
+    };
+
+    let active_tab_idx = IslandTab::ALL
+        .iter()
+        .position(|&t| t == state.active_tab)
+        .unwrap_or(0) as f32;
+
+    let view = LocalUiView {
+        sys_sub_tab: SysSubTab::Overview,
+        show_qr: false,
+        qr_matrix: None,
+        notif_offset: 0,
+        clip_offset: 0,
+        mixer_offset: 0,
+        pulse_phase: 0.9,
+        dominant_glow,
+        tab_t: 1.0,
+        tab_pill_x: active_tab_idx,
+        openness: if open { 1.0 } else { 0.0 },
+    };
+
+    let snap = RenderSnapshot::from_shared(state);
+
+    render_island_surface(
+        canvas,
+        x,
+        y,
+        w,
+        h,
+        scale,
+        if open { 1.0 } else { 0.0 },
+        config,
+        &snap,
+        &view,
+        None,
+        None,
+    );
+}
+
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_stealth_trigger(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    _cfg: &AppConfig,
+    hits: &mut Vec<HitRegion>,
+) {
+    // Pure 0.0 alpha outside the capsule; render NotchPixel's sleek 88x5px minimal stealth bar
+    let bar_w = (88.0 * scale).min(w);
+    let bar_h = (5.0 * scale).min(h);
+    let bx = x + (w - bar_w) * 0.5;
+    let by = y + (4.0 * scale);
+    let r = bar_h * 0.5;
+    canvas.fill_rounded_rect(
+        bx,
+        by,
+        bar_w,
+        bar_h,
+        r,
+        r,
+        Rgba::from_hex_alpha(0x0C0C10, 0.78),
+    );
+    canvas.stroke_rounded_rect(
+        bx,
+        by,
+        bar_w,
+        bar_h,
+        r,
+        r,
+        (1.0 * scale).max(0.75),
+        Rgba::WHITE.with_alpha(0.32),
+    );
+    hits.push(HitRegion {
+        x,
+        y,
+        w,
+        h,
+        action: HitAction::ExpandIsland,
+    });
+}
+
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_island_surface(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    openness: f32,
+    cfg: &AppConfig,
+    state: &RenderSnapshot,
+    view: &LocalUiView<'_>,
+    hover_pos: Option<(f32, f32)>,
+    mut hits: Option<&mut Vec<HitRegion>>,
+) {
+    let palette = SurfacePalette::from_style(cfg.surface, cfg.higher_contrast_text);
+    let font = resolve_font_family(cfg.font_family);
+    let corner_t = (cfg.corner_percent as f32 / 100.0).clamp(0.0, 1.0);
+    let o = openness.max(0.0);
+
+    let collapsed_r = lerp_f32(6.0 * scale, h * 0.5, corner_t);
+    let expanded_r = lerp_f32(10.0 * scale, 26.0 * scale, corner_t);
+    let corner_r = lerp_f32(collapsed_r, expanded_r, o.min(1.04));
+    let shoulder_r = lerp_f32(6.0 * scale, 16.0 * scale, o.min(1.05));
+    let hairline = (0.75 * scale).max(0.5);
+
+    // Outer rounded shadow + NotchPixel artwork-tinted radial glow (strictly inscribed — zero square-corner artifacts)
+    match cfg.shape {
+        IslandShape::Notch => {
+            canvas.fill_notch_path(
+                x - 2.0 * scale,
+                y,
+                w + 4.0 * scale,
+                h + 3.0 * scale,
+                shoulder_r,
+                corner_r + 2.0 * scale,
+                NotchEdge::Top,
+                Rgba::new(0.0, 0.0, 0.0, 0.22),
+                None,
+            );
+            canvas.fill_notch_path(
+                x,
+                y,
+                w,
+                h,
+                shoulder_r,
+                corner_r,
+                NotchEdge::Top,
+                palette.bg,
+                None,
+            );
+            if openness >= 0.20 {
+                if let Some(glow_col) = view.dominant_glow {
+                    // Keep radial ellipse strictly inscribed so edge_color=TRANSPARENT is reached before corners
+                    canvas.fill_radial_glow(
+                        x + w * 0.34,
+                        y + h * 0.50,
+                        w * 0.34,
+                        h * 0.45,
+                        glow_col.with_alpha(if o > 0.2 { 0.26 } else { 0.20 }),
+                        Rgba::TRANSPARENT,
+                    );
+                }
+            }
+            canvas.fill_notch_path(
+                x,
+                y,
+                w,
+                h,
+                shoulder_r,
+                corner_r,
+                NotchEdge::Top,
+                Rgba::TRANSPARENT,
+                Some((hairline, Rgba::WHITE.with_alpha(0.09))),
+            );
+        }
+        IslandShape::Island => {
+            canvas.fill_rounded_rect(
+                x - 2.0 * scale,
+                y + 2.0 * scale,
+                w + 4.0 * scale,
+                h + 3.0 * scale,
+                corner_r + 2.0 * scale,
+                corner_r + 2.0 * scale,
+                Rgba::new(0.0, 0.0, 0.0, 0.22),
+            );
+            canvas.fill_rounded_rect(x, y, w, h, corner_r, corner_r, palette.bg);
+            if openness >= 0.20 {
+                if let Some(glow_col) = view.dominant_glow {
+                    // Strictly inscribed radial glow so alpha reaches 0.0 well before the rounded corners
+                    canvas.fill_radial_glow(
+                        x + w * 0.34,
+                        y + h * 0.50,
+                        w * 0.34,
+                        h * 0.45,
+                        glow_col.with_alpha(if o > 0.2 { 0.28 } else { 0.22 }),
+                        Rgba::TRANSPARENT,
+                    );
+                }
+            }
+            canvas.stroke_rounded_rect(
+                x,
+                y,
+                w,
+                h,
+                corner_r,
+                corner_r,
+                hairline,
+                Rgba::WHITE.with_alpha(0.09),
+            );
+
+            // Subtle specular inner top highlight (stronger on Glass / Acrylic for rich frosted look)
+            let inset = corner_r.min(w * 0.25);
+            if w > inset * 2.0 + 8.0 * scale {
+                let rim_alpha = match cfg.surface {
+                    SurfaceStyle::Glass | SurfaceStyle::Acrylic => 0.14,
+                    _ => 0.10,
+                };
+                canvas.draw_line(
+                    x + inset,
+                    y + 0.75 * scale,
+                    x + w - inset,
+                    y + 0.75 * scale,
+                    hairline,
+                    Rgba::WHITE.with_alpha(rim_alpha),
+                );
+            }
+        }
+    }
+
+    // Inner safe content rect (Notch leaves room for concave shoulders)
+    let side_inset = match cfg.shape {
+        IslandShape::Notch => shoulder_r + 8.0 * scale,
+        IslandShape::Island => 10.0 * scale,
+    };
+    let ix = x + side_inset;
+    let iy = y + 4.0 * scale;
+    let iw = (w - side_inset * 2.0).max(12.0);
+    let ih = (h - 8.0 * scale).max(8.0);
+
+    canvas.push_clip(ix - 2.0 * scale, y, iw + 4.0 * scale, h);
+
+    if openness < 0.08 {
+        if let Some(ref mut list) = hits {
+            list.push(HitRegion {
+                x,
+                y,
+                w,
+                h,
+                action: HitAction::ExpandIsland,
+            });
+        }
+        render_collapsed_content(
+            canvas,
+            ix,
+            iy,
+            iw,
+            ih,
+            scale,
+            cfg,
+            state,
+            &palette,
+            font,
+            view.pulse_phase,
+            hits.as_deref_mut(),
+        );
+    } else {
+        render_expanded_content(
+            canvas,
+            ix,
+            iy,
+            iw,
+            ih,
+            scale,
+            cfg,
+            state,
+            &palette,
+            font,
+            view,
+            hover_pos,
+            hits.as_deref_mut(),
+        );
+    }
+
+    canvas.pop_clip();
+
+    // Orbiting Circular Quick Access Arc Buttons outside the card (when expanded & enabled)
+    if cfg.orbit_buttons && openness > 0.35 && hits.is_some() {
+        render_orbit_buttons(
+            canvas,
+            x,
+            y,
+            w,
+            h,
+            scale,
+            openness,
+            state,
+            hover_pos,
+            &mut hits,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_orbit_buttons(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    openness: f32,
+    state: &RenderSnapshot,
+    hover_pos: Option<(f32, f32)>,
+    hits: &mut Option<&mut Vec<HitRegion>>,
+) {
+    let anim_t = ((openness - 0.35) / 0.65).clamp(0.0, 1.0);
+    if anim_t <= 0.01 {
+        return;
+    }
+    let btn_d = 36.0 * scale * (0.72 + 0.28 * anim_t);
+    let r = btn_d * 0.5;
+    let icon_sz = 15.0 * scale * (0.72 + 0.28 * anim_t);
+    let stroke_w = 1.5 * scale;
+    let rim_w = (1.0 * scale).max(0.75);
+
+    let draw_orb = |cx: f32, cy: f32, icon: IconId, active: bool, action: HitAction, hits: &mut Option<&mut Vec<HitRegion>>| {
+        let bx = cx - r;
+        let by = cy - r;
+        let hov = is_hovered(hover_pos, bx, by, btn_d, btn_d);
+        canvas.fill_circle(
+            cx,
+            cy + 2.0 * scale,
+            r + 1.0 * scale,
+            Rgba::new(0.0, 0.0, 0.0, 0.24 * anim_t),
+        );
+        let fill = if active {
+            Rgba::from_hex_alpha(0x1C1C24, (if hov { 0.96 } else { 0.90 }) * anim_t)
+        } else {
+            Rgba::from_hex_alpha(0x0E0E12, (if hov { 0.95 } else { 0.88 }) * anim_t)
+        };
+        let rim = Rgba::WHITE.with_alpha((if hov || active { 0.32 } else { 0.16 }) * anim_t);
+        canvas.fill_circle(cx, cy, r, fill);
+        canvas.stroke_circle(cx, cy, r, rim_w, rim);
+        icons::draw_icon(
+            canvas,
+            icon,
+            cx,
+            cy,
+            icon_sz,
+            Rgba::WHITE.with_alpha((if hov || active { 1.0 } else { 0.88 }) * anim_t),
+            stroke_w,
+        );
+        push_hit(hits, bx, by, btn_d, btn_d, action);
+    };
+
+    // Left side: 3 circular buttons staggered in a gentle arc
+    let left_items = [
+        (IconId::Grid, state.active_tab == IslandTab::Controls, HitAction::SelectTab(IslandTab::Controls)),
+        (IconId::Battery, state.active_tab == IslandTab::System, HitAction::SelectTab(IslandTab::System)),
+        (IconId::Timer, state.active_tab == IslandTab::Timer, HitAction::SelectTab(IslandTab::Timer)),
+    ];
+    for (i, (icon, active, action)) in left_items.into_iter().enumerate() {
+        let frac = (i as f32 + 0.5) / 3.0;
+        let cy = y + h * (0.16 + frac * 0.68);
+        let arc_offset = (if i == 1 { 34.0 } else { 28.0 }) * scale * anim_t;
+        let cx = x - arc_offset;
+        draw_orb(cx, cy, icon, active, action, hits);
+    }
+
+    // Right side: 3 circular buttons staggered in a gentle arc
+    let right_items = [
+        (IconId::VolumeHigh, state.active_tab == IslandTab::Mixer, HitAction::SelectTab(IslandTab::Mixer)),
+        (
+            if state.audio.mic_muted { IconId::MicMute } else { IconId::Mic },
+            state.audio.mic_muted,
+            HitAction::ToggleMicMute,
+        ),
+        (IconId::Gear, false, HitAction::OpenSettings),
+    ];
+    for (i, (icon, active, action)) in right_items.into_iter().enumerate() {
+        let frac = (i as f32 + 0.5) / 3.0;
+        let cy = y + h * (0.16 + frac * 0.68);
+        let arc_offset = (if i == 1 { 34.0 } else { 28.0 }) * scale * anim_t;
+        let cx = x + w + arc_offset;
+        draw_orb(cx, cy, icon, active, action, hits);
+    }
+
+    // Bottom arc: 7 circular buttons evenly spaced along a subtle downward curve
+    let bottom_items = [
+        (IconId::Folder, state.active_tab == IslandTab::Files, HitAction::SelectTab(IslandTab::Files)),
+        (IconId::Sparkles, state.active_tab == IslandTab::Agents, HitAction::SelectTab(IslandTab::Agents)),
+        (IconId::Music, state.active_tab == IslandTab::Music, HitAction::SelectTab(IslandTab::Music)),
+        (IconId::Clipboard, state.active_tab == IslandTab::Clipboard, HitAction::SelectTab(IslandTab::Clipboard)),
+        (IconId::Monitor, state.active_tab == IslandTab::Downloads, HitAction::SelectTab(IslandTab::Downloads)),
+        (IconId::Eyedropper, false, HitAction::PickColor),
+        (IconId::Sliders, state.active_tab == IslandTab::Tools, HitAction::SelectTab(IslandTab::Tools)),
+    ];
+    let n = bottom_items.len() as f32;
+    let span = (w - 48.0 * scale).max(220.0 * scale);
+    let start_x = x + (w - span) * 0.5;
+    for (i, (icon, active, action)) in bottom_items.into_iter().enumerate() {
+        let t = (i as f32) / (n - 1.0); // 0..1
+        let cx = start_x + t * span;
+        // Subtle downward curve: deeper at center, slightly higher at edges
+        let curve = 1.0 - (2.0 * t - 1.0).powi(2);
+        let cy = y + h + (24.0 + 7.0 * curve) * scale * anim_t;
+        draw_orb(cx, cy, icon, active, action, hits);
+    }
+}
+
+// ============================================================================
+// Collapsed / Resting State Rendering
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_collapsed_content(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    cfg: &AppConfig,
+    state: &RenderSnapshot,
+    palette: &SurfacePalette,
+    font: &str,
+    pulse_phase: f32,
+    mut hits: Option<&mut Vec<HitRegion>>,
+) {
+    // Priority 1: Live transient notice / Volume / Brightness HUD
+    if let Some(ref notice) = state.active_notice {
+        let compact_single_line =
+            cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
+        render_collapsed_notice(
+            canvas,
+            x,
+            y,
+            w,
+            h,
+            scale,
+            notice,
+            compact_single_line,
+            palette,
+            font,
+            hits,
+        );
+        return;
+    }
+
+    // Priority 2: Running Timer countdown (+ mini music indicator if playing)
+    if state.timer.running {
+        let pulse = 0.65 + 0.35 * pulse_phase.sin();
+        let cy = y + h * 0.5;
+        canvas.fill_circle(
+            x + 7.0 * scale,
+            cy,
+            4.5 * scale,
+            palette.success.with_alpha(0.28 * pulse),
+        );
+        canvas.fill_circle(x + 7.0 * scale, cy, 2.8 * scale, palette.success);
+        icons::draw_icon(
+            canvas,
+            IconId::Timer,
+            x + 21.0 * scale,
+            cy,
+            12.0 * scale,
+            palette.text_secondary,
+            1.5 * scale,
+        );
+
+        let time_str = state.timer.formatted_time();
+        let music_active = state.media.has_session && state.media.is_playing;
+        let text_w = if music_active {
+            w - 70.0 * scale
+        } else {
+            w - 34.0 * scale
+        };
+        canvas.draw_text(
+            &time_str,
+            x + 31.0 * scale,
+            y,
+            text_w,
+            h,
+            font,
+            12.0 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+
+        if music_active {
+            draw_visualizer(
+                canvas,
+                x + w - 34.0 * scale,
+                y + 5.0 * scale,
+                32.0 * scale,
+                h - 10.0 * scale,
+                scale,
+                &state.media.visualizer_bars[..5],
+                cfg.visualizer_style,
+                palette,
+            );
+        }
+        return;
+    }
+
+    // Priority 3: Active AI Agent session (< 30s old)
+    if let Some(agent) = state
+        .agents
+        .iter()
+        .find(|a| a.updated_at.elapsed().as_secs() < 30)
+    {
+        let pulse = 0.6 + 0.4 * pulse_phase.sin();
+        let dot_col = if agent.needs_attention {
+            palette.warning
+        } else if agent.status.eq_ignore_ascii_case("error") {
+            palette.danger
+        } else {
+            palette.accent
+        };
+        let cy = y + h * 0.5;
+        canvas.fill_circle(x + 8.0 * scale, cy, 5.5 * scale, dot_col.with_alpha(0.32 * pulse));
+        canvas.fill_circle(x + 8.0 * scale, cy, 3.0 * scale, dot_col);
+
+        let label = format!("{} · {}", agent.source, agent.status);
+        canvas.draw_text(
+            &label,
+            x + 18.0 * scale,
+            y,
+            (w - 22.0 * scale).max(10.0),
+            h,
+            font,
+            11.5 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        return;
+    }
+
+    // Priority 4: Playing Media (mini album art + title + live 5-bar visualizer)
+    if state.media.has_session && state.media.is_playing {
+        let art_sz = (h - 4.0 * scale).clamp(16.0 * scale, 26.0 * scale);
+        let art_y = y + (h - art_sz) * 0.5;
+        draw_album_art(
+            canvas,
+            x,
+            art_y,
+            art_sz,
+            art_sz,
+            5.0 * scale,
+            state.media.thumbnail_rgba.as_ref(),
+            palette,
+            scale,
+        );
+
+        let viz_w = 34.0 * scale;
+        let title_x = x + art_sz + 8.0 * scale;
+        let title_w = (w - art_sz - viz_w - 14.0 * scale).max(16.0);
+        let title = if state.media.title.is_empty() {
+            "Now Playing"
+        } else {
+            &state.media.title
+        };
+        canvas.draw_text(
+            title,
+            title_x,
+            y,
+            title_w,
+            h,
+            font,
+            11.5 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+
+        draw_visualizer(
+            canvas,
+            x + w - viz_w,
+            y + 4.0 * scale,
+            viz_w,
+            h - 8.0 * scale,
+            scale,
+            &state.media.visualizer_bars[..5],
+            cfg.visualizer_style,
+            palette,
+        );
+        return;
+    }
+
+    // Priority 5: Configured Resting Mode
+    match cfg.resting_mode {
+        RestingMode::Nothing => {
+            // Minimal sleek NotchPixel resting pill with subtle hardware sensor accent
+            let cy = y + h * 0.5;
+            let lens_x = x + w - 12.0 * scale;
+            canvas.fill_circle(lens_x, cy, 4.0 * scale, Rgba::new(0.08, 0.12, 0.22, 0.7));
+            canvas.fill_circle(lens_x - 1.0 * scale, cy - 1.0 * scale, 1.3 * scale, palette.accent.with_alpha(0.45));
+        }
+        RestingMode::Pet => {
+            let pet_cx = x + 16.0 * scale + (w - 32.0 * scale).max(10.0) * state.pet.x_norm.clamp(0.05, 0.95);
+            let pet_cy = y + h * 0.54;
+            draw_pet(canvas, pet_cx, pet_cy, scale, cfg.pet, &state.pet, palette);
+            if let Some(ref mut list) = hits {
+                list.push(HitRegion {
+                    x: pet_cx - 18.0 * scale,
+                    y,
+                    w: 36.0 * scale,
+                    h,
+                    action: HitAction::InteractPet,
+                });
+            }
+        }
+        RestingMode::Clock => {
+            let now = Local::now();
+            let time_s = now.format("%H:%M").to_string();
+            let date_s = now.format("%a, %b %d").to_string();
+            let half = w * 0.44;
+            canvas.draw_text(
+                &time_s,
+                x,
+                y,
+                half,
+                h,
+                font,
+                12.5 * scale,
+                true,
+                palette.text_primary,
+                TextAlign::Right,
+            );
+            canvas.draw_text(
+                "·",
+                x + half,
+                y,
+                12.0 * scale,
+                h,
+                font,
+                12.0 * scale,
+                false,
+                palette.text_muted,
+                TextAlign::Center,
+            );
+            canvas.draw_text(
+                &date_s,
+                x + half + 12.0 * scale,
+                y,
+                (w - half - 12.0 * scale).max(10.0),
+                h,
+                font,
+                11.0 * scale,
+                false,
+                palette.text_secondary,
+                TextAlign::Left,
+            );
+        }
+        RestingMode::Metrics => {
+            let cpu_col = metric_load_color(state.stats.cpu_percent, palette);
+            let half = w * 0.5;
+            let cpu_txt = format!("CPU {:.0}%", state.stats.cpu_percent.clamp(0.0, 100.0));
+            let ram_txt = format!("RAM {:.0}%", state.stats.ram_percent.clamp(0.0, 100.0));
+            canvas.draw_text(
+                &cpu_txt,
+                x,
+                y,
+                half - 4.0 * scale,
+                h,
+                font,
+                11.0 * scale,
+                true,
+                cpu_col,
+                TextAlign::Right,
+            );
+            canvas.draw_text(
+                "·",
+                x + half - 4.0 * scale,
+                y,
+                8.0 * scale,
+                h,
+                font,
+                11.0 * scale,
+                false,
+                palette.text_muted,
+                TextAlign::Center,
+            );
+            canvas.draw_text(
+                &ram_txt,
+                x + half + 4.0 * scale,
+                y,
+                half - 4.0 * scale,
+                h,
+                font,
+                11.0 * scale,
+                true,
+                palette.accent,
+                TextAlign::Left,
+            );
+        }
+        RestingMode::MusicMini => {
+            let cy = y + h * 0.5;
+            icons::draw_icon(
+                canvas,
+                IconId::Music,
+                x + 12.0 * scale,
+                cy,
+                12.0 * scale,
+                palette.text_secondary,
+                1.5 * scale,
+            );
+            let label = if state.media.has_session && !state.media.title.is_empty() {
+                state.media.title.as_str()
+            } else {
+                "Ready"
+            };
+            canvas.draw_text(
+                label,
+                x + 24.0 * scale,
+                y,
+                (w - 28.0 * scale).max(16.0),
+                h,
+                font,
+                11.5 * scale,
+                true,
+                palette.text_secondary,
+                TextAlign::Left,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_collapsed_notice(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    notice: &ActiveNotice,
+    compact_single_line: bool,
+    palette: &SurfacePalette,
+    font: &str,
+    mut hits: Option<&mut Vec<HitRegion>>,
+) {
+    let accent = notice_kind_color(notice.kind, palette);
+    let badge_sz = if compact_single_line { 18.0 * scale } else { 20.0 * scale };
+    let badge_y = y + (h - badge_sz) * 0.5;
+    canvas.fill_rounded_rect(
+        x,
+        badge_y,
+        badge_sz,
+        badge_sz,
+        badge_sz * 0.5,
+        badge_sz * 0.5,
+        accent.with_alpha(0.20),
+    );
+    icons::draw_icon(
+        canvas,
+        notice_kind_icon(notice.kind),
+        x + badge_sz * 0.5,
+        badge_y + badge_sz * 0.5,
+        if compact_single_line { 10.5 * scale } else { 11.5 * scale },
+        accent,
+        1.5 * scale,
+    );
+
+    let tx = x + badge_sz + 8.0 * scale;
+    let tw = (w - badge_sz - 12.0 * scale).max(20.0);
+
+    if let Some(val) = notice.value {
+        let ratio = val.clamp(0.0, 1.0);
+        if compact_single_line {
+            let title_w = (tw * 0.32).min(76.0 * scale);
+            let val_w = 34.0 * scale;
+            let bar_x = tx + title_w + 6.0 * scale;
+            let bar_w = (tw - title_w - val_w - 12.0 * scale).max(32.0 * scale);
+            let bar_h = 5.0 * scale;
+            let bar_y = y + (h - bar_h) * 0.5;
+            canvas.draw_text(
+                &notice.title,
+                tx,
+                y,
+                title_w,
+                h,
+                font,
+                10.5 * scale,
+                true,
+                palette.text_primary,
+                TextAlign::Left,
+            );
+            canvas.fill_rounded_rect(
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                bar_h * 0.5,
+                bar_h * 0.5,
+                palette.card_hover,
+            );
+            if ratio > 0.005 {
+                canvas.fill_rounded_rect(
+                    bar_x,
+                    bar_y,
+                    (bar_w * ratio).max(bar_h),
+                    bar_h,
+                    bar_h * 0.5,
+                    bar_h * 0.5,
+                    accent,
+                );
+            }
+            canvas.draw_text(
+                &notice.subtitle,
+                tx + tw - val_w,
+                y,
+                val_w,
+                h,
+                font,
+                10.0 * scale,
+                true,
+                accent,
+                TextAlign::Right,
+            );
+        } else {
+            // Top row: Title on left, Subtitle (%) on right
+            canvas.draw_text(
+                &notice.title,
+                tx,
+                y,
+                tw * 0.65,
+                h * 0.54,
+                font,
+                11.0 * scale,
+                true,
+                palette.text_primary,
+                TextAlign::Left,
+            );
+            canvas.draw_text(
+                &notice.subtitle,
+                tx + tw * 0.65,
+                y,
+                tw * 0.35,
+                h * 0.54,
+                font,
+                10.5 * scale,
+                true,
+                accent,
+                TextAlign::Right,
+            );
+            // Bottom progress / volume bar
+            let bar_h = 5.0 * scale;
+            let bar_y = y + h * 0.68;
+            canvas.fill_rounded_rect(
+                tx,
+                bar_y,
+                tw,
+                bar_h,
+                bar_h * 0.5,
+                bar_h * 0.5,
+                palette.card_hover,
+            );
+            if ratio > 0.005 {
+                canvas.fill_rounded_rect(
+                    tx,
+                    bar_y,
+                    (tw * ratio).max(bar_h),
+                    bar_h,
+                    bar_h * 0.5,
+                    bar_h * 0.5,
+                    accent,
+                );
+            }
+        }
+    } else if compact_single_line {
+        let combined = if notice.subtitle.is_empty() {
+            notice.title.clone()
+        } else {
+            format!("{} · {}", notice.title, notice.subtitle)
+        };
+        canvas.draw_text(
+            &combined,
+            tx,
+            y,
+            tw,
+            h,
+            font,
+            10.8 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+    } else {
+        canvas.draw_text(
+            &notice.title,
+            tx,
+            y,
+            tw,
+            h * 0.52,
+            font,
+            11.2 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        canvas.draw_text(
+            &notice.subtitle,
+            tx,
+            y + h * 0.48,
+            tw,
+            h * 0.48,
+            font,
+            10.0 * scale,
+            false,
+            palette.text_secondary,
+            TextAlign::Left,
+        );
+    }
+
+    if let Some(ref mut list) = hits {
+        list.push(HitRegion {
+            x: x + w - 18.0 * scale,
+            y,
+            w: 18.0 * scale,
+            h,
+            action: HitAction::DismissNotice,
+        });
+    }
+}
+
+// ============================================================================
+// Expanded Card Rendering (Tab Strip + All 12 Interactive Tabs)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_expanded_content(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    cfg: &AppConfig,
+    state: &RenderSnapshot,
+    palette: &SurfacePalette,
+    font: &str,
+    view: &LocalUiView<'_>,
+    hover_pos: Option<(f32, f32)>,
+    mut hits: Option<&mut Vec<HitRegion>>,
+) {
+    // 1. Top Monochrome Vector Tab Strip + Divider + Settings + Translucent Palette
+    let strip_h = 30.0 * scale;
+    let strip_y = y + 2.0 * scale;
+    render_top_tab_strip(
+        canvas,
+        x,
+        strip_y,
+        w,
+        strip_h,
+        scale,
+        state.active_tab,
+        view.tab_pill_x,
+        state.notifications.len(),
+        palette,
+        hover_pos,
+        &mut hits,
+    );
+
+    // Subtle 0.5px hairline divider under tab strip
+    let div_y = strip_y + strip_h + 5.0 * scale;
+    canvas.draw_line(
+        x + 2.0 * scale,
+        div_y,
+        x + w - 2.0 * scale,
+        div_y,
+        (0.75 * scale).max(0.5),
+        Rgba::WHITE.with_alpha(0.08),
+    );
+
+    // 2. Active Tab Body (smooth iOS/macOS easeOutCubic slide + fade)
+    let bx = x + 2.0 * scale;
+    let by = div_y + 7.0 * scale;
+    let bw = (w - 4.0 * scale).max(20.0);
+    let bh = (y + h - by - 3.0 * scale).max(20.0);
+
+    let e = 1.0 - (1.0 - view.tab_t).powi(3); // easeOutCubic
+    let slide_y = (1.0 - e) * 10.0 * scale;
+    canvas.push_clip(bx, by - 2.0 * scale, bw, bh + 12.0 * scale);
+    canvas.set_alpha_mul(e);
+    let by = by + slide_y;
+
+    match state.active_tab {
+        IslandTab::Music => render_tab_music(
+            canvas,
+            bx,
+            by,
+            bw,
+            bh,
+            scale,
+            cfg,
+            state,
+            palette,
+            font,
+            view.openness,
+            hover_pos,
+            &mut hits,
+        ),
+        IslandTab::Controls => render_tab_controls(
+            canvas, bx, by, bw, bh, scale, state, palette, font, hover_pos, &mut hits,
+        ),
+        IslandTab::Notifications => render_tab_notifications(
+            canvas,
+            bx,
+            by,
+            bw,
+            bh,
+            scale,
+            state,
+            palette,
+            font,
+            view.notif_offset,
+            hover_pos,
+            &mut hits,
+        ),
+        IslandTab::Files => render_tab_files(
+            canvas, bx, by, bw, bh, scale, state, palette, font, view, hover_pos, &mut hits,
+        ),
+        IslandTab::Clipboard => render_tab_clipboard(
+            canvas,
+            bx,
+            by,
+            bw,
+            bh,
+            scale,
+            state,
+            palette,
+            font,
+            view.clip_offset,
+            hover_pos,
+            &mut hits,
+        ),
+        IslandTab::Timer => render_tab_timer(
+            canvas, bx, by, bw, bh, scale, state, palette, font, hover_pos, &mut hits,
+        ),
+        IslandTab::System => render_tab_system(
+            canvas,
+            bx,
+            by,
+            bw,
+            bh,
+            scale,
+            state,
+            palette,
+            font,
+            view.sys_sub_tab,
+            hover_pos,
+            &mut hits,
+        ),
+        IslandTab::Scratchpad => render_tab_scratchpad(
+            canvas, bx, by, bw, bh, scale, state, palette, font, hover_pos, &mut hits,
+        ),
+        IslandTab::Agents => render_tab_agents(
+            canvas,
+            bx,
+            by,
+            bw,
+            bh,
+            scale,
+            cfg,
+            state,
+            palette,
+            font,
+            view.pulse_phase,
+            hover_pos,
+            &mut hits,
+        ),
+        IslandTab::Mixer => render_tab_mixer(
+            canvas,
+            bx,
+            by,
+            bw,
+            bh,
+            scale,
+            state,
+            palette,
+            font,
+            view.mixer_offset,
+            hover_pos,
+            &mut hits,
+        ),
+        IslandTab::Downloads => render_tab_downloads(
+            canvas, bx, by, bw, bh, scale, state, palette, font, hover_pos, &mut hits,
+        ),
+        IslandTab::Tools => render_tab_tools(
+            canvas, bx, by, bw, bh, scale, cfg, palette, font, hover_pos, &mut hits,
+        ),
+    }
+
+    canvas.set_alpha_mul(1.0);
+    canvas.pop_clip();
+}
+
+fn tab_icon(tab: IslandTab) -> IconId {
+    match tab {
+        IslandTab::Music => IconId::Music,
+        IslandTab::Controls => IconId::Grid,
+        IslandTab::Notifications => IconId::Bell,
+        IslandTab::Files => IconId::Folder,
+        IslandTab::Clipboard => IconId::Clipboard,
+        IslandTab::Timer => IconId::Timer,
+        IslandTab::System => IconId::Cpu,
+        IslandTab::Scratchpad => IconId::Sparkles,
+        IslandTab::Agents => IconId::Terminal,
+        IslandTab::Mixer => IconId::Sliders,
+        IslandTab::Downloads => IconId::Download,
+        IslandTab::Tools => IconId::Apps,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_top_tab_strip(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    active_tab: IslandTab,
+    tab_pill_x: f32,
+    notif_count: usize,
+    palette: &SurfacePalette,
+    hover_pos: Option<(f32, f32)>,
+    hits: &mut Option<&mut Vec<HitRegion>>,
+) {
+    let util_btn_w = 30.0 * scale;
+    let gap = 3.0 * scale;
+    let util_area_w = util_btn_w * 2.0 + gap + 12.0 * scale;
+    let tabs_area_w = (w - util_area_w).max(120.0 * scale);
+
+    let tab_count = IslandTab::ALL.len();
+    let tw = ((tabs_area_w - gap * (tab_count as f32 - 1.0)) / tab_count as f32).max(18.0 * scale);
+    let icon_sz = 13.5 * scale;
+    let stroke_w = 1.5 * scale;
+
+    // Sliding translucent highlight pill & crisp white dot for the active tab
+    let pill_x = x + tab_pill_x * (tw + gap);
+    canvas.fill_rounded_rect(
+        pill_x,
+        y,
+        tw,
+        h,
+        7.0 * scale,
+        7.0 * scale,
+        Rgba::WHITE.with_alpha(0.08),
+    );
+    canvas.fill_circle(
+        pill_x + tw * 0.5,
+        y + h - 2.5 * scale,
+        2.0 * scale,
+        palette.text_primary,
+    );
+
+    let mut cx = x;
+    for &tab in IslandTab::ALL {
+        let is_active = tab == active_tab;
+        let hovered = is_hovered(hover_pos, cx, y, tw, h);
+
+        if hovered && !is_active {
+            canvas.fill_rounded_rect(
+                cx,
+                y,
+                tw,
+                h,
+                7.0 * scale,
+                7.0 * scale,
+                Rgba::WHITE.with_alpha(0.06),
+            );
+        }
+
+        let icon_col = if is_active || hovered {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        let icx = cx + tw * 0.5;
+        let icy = y + h * 0.44;
+        icons::draw_icon(canvas, tab_icon(tab), icx, icy, icon_sz, icon_col, stroke_w);
+
+        // Tiny unread badge dot on Notifications icon
+        if tab == IslandTab::Notifications && notif_count > 0 {
+            canvas.fill_circle(
+                icx + 6.0 * scale,
+                icy - 5.5 * scale,
+                2.1 * scale,
+                palette.danger,
+            );
+        }
+
+        push_hit(hits, cx, y, tw, h, HitAction::SelectTab(tab));
+        cx += tw + gap;
+    }
+
+    // Subtle 1px vertical divider + Gear (Settings) + translucent rounded-square Palette button on far right
+    let right_x = x + w - (util_btn_w * 2.0 + gap);
+    canvas.draw_line(
+        right_x - 6.0 * scale,
+        y + 4.0 * scale,
+        right_x - 6.0 * scale,
+        y + h - 4.0 * scale,
+        1.0 * scale,
+        Rgba::WHITE.with_alpha(0.10),
+    );
+
+    let gear_hovered = is_hovered(hover_pos, right_x, y, util_btn_w, h);
+    canvas.fill_rounded_rect(
+        right_x,
+        y,
+        util_btn_w,
+        h,
+        8.0 * scale,
+        8.0 * scale,
+        Rgba::WHITE.with_alpha(if gear_hovered { 0.14 } else { 0.06 }),
+    );
+    canvas.stroke_rounded_rect(
+        right_x,
+        y,
+        util_btn_w,
+        h,
+        8.0 * scale,
+        8.0 * scale,
+        1.0 * scale,
+        Rgba::WHITE.with_alpha(if gear_hovered { 0.28 } else { 0.18 }),
+    );
+    icons::draw_icon(
+        canvas,
+        IconId::Gear,
+        right_x + util_btn_w * 0.5,
+        y + h * 0.5,
+        14.0 * scale,
+        if gear_hovered {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        },
+        stroke_w,
+    );
+    push_hit(hits, right_x, y, util_btn_w, h, HitAction::OpenSettings);
+
+    let pal_x = right_x + util_btn_w + gap;
+    let pal_hovered = is_hovered(hover_pos, pal_x, y, util_btn_w, h);
+    canvas.fill_rounded_rect(
+        pal_x,
+        y,
+        util_btn_w,
+        h,
+        8.0 * scale,
+        8.0 * scale,
+        Rgba::WHITE.with_alpha(if pal_hovered { 0.16 } else { 0.08 }),
+    );
+    canvas.stroke_rounded_rect(
+        pal_x,
+        y,
+        util_btn_w,
+        h,
+        8.0 * scale,
+        8.0 * scale,
+        1.0 * scale,
+        Rgba::WHITE.with_alpha(if pal_hovered { 0.30 } else { 0.18 }),
+    );
+    icons::draw_icon(
+        canvas,
+        IconId::Palette,
+        pal_x + util_btn_w * 0.5,
+        y + h * 0.5,
+        13.5 * scale,
+        palette.text_primary,
+        stroke_w,
+    );
+    push_hit(hits, pal_x, y, util_btn_w, h, HitAction::CycleSurface);
+}
+
+// --- Tab 1: Music (NotchPixel Artwork-Tinted Glass + Dot-Matrix Waveform Scrubber) ---
+
+#[allow(clippy::too_many_arguments)]
+
+fn draw_pet(
+    canvas: &Canvas<'_>,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    kind: PetKind,
+    pet: &PetState,
+    palette: &SurfacePalette,
+) {
+    let dir = if pet.facing_right { 1.0_f32 } else { -1.0_f32 };
+    let bob = if pet.action == PetAction::Walk {
+        ((pet.frame as f32 * 0.55).sin().abs()) * -1.8 * scale
+    } else {
+        0.0
+    };
+    let y0 = cy + bob;
+
+    let (body_col, ear_inner, accent_col) = match kind {
+        PetKind::Cat => (
+            Rgba::from_hex(0xF5D0A9),
+            Rgba::from_hex(0xFB7185),
+            palette.accent,
+        ),
+        PetKind::Dog => (
+            Rgba::from_hex(0xD6A77A),
+            Rgba::from_hex(0x9A6B46),
+            palette.danger,
+        ),
+        PetKind::Bunny => (
+            Rgba::from_hex(0xF8FAFC),
+            Rgba::from_hex(0xF9A8D4),
+            palette.accent,
+        ),
+    };
+
+    // Tail
+    let wag = ((pet.frame as f32 * 0.6).sin()) * 2.0 * scale;
+    match kind {
+        PetKind::Bunny => {
+            canvas.fill_circle(cx - dir * 9.5 * scale, y0 + 2.0 * scale, 3.0 * scale, Rgba::WHITE);
+        }
+        _ => {
+            canvas.draw_line(
+                cx - dir * 7.5 * scale,
+                y0 + 1.0 * scale,
+                cx - dir * 12.0 * scale,
+                y0 - 4.0 * scale + wag,
+                2.0 * scale,
+                body_col,
+            );
+        }
+    }
+
+    // Body
+    canvas.fill_rounded_rect(
+        cx - 8.5 * scale,
+        y0 - 2.0 * scale,
+        17.0 * scale,
+        9.0 * scale,
+        4.5 * scale,
+        4.5 * scale,
+        body_col,
+    );
+
+    // Animated legs
+    let stride = if pet.action == PetAction::Walk {
+        ((pet.frame as f32 * 0.7).sin()) * 2.2 * scale
+    } else {
+        0.0
+    };
+    canvas.fill_rounded_rect(
+        cx - 5.5 * scale + stride,
+        y0 + 5.5 * scale,
+        3.2 * scale,
+        3.5 * scale,
+        1.5 * scale,
+        1.5 * scale,
+        body_col,
+    );
+    canvas.fill_rounded_rect(
+        cx + 2.5 * scale - stride,
+        y0 + 5.5 * scale,
+        3.2 * scale,
+        3.5 * scale,
+        1.5 * scale,
+        1.5 * scale,
+        body_col,
+    );
+
+    // Head
+    let hx = cx + dir * 6.5 * scale;
+    let hy = y0 - 3.5 * scale;
+    canvas.fill_circle(hx, hy, 5.8 * scale, body_col);
+
+    // Ears
+    match kind {
+        PetKind::Cat => {
+            canvas.fill_rounded_rect(hx - 4.2 * scale, hy - 8.2 * scale, 3.2 * scale, 4.8 * scale, 1.2 * scale, 1.2 * scale, body_col);
+            canvas.fill_rounded_rect(hx + 1.0 * scale, hy - 8.2 * scale, 3.2 * scale, 4.8 * scale, 1.2 * scale, 1.2 * scale, body_col);
+            canvas.fill_circle(hx - 2.6 * scale, hy - 5.8 * scale, 1.0 * scale, ear_inner);
+            canvas.fill_circle(hx + 2.6 * scale, hy - 5.8 * scale, 1.0 * scale, ear_inner);
+        }
+        PetKind::Dog => {
+            // Floppy ears + collar dot
+            canvas.fill_rounded_rect(hx - 6.2 * scale, hy - 3.2 * scale, 2.8 * scale, 6.2 * scale, 1.4 * scale, 1.4 * scale, ear_inner);
+            canvas.fill_rounded_rect(hx + 3.4 * scale, hy - 3.2 * scale, 2.8 * scale, 6.2 * scale, 1.4 * scale, 1.4 * scale, ear_inner);
+            canvas.fill_rounded_rect(cx + dir * 2.0 * scale, y0 + 1.0 * scale, 4.0 * scale, 1.8 * scale, 0.9 * scale, 0.9 * scale, accent_col);
+        }
+        PetKind::Bunny => {
+            // Tall bunny ears
+            canvas.fill_rounded_rect(hx - 3.4 * scale, hy - 11.5 * scale, 2.8 * scale, 7.5 * scale, 1.4 * scale, 1.4 * scale, body_col);
+            canvas.fill_rounded_rect(hx + 0.8 * scale, hy - 11.5 * scale, 2.8 * scale, 7.5 * scale, 1.4 * scale, 1.4 * scale, body_col);
+            canvas.fill_rounded_rect(hx - 2.7 * scale, hy - 10.2 * scale, 1.4 * scale, 5.0 * scale, 0.7 * scale, 0.7 * scale, ear_inner);
+            canvas.fill_rounded_rect(hx + 1.5 * scale, hy - 10.2 * scale, 1.4 * scale, 5.0 * scale, 0.7 * scale, 0.7 * scale, ear_inner);
+        }
+    }
+
+    // Eyes
+    let eye_col = Rgba::from_hex(0x111827);
+    let eye_x1 = hx + dir * 1.4 * scale;
+    let eye_x2 = hx + dir * 3.8 * scale;
+    if pet.action == PetAction::Blink || pet.action == PetAction::Nap {
+        canvas.draw_line(eye_x1 - 1.0 * scale, hy - 0.5 * scale, eye_x1 + 1.0 * scale, hy - 0.5 * scale, 1.2 * scale, eye_col);
+        canvas.draw_line(eye_x2 - 1.0 * scale, hy - 0.5 * scale, eye_x2 + 1.0 * scale, hy - 0.5 * scale, 1.2 * scale, eye_col);
+    } else {
+        canvas.fill_circle(eye_x1, hy - 0.8 * scale, 1.15 * scale, eye_col);
+        canvas.fill_circle(eye_x2, hy - 0.8 * scale, 1.15 * scale, eye_col);
+    }
+
+    // Tiny nose
+    canvas.fill_circle(hx + dir * 3.2 * scale, hy + 1.2 * scale, 0.9 * scale, ear_inner);
+}
+
