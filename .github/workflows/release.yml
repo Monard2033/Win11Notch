@@ -46,7 +46,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name != 'main' && github.ref_name || inputs.tag }}
-          generate_release_notes: true
+          name: ${{ github.ref_name != 'main' && github.ref_name || inputs.tag }}
+          body_path: RELEASE_NOTES.md
           files: |
             dist/Win11Notch-*-win64.zip
             dist/Win11Notch.exe
