@@ -593,6 +593,8 @@ fn run_app() -> windows::core::Result<()> {
     if smoke_mode {
         // Never touch the user's real Windows taskbar during automated smoke verification.
         config.taskbar_replace_windows = false;
+    } else if config.run_at_startup {
+        let _ = services::quick_tools::set_run_at_startup(true);
     }
 
     let initial_timer_ms = config.motion_mode.frame_interval_ms();
@@ -860,7 +862,7 @@ mod tests {
 
         assert_eq!(cfg.distance_from_top, 40);
         assert_eq!(cfg.size_percent, 75);
-        assert_eq!(cfg.open_size_percent, 140);
+        assert_eq!(cfg.open_size_percent, 200);
         assert_eq!(cfg.corner_percent, 100);
         assert_eq!(cfg.open_delay_ms, 600);
         assert_eq!(cfg.notification_time_sec, 2);

@@ -7,6 +7,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod downloads;
 pub mod files_shelf;
+pub mod lyrics;
 pub mod media;
 pub mod notifications;
 pub mod pet;
@@ -80,11 +81,13 @@ pub fn spawn_all(state: AppState) {
     }
 
     media::spawn(state.clone());
+    lyrics::spawn(state.clone());
     audio::spawn(state.clone());
     system_monitor::spawn(state.clone());
     clipboard::spawn(state.clone());
     files_shelf::spawn_send_to_phone(state.clone());
     timer::spawn(state.clone());
     downloads::spawn(state.clone());
+    notifications::spawn(state.clone());
     ai_agents::spawn(state);
 }

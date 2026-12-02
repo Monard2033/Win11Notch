@@ -207,6 +207,11 @@ fn run_loop(state: AppState) {
 
         // 4. Smoothly advance position & rhythmic visualizer bars when playing (or decay to 0)
         let viz_active = if is_playing {
+            let peak = state
+                .lock()
+                .map(|s| s.audio.master_peak.clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let peak_scale = 0.35 + 0.65 * peak;
             if est_dur_sec > 0.1 {
                 est_pos_sec = (est_pos_sec + dt as f64).min(est_dur_sec);
             }
@@ -219,7 +224,8 @@ fn run_loop(state: AppState) {
                 let w1 = ((viz_phase * (1.0 + idx * 0.13)) + idx * 0.75).sin();
                 let w2 = ((viz_phase * (1.7 - idx * 0.07)) + idx * 1.4).cos();
                 let w3 = ((viz_phase * 2.35) + idx * 0.45).sin();
-                let target = (0.46 + 0.24 * w1 + 0.18 * w2 + 0.12 * w3).clamp(0.14, 1.0);
+                let base_target = (0.46 + 0.24 * w1 + 0.18 * w2 + 0.12 * w3).clamp(0.14, 1.0);
+                let target = (base_target * peak_scale).clamp(0.05, 1.0);
                 *bar += (target - *bar) * (dt * 12.0).clamp(0.15, 0.75);
             }
             true

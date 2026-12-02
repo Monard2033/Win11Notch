@@ -10,6 +10,7 @@ use super::{
     HitRegion, LocalUiView, RenderSnapshot,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_music(
     canvas: &Canvas<'_>,
     x: f32,
@@ -21,12 +22,13 @@ pub(super) fn render_tab_music(
     state: &RenderSnapshot,
     palette: &SurfacePalette,
     font: &str,
+    accent: Rgba,
     openness: f32,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let art_sz = (h * 0.44).clamp(54.0 * scale, 68.0 * scale);
+    let art_sz = (h * 0.44).clamp(54.0 * scale, 150.0 * scale);
     let art_y = y + 4.0 * scale;
 
     draw_album_art(
@@ -134,7 +136,7 @@ pub(super) fn render_tab_music(
         bx += d + ctrl_gap;
     }
 
-    // Crisp white Title + muted Artist
+    // Typographic hierarchy centered vertically beside album art
     let info_x = x + art_sz + 14.0 * scale;
     let info_w = (ctrl_x - info_x - 10.0 * scale).max(40.0);
     let title = if state.media.has_session && !state.media.title.is_empty() {
@@ -154,33 +156,77 @@ pub(super) fn render_tab_music(
         "Start Spotify, YouTube, or any media app"
     };
 
-    canvas.draw_text(
+    let t_sz = (art_sz * 0.14).max(13.0 * scale);
+    let a_sz = (art_sz * 0.09).max(10.8 * scale);
+    let (tw, th) = canvas.measure_text(title, font, t_sz, true, info_w, t_sz * 3.0);
+    let line_h = th.max(t_sz * 1.22);
+    let title_h = if tw > info_w { line_h * 2.0 } else { line_h };
+    let artist_h = (a_sz * 1.32).max(15.0 * scale);
+
+    let has_chip = state.media.has_session && !state.media.source_app.is_empty();
+    let chip_fs = (a_sz * 0.86).max(9.2 * scale);
+    let chip_h = (chip_fs * 1.55).max(15.0 * scale);
+    let gap1 = 2.5 * scale;
+    let gap2 = if has_chip { 4.5 * scale } else { 0.0 };
+    let total_info_h = title_h + gap1 + artist_h + gap2 + if has_chip { chip_h } else { 0.0 };
+    let info_top = art_y + ((art_sz - total_info_h) * 0.5).max(0.0);
+
+    canvas.draw_text_wrapped(
         title,
         info_x,
-        art_y + art_sz * 0.14,
+        info_top,
         info_w,
-        20.0 * scale,
+        title_h,
         font,
-        13.0 * scale,
+        t_sz,
         true,
         palette.text_primary,
-        TextAlign::Left,
     );
+    let artist_y = info_top + title_h + gap1;
     canvas.draw_text(
         artist,
         info_x,
-        art_y + art_sz * 0.50,
+        artist_y,
         info_w,
-        17.0 * scale,
+        artist_h,
         font,
-        10.8 * scale,
+        a_sz,
         false,
         palette.text_muted,
         TextAlign::Left,
     );
+    if has_chip {
+        let app = state.media.source_app.as_str();
+        let (app_tw, _) = canvas.measure_text(app, font, chip_fs, true, info_w, chip_h);
+        let chip_pad_x = 7.0 * scale;
+        let chip_w = (app_tw + chip_pad_x * 2.0).min(info_w);
+        let chip_y = artist_y + artist_h + gap2;
+        let chip_r = chip_h * 0.5;
+        canvas.fill_rounded_rect(
+            info_x,
+            chip_y,
+            chip_w,
+            chip_h,
+            chip_r,
+            chip_r,
+            accent.with_alpha(0.18),
+        );
+        canvas.draw_text(
+            app,
+            info_x,
+            chip_y,
+            chip_w,
+            chip_h,
+            font,
+            chip_fs,
+            true,
+            accent.lerp(Rgba::WHITE, 0.4),
+            TextAlign::Center,
+        );
+    }
 
     // Dot-matrix waveform scrubber with elapsed (0:05) on left and remaining (-1:05) on right
-    let scrub_y = art_y + art_sz + 14.0 * scale;
+    let scrub_y = art_y + art_sz + 8.0 * scale;
     let scrub_h = 26.0 * scale;
     let time_w = 36.0 * scale;
     let wave_x = x + time_w + 8.0 * scale;
@@ -219,11 +265,9 @@ pub(super) fn render_tab_music(
         TextAlign::Right,
     );
 
-    let _ = cfg;
-
     if openness >= 0.25 {
-        // Build deterministic + live-reactive dot-matrix waveform samples
-        let mut wave_samples = [0.25f32; 42];
+        // Build deterministic + live-reactive dot-matrix waveform samples (dense NotchPixel style)
+        let mut wave_samples = [0.25f32; 64];
         let mut seed: u32 = 0x9E37_79B9;
         for b in title.bytes().chain(artist.bytes()) {
             seed = seed.wrapping_mul(1664525).wrapping_add(b as u32 + 1013904223);
@@ -248,8 +292,8 @@ pub(super) fn render_tab_music(
             scrub_h - 6.0 * scale,
             progress,
             &wave_samples,
-            palette.text_primary,
-            Rgba::WHITE.with_alpha(0.20),
+            accent.lerp(Rgba::WHITE, 0.35),
+            Rgba::WHITE.with_alpha(0.32),
         );
     }
     push_hit(
@@ -261,14 +305,70 @@ pub(super) fn render_tab_music(
         HitAction::MediaSeekBar,
     );
 
-    // Subtle slim volume slider at bottom
+    // Compact centered volume slider at bottom
     let vol_h = 22.0 * scale;
     let vol_y = y + h - vol_h;
+
+    // 3-tier Stage zone between scrubber and volume row
+    let stage_y = scrub_y + scrub_h + 6.0 * scale;
+    let stage_h = (vol_y - stage_y - 4.0 * scale).max(0.0);
+    let (lyric, lyric_color) = if !state.media.lyrics.current_line.is_empty() {
+        (
+            state.media.lyrics.current_line.as_str(),
+            palette.text_secondary,
+        )
+    } else if state.media.lyrics.loading {
+        ("Fetching lyrics...", palette.text_muted)
+    } else {
+        ("", palette.text_muted)
+    };
+
+    if cfg.lyrics_enabled && openness >= 0.25 && !lyric.is_empty() && stage_h >= 14.0 * scale {
+        let ls = (stage_h * 0.22).clamp(10.5 * scale, 18.0 * scale);
+        canvas.draw_text(
+            lyric,
+            x + 8.0 * scale,
+            stage_y,
+            (w - 16.0 * scale).max(20.0),
+            stage_h,
+            font,
+            ls,
+            false,
+            lyric_color,
+            TextAlign::Center,
+        );
+    } else if openness >= 0.25 && stage_h >= 36.0 * scale && state.media.has_session {
+        draw_stage_visualizer(
+            canvas,
+            x + 8.0 * scale,
+            stage_y,
+            (w - 16.0 * scale).max(20.0),
+            stage_h,
+            scale,
+            &state.media.visualizer_bars,
+            state.media.is_playing,
+            accent.lerp(Rgba::WHITE, 0.25),
+        );
+    } else if stage_h >= 30.0 * scale {
+        let icon_sz = (stage_h * 0.42).clamp(16.0 * scale, 32.0 * scale);
+        icons::draw_icon(
+            canvas,
+            IconId::Music,
+            x + w * 0.5,
+            stage_y + stage_h * 0.5,
+            icon_sz,
+            palette.text_muted.with_alpha(0.55),
+            1.6 * scale,
+        );
+    }
+
+    let vol_w = (136.0 * scale).min(w);
+    let vol_x = x + (w - vol_w) * 0.5;
     draw_volume_row(
         canvas,
-        x,
+        vol_x,
         vol_y,
-        w,
+        vol_w,
         vol_h,
         scale,
         state.audio.master_volume,
@@ -282,7 +382,63 @@ pub(super) fn render_tab_music(
     );
 }
 
-// --- Tab 2: Controls (Vorssaint macOS Mini Cards + Monochrome Vector Tile Grid) ---
+#[allow(clippy::too_many_arguments)]
+fn draw_stage_visualizer(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    bars: &[f32],
+    is_playing: bool,
+    color: Rgba,
+) {
+    if w <= 8.0 || h <= 8.0 || bars.is_empty() {
+        return;
+    }
+    const N: usize = 48;
+    let base_y = y + h * 0.72;
+    let max_up_h = (base_y - y - 2.0 * scale).max(6.0 * scale);
+    let max_ref_h = (y + h - base_y - 2.0 * scale).max(2.0 * scale);
+    let slot_w = w / N as f32;
+    let bar_w = (slot_w * 0.56).clamp(1.5 * scale, 4.5 * scale);
+    let last_idx = bars.len() - 1;
+
+    for i in 0..N {
+        let u = (i as f32 / (N - 1) as f32) * last_idx as f32;
+        let idx0 = (u.floor() as usize).min(last_idx);
+        let idx1 = (idx0 + 1).min(last_idx);
+        let frac = u - idx0 as f32;
+        let mu = (1.0 - (frac * std::f32::consts::PI).cos()) * 0.5;
+        let amp = if is_playing {
+            (bars[idx0] * (1.0 - mu) + bars[idx1] * mu).clamp(0.08, 1.0)
+        } else {
+            0.12
+        };
+
+        let bar_h = (amp * max_up_h).max(bar_w);
+        let bar_x = x + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
+        canvas.draw_rounded_bar(
+            bar_x,
+            base_y - bar_h,
+            bar_w,
+            bar_h,
+            color.with_alpha(0.75 + 0.25 * amp),
+        );
+
+        let ref_h = (bar_h * 0.34).min(max_ref_h).max(bar_w * 0.6);
+        canvas.draw_rounded_bar(
+            bar_x,
+            base_y + 1.5 * scale,
+            bar_w,
+            ref_h,
+            color.with_alpha(0.14 + 0.10 * amp),
+        );
+    }
+}
+
+// --- Tab 2: Controls (Samsung One UI 7 Style: Vertical Pills + 2x3 Tile Grid + Power Strip) ---
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_controls(
@@ -299,338 +455,313 @@ pub(super) fn render_tab_controls(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
-    let top_h = 58.0 * scale;
-    let top_gap = 8.0 * scale;
-    let music_w = (w - top_gap) * 0.62;
-    let clip_w = w - top_gap - music_w;
-    let clip_x = x + music_w + top_gap;
+    let gap = 8.0 * scale;
+    let footer_h = 30.0 * scale;
+    let body_h = (h - footer_h - gap).max(90.0 * scale);
 
-    // Top-left: Vorssaint Music mini card
-    canvas.fill_rounded_rect(x, y, music_w, top_h, 11.0 * scale, 11.0 * scale, card_bg);
-    canvas.stroke_rounded_rect(
-        x,
-        y,
-        music_w,
-        top_h,
-        11.0 * scale,
-        11.0 * scale,
-        hairline,
-        card_border,
-    );
-    let m_art = 34.0 * scale;
-    let m_art_y = y + (top_h - m_art) * 0.5;
-    draw_album_art(
-        canvas,
-        x + 9.0 * scale,
-        m_art_y,
-        m_art,
-        m_art,
-        8.0 * scale,
-        state.media.thumbnail_rgba.as_ref(),
-        palette,
-        scale,
-    );
-    let m_txt_x = x + 9.0 * scale + m_art + 9.0 * scale;
-    let m_btn_sz = 30.0 * scale;
-    let m_next_x = x + music_w - m_btn_sz - 8.0 * scale;
-    let m_play_x = m_next_x - m_btn_sz - 4.0 * scale;
-    let m_btn_y = y + (top_h - m_btn_sz) * 0.5;
-    let m_txt_w = (m_play_x - m_txt_x - 6.0 * scale).max(20.0);
+    // Left: Two tall One UI 7 vertical pill controls (CPU/Power telemetry pill + interactive Volume pill)
+    let pill_w = (w * 0.135).clamp(46.0 * scale, 66.0 * scale);
+    let pill_r = (pill_w * 0.44).min(24.0 * scale);
+    let pills_total_w = pill_w * 2.0 + gap;
 
-    let m_title = if state.media.has_session && !state.media.title.is_empty() {
-        state.media.title.as_str()
-    } else {
-        "No Media"
-    };
-    let m_sub = if state.media.has_session && !state.media.artist.is_empty() {
-        state.media.artist.as_str()
-    } else {
-        "Open Music"
-    };
-    canvas.draw_text(
-        m_title,
-        m_txt_x,
-        y + 9.0 * scale,
-        m_txt_w,
-        17.0 * scale,
-        font,
-        11.0 * scale,
-        true,
-        palette.text_primary,
-        TextAlign::Left,
-    );
-    canvas.draw_text(
-        m_sub,
-        m_txt_x,
-        y + 26.0 * scale,
-        m_txt_w,
-        15.0 * scale,
-        font,
-        9.5 * scale,
-        false,
-        palette.text_muted,
-        TextAlign::Left,
-    );
-    push_hit(
-        hits,
-        x,
-        y,
-        (m_play_x - x - 2.0 * scale).max(20.0),
-        top_h,
-        HitAction::SelectTab(IslandTab::Music),
-    );
-
-    for (bx, icon_id, action) in [
-        (
-            m_play_x,
-            if state.media.is_playing {
-                IconId::Pause
-            } else {
-                IconId::Play
-            },
-            HitAction::MediaPlayPause,
-        ),
-        (m_next_x, IconId::Next, HitAction::MediaNext),
-    ] {
-        let hov = is_hovered(hover_pos, bx, m_btn_y, m_btn_sz, m_btn_sz);
-        let cx_b = bx + m_btn_sz * 0.5;
-        let cy_b = m_btn_y + m_btn_sz * 0.5;
-        let r_b = m_btn_sz * 0.5;
-        canvas.fill_circle(
-            cx_b,
-            cy_b,
-            r_b,
-            Rgba::WHITE.with_alpha(if hov { 0.16 } else { 0.08 }),
+    // Pill 1: System / CPU Load vertical pill (clicking opens System tab)
+    let cpu_ratio = (state.stats.cpu_percent / 100.0).clamp(0.0, 1.0);
+    let cpu_x = x;
+    let cpu_hov = is_hovered(hover_pos, cpu_x, y, pill_w, body_h);
+    let pill_bg = Rgba::WHITE.with_alpha(if cpu_hov { 0.11 } else { 0.065 });
+    let pill_border = Rgba::WHITE.with_alpha(0.11);
+    canvas.fill_rounded_rect(cpu_x, y, pill_w, body_h, pill_r, pill_r, pill_bg);
+    if cpu_ratio > 0.02 {
+        let fill_h = (body_h * cpu_ratio).max(pill_r * 1.4).min(body_h);
+        canvas.fill_rounded_rect(
+            cpu_x,
+            y + body_h - fill_h,
+            pill_w,
+            fill_h,
+            pill_r,
+            pill_r,
+            palette.accent.with_alpha(0.75),
         );
-        canvas.stroke_circle(
-            cx_b,
-            cy_b,
-            r_b - 0.5 * scale,
-            1.0 * scale,
-            Rgba::WHITE.with_alpha(if hov { 0.30 } else { 0.18 }),
-        );
-        icons::draw_icon(
-            canvas,
-            icon_id,
-            cx_b,
-            cy_b,
-            13.0 * scale,
-            palette.text_primary,
-            1.5 * scale,
-        );
-        push_hit(hits, bx, m_btn_y, m_btn_sz, m_btn_sz, action);
     }
-
-    // Top-right: Vorssaint Clipboard mini card
-    let clip_hov = is_hovered(hover_pos, clip_x, y, clip_w, top_h);
-    canvas.fill_rounded_rect(
-        clip_x,
-        y,
-        clip_w,
-        top_h,
-        11.0 * scale,
-        11.0 * scale,
-        if clip_hov {
-            Rgba::WHITE.with_alpha(0.08)
-        } else {
-            card_bg
-        },
-    );
-    canvas.stroke_rounded_rect(
-        clip_x,
-        y,
-        clip_w,
-        top_h,
-        11.0 * scale,
-        11.0 * scale,
-        hairline,
-        card_border,
-    );
-    icons::draw_icon(
-        canvas,
-        IconId::Clipboard,
-        clip_x + 17.0 * scale,
-        y + 17.0 * scale,
-        12.5 * scale,
-        palette.text_secondary,
-        1.5 * scale,
-    );
+    canvas.stroke_rounded_rect(cpu_x, y, pill_w, body_h, pill_r, pill_r, hairline, pill_border);
     canvas.draw_text(
-        "Clipboard",
-        clip_x + 28.0 * scale,
-        y + 8.0 * scale,
-        clip_w - 36.0 * scale,
+        &format!("{}%", state.stats.cpu_percent.round() as u32),
+        cpu_x,
+        y + 9.0 * scale,
+        pill_w,
         16.0 * scale,
         font,
         10.5 * scale,
         true,
         palette.text_primary,
-        TextAlign::Left,
+        TextAlign::Center,
     );
-    let clip_preview = state
-        .clipboard
-        .first()
-        .map(|c| c.preview.as_str())
-        .unwrap_or("No copied items");
+    icons::draw_icon(
+        canvas,
+        IconId::Cpu,
+        cpu_x + pill_w * 0.5,
+        y + body_h - 17.0 * scale,
+        15.0 * scale,
+        palette.text_primary,
+        1.5 * scale,
+    );
+    push_hit(hits, cpu_x, y, pill_w, body_h, HitAction::SelectTab(IslandTab::System));
+
+    // Pill 2: Interactive Vertical Master Volume pill
+    let vol_x = x + pill_w + gap;
+    let vol_ratio = if state.audio.master_muted {
+        0.0
+    } else {
+        state.audio.master_volume.clamp(0.0, 1.0)
+    };
+    let vol_hov = is_hovered(hover_pos, vol_x, y, pill_w, body_h);
+    canvas.fill_rounded_rect(
+        vol_x,
+        y,
+        pill_w,
+        body_h,
+        pill_r,
+        pill_r,
+        Rgba::WHITE.with_alpha(if vol_hov { 0.11 } else { 0.065 }),
+    );
+    if vol_ratio > 0.02 {
+        let fill_h = (body_h * vol_ratio).max(pill_r * 1.4).min(body_h);
+        canvas.fill_rounded_rect(
+            vol_x,
+            y + body_h - fill_h,
+            pill_w,
+            fill_h,
+            pill_r,
+            pill_r,
+            Rgba::WHITE.with_alpha(0.88),
+        );
+    }
+    canvas.stroke_rounded_rect(vol_x, y, pill_w, body_h, pill_r, pill_r, hairline, pill_border);
     canvas.draw_text(
-        clip_preview,
-        clip_x + 10.0 * scale,
-        y + 27.0 * scale,
-        clip_w - 20.0 * scale,
+        &format!("{}%", (vol_ratio * 100.0).round() as u32),
+        vol_x,
+        y + 9.0 * scale,
+        pill_w,
         16.0 * scale,
         font,
-        9.6 * scale,
-        false,
-        palette.text_muted,
-        TextAlign::Left,
-    );
-    push_hit(
-        hits,
-        clip_x,
-        y,
-        clip_w,
-        top_h,
-        if state.clipboard.is_empty() {
-            HitAction::SelectTab(IslandTab::Clipboard)
+        10.5 * scale,
+        true,
+        if vol_ratio > 0.85 {
+            Rgba::from_hex(0x111827)
         } else {
-            HitAction::CopyClipboardItem(0)
+            palette.text_primary
         },
+        TextAlign::Center,
     );
+    icons::draw_icon(
+        canvas,
+        if state.audio.master_muted || vol_ratio <= 0.01 {
+            IconId::VolumeMute
+        } else {
+            IconId::VolumeHigh
+        },
+        vol_x + pill_w * 0.5,
+        y + body_h - 17.0 * scale,
+        15.0 * scale,
+        if vol_ratio > 0.18 {
+            Rgba::from_hex(0x111827)
+        } else {
+            palette.text_primary
+        },
+        1.6 * scale,
+    );
+    push_hit(hits, vol_x, y, pill_w, body_h, HitAction::VerticalMasterVolumeBar);
 
-    // Bottom: Vorssaint 6 clean circular-icon tiles in a single row with crisp labels underneath
-    let grid_y = y + top_h + 10.0 * scale;
-    let grid_h = (h - top_h - 10.0 * scale).max(56.0);
-    let gap = 7.0 * scale;
-    let cols = 6;
-    let cell_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-    let cell_h = grid_h;
+    // Right: 2x3 One UI 7 rounded tile grid with circular colored icon badges + title + status
+    let grid_x = x + pills_total_w + gap;
+    let grid_w = (w - pills_total_w - gap).max(160.0 * scale);
+    let cols = 3usize;
+    let rows = 2usize;
+    let tile_w = (grid_w - gap * (cols as f32 - 1.0)) / cols as f32;
+    let tile_h = (body_h - gap * (rows as f32 - 1.0)) / rows as f32;
+    let tile_r = 14.0 * scale;
 
-    let color_swatch = state
-        .color_picker_result
-        .as_deref()
-        .and_then(parse_hex_rgba);
+    let bat_sub = if !state.stats.has_battery || state.stats.battery_charging {
+        "Plugged in".to_string()
+    } else {
+        "On battery".to_string()
+    };
+    let bat_title = if state.stats.has_battery {
+        format!("{}%", state.stats.battery_percent.round() as u32)
+    } else {
+        "AC Power".to_string()
+    };
 
-    let tiles: [(IconId, &str, bool, Option<Rgba>, HitAction); 6] = [
+    let tiles: [(IconId, &str, String, bool, Rgba, HitAction); 6] = [
         (
             IconId::Coffee,
             "Keep awake",
+            if state.keep_awake_active { "On".into() } else { "Off".into() },
             state.keep_awake_active,
-            None,
+            Rgba::from_hex(0x3B82F6),
             HitAction::ToggleKeepAwake,
-        ),
-        (IconId::Scissors, "Snip", false, None, HitAction::TriggerSnip),
-        (
-            IconId::Eyedropper,
-            "Color picker",
-            false,
-            color_swatch,
-            HitAction::PickColor,
         ),
         (
             IconId::Moon,
             "Dark mode",
+            "Theme".into(),
             false,
-            None,
+            Rgba::from_hex(0x8B5CF6),
             HitAction::ToggleDarkMode,
         ),
         (
-            if state.audio.mic_muted {
-                IconId::MicMute
-            } else {
-                IconId::Mic
-            },
-            "Mic mute",
+            if state.audio.mic_muted { IconId::MicMute } else { IconId::Mic },
+            "Mic",
+            if state.audio.mic_muted { "Muted".into() } else { "Live".into() },
             state.audio.mic_muted,
-            None,
+            Rgba::from_hex(0xEF4444),
             HitAction::ToggleMicMute,
         ),
-        (IconId::Lock, "Lock", false, None, HitAction::LockScreen),
+        (
+            if state.audio.master_muted { IconId::VolumeMute } else { IconId::VolumeHigh },
+            "Sound",
+            if state.audio.master_muted { "Muted".into() } else { "On".into() },
+            !state.audio.master_muted,
+            Rgba::from_hex(0x0EA5E9),
+            HitAction::ToggleMasterMute,
+        ),
+        (
+            IconId::Scissors,
+            "Snip",
+            "Capture".into(),
+            false,
+            Rgba::from_hex(0xF59E0B),
+            HitAction::TriggerSnip,
+        ),
+        (
+            IconId::Battery,
+            &bat_title,
+            bat_sub,
+            !state.stats.has_battery || state.stats.battery_charging,
+            Rgba::from_hex(0x22C55E),
+            HitAction::SelectTab(IslandTab::System),
+        ),
     ];
 
-    for (idx, (icon_id, label, active, swatch, action)) in tiles.into_iter().enumerate() {
-        let tx = x + idx as f32 * (cell_w + gap);
-        let ty = grid_y;
-        let hovered = is_hovered(hover_pos, tx, ty, cell_w, cell_h);
+    for (idx, (icon_id, title, sub, active, badge_col, action)) in tiles.into_iter().enumerate() {
+        let col_i = idx % cols;
+        let row_i = idx / cols;
+        let tx = grid_x + col_i as f32 * (tile_w + gap);
+        let ty = y + row_i as f32 * (tile_h + gap);
+        let hov = is_hovered(hover_pos, tx, ty, tile_w, tile_h);
 
-        let bg = if active {
-            Rgba::WHITE.with_alpha(if hovered { 0.15 } else { 0.10 })
-        } else if hovered {
-            Rgba::WHITE.with_alpha(0.08)
+        let t_bg = if active {
+            badge_col.with_alpha(if hov { 0.24 } else { 0.18 })
+        } else if hov {
+            Rgba::WHITE.with_alpha(0.11)
         } else {
-            Rgba::WHITE.with_alpha(0.04)
+            Rgba::WHITE.with_alpha(0.065)
         };
-        let border = if active {
-            Rgba::WHITE.with_alpha(0.36)
+        let t_border = if active {
+            badge_col.with_alpha(0.38)
         } else {
-            Rgba::WHITE.with_alpha(0.08)
+            Rgba::WHITE.with_alpha(0.10)
         };
 
-        canvas.fill_rounded_rect(tx, ty, cell_w, cell_h, 12.0 * scale, 12.0 * scale, bg);
-        canvas.stroke_rounded_rect(
-            tx,
-            ty,
-            cell_w,
-            cell_h,
-            12.0 * scale,
-            12.0 * scale,
-            hairline,
-            border,
-        );
+        canvas.fill_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, t_bg);
+        canvas.stroke_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, hairline, t_border);
 
-        let circle_r = (cell_h * 0.23).clamp(13.0 * scale, 18.0 * scale);
-        let ccx = tx + cell_w * 0.5;
-        let ccy = ty + cell_h * 0.38;
+        let badge_d = (tile_h * 0.42).clamp(20.0 * scale, 28.0 * scale);
+        let bx = tx + 9.0 * scale;
+        let by = ty + 7.0 * scale;
         canvas.fill_circle(
-            ccx,
-            ccy,
-            circle_r,
-            Rgba::WHITE.with_alpha(if active { 0.18 } else { 0.07 }),
+            bx + badge_d * 0.5,
+            by + badge_d * 0.5,
+            badge_d * 0.5,
+            if active {
+                badge_col
+            } else {
+                Rgba::WHITE.with_alpha(0.14)
+            },
         );
         icons::draw_icon(
             canvas,
             icon_id,
-            ccx,
-            ccy,
-            circle_r * 0.95,
-            if active || hovered {
-                palette.text_primary
-            } else {
-                palette.text_secondary
-            },
-            1.5 * scale,
+            bx + badge_d * 0.5,
+            by + badge_d * 0.5,
+            badge_d * 0.54,
+            Rgba::WHITE,
+            1.4 * scale,
         );
 
-        if let Some(sw) = swatch {
-            canvas.fill_circle(tx + cell_w - 9.0 * scale, ty + 9.0 * scale, 4.0 * scale, sw);
-            canvas.stroke_circle(
-                tx + cell_w - 9.0 * scale,
-                ty + 9.0 * scale,
-                4.0 * scale,
-                hairline,
-                Rgba::WHITE.with_alpha(0.5),
+        let text_x = tx + 9.0 * scale;
+        let text_w = (tile_w - 16.0 * scale).max(20.0);
+        let title_y = by + badge_d + 2.0 * scale;
+        canvas.draw_text(
+            title,
+            text_x,
+            title_y,
+            text_w,
+            14.0 * scale,
+            font,
+            10.4 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        canvas.draw_text(
+            &sub,
+            text_x,
+            title_y + 12.0 * scale,
+            text_w,
+            13.0 * scale,
+            font,
+            9.2 * scale,
+            false,
+            palette.text_secondary,
+            TextAlign::Left,
+        );
+
+        push_hit(hits, tx, ty, tile_w, tile_h, action);
+    }
+
+    // Bottom: Full-width One UI 7 Power Profile segmented pill (Battery | Balanced | Performance)
+    let bar_y = y + body_h + gap;
+    let bar_r = footer_h * 0.5;
+    canvas.fill_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, Rgba::WHITE.with_alpha(0.065));
+    canvas.stroke_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, hairline, Rgba::WHITE.with_alpha(0.10));
+
+    let segs = [
+        ("Battery", HitAction::SetPowerPlan(0)),
+        ("Balanced", HitAction::SetPowerPlan(1)),
+        ("Performance", HitAction::SetPowerPlan(2)),
+    ];
+    let pad = 3.0 * scale;
+    let seg_w = (w - pad * 2.0) / 3.0;
+    for (i, (label, act)) in segs.into_iter().enumerate() {
+        let sx = x + pad + i as f32 * seg_w;
+        let sy = bar_y + pad;
+        let sh = footer_h - pad * 2.0;
+        let hov = is_hovered(hover_pos, sx, sy, seg_w, sh);
+        if hov || i == 1 {
+            canvas.fill_rounded_rect(
+                sx,
+                sy,
+                seg_w,
+                sh,
+                sh * 0.5,
+                sh * 0.5,
+                Rgba::WHITE.with_alpha(if hov { 0.18 } else { 0.11 }),
             );
         }
-
         canvas.draw_text(
             label,
-            tx + 3.0 * scale,
-            ty + cell_h * 0.64,
-            (cell_w - 6.0 * scale).max(16.0),
-            cell_h * 0.30,
+            sx,
+            sy,
+            seg_w,
+            sh,
             font,
             10.2 * scale,
-            active,
-            if active || hovered {
-                palette.text_primary
-            } else {
-                palette.text_secondary
-            },
+            i == 1,
+            palette.text_primary,
             TextAlign::Center,
         );
-
-        push_hit(hits, tx, ty, cell_w, cell_h, action);
+        push_hit(hits, sx, sy, seg_w, sh, act);
     }
 }
 
@@ -1611,7 +1742,24 @@ pub(super) fn draw_album_art(
 ) {
     let hairline = (0.75 * scale).max(0.5);
     if let Some((iw, ih, rgba)) = thumb {
-        canvas.draw_rgba_bitmap(rgba, *iw, *ih, x, y, w, h, r);
+        if *iw != *ih && *iw > 0 && *ih > 0 && (w - h).abs() < 2.0 {
+            // Center-crop ("cover" 1:1) non-square video/album thumbnails so they never stretch
+            let side = (*iw).min(*ih);
+            let ox = (*iw - side) / 2;
+            let oy = (*ih - side) / 2;
+            let mut cropped = Vec::with_capacity((side * side * 4) as usize);
+            let row_bytes = (side * 4) as usize;
+            let src_stride = (*iw * 4) as usize;
+            for r_idx in 0..side as usize {
+                let start = (oy as usize + r_idx) * src_stride + (ox as usize) * 4;
+                if start + row_bytes <= rgba.len() {
+                    cropped.extend_from_slice(&rgba[start..start + row_bytes]);
+                }
+            }
+            canvas.draw_rgba_bitmap(&cropped, side, side, x, y, w, h, r);
+        } else {
+            canvas.draw_rgba_bitmap(rgba, *iw, *ih, x, y, w, h, r);
+        }
         canvas.stroke_rounded_rect(x, y, w, h, r, r, hairline, Rgba::WHITE.with_alpha(0.14));
     } else {
         let top = Rgba::WHITE.with_alpha(0.12);

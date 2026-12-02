@@ -156,6 +156,21 @@ fn run_loop(state: AppState) {
                     }
                 }
             }
+
+            let raw_peak = unsafe { dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) }
+                .ok()
+                .and_then(|meter| unsafe { meter.GetPeakValue().ok() })
+                .unwrap_or(0.0);
+            let peak = if raw_peak.is_finite() {
+                raw_peak.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if let Ok(mut s) = state.lock() {
+                s.audio.master_peak = peak;
+            }
+        } else if let Ok(mut s) = state.lock() {
+            s.audio.master_peak = 0.0;
         }
 
         // 3. Poll default capture (mic) mute state

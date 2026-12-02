@@ -1133,7 +1133,7 @@ impl<'a> Canvas<'a> {
         let progress = progress.clamp(0.0, 1.0);
         let n = samples.len();
         let slot_w = w / n as f32;
-        let bar_w = (slot_w * 0.55).clamp(2.0, 4.0);
+        let bar_w = (slot_w * 0.46).clamp(1.6, 2.8);
         for (i, &amp) in samples.iter().enumerate() {
             let t = (i as f32 + 0.5) / n as f32;
             let bar_h = (amp.clamp(0.08, 1.0) * h).max(bar_w);

@@ -1,13 +1,13 @@
 use crate::config::{
     AnimationSpeed, FontChoice, IslandAlignment, IslandShape, MotionMode, PetKind, RestingMode,
-    SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
+    SettingsTheme, SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
 };
 use crate::services::ai_agents;
 use crate::theme::{Rgba, SurfacePalette};
 use crate::win32::d2d::TextAlign;
 
 use super::controls::UiBuilder;
-use super::{Action, BoolField, RectF, SettingsSnapshot, SliderId, BG_CONTROL};
+use super::{Action, BoolField, RectF, SettingsSnapshot, SliderId};
 
 // ---------------------------------------------------------------------------
 // All 11 Settings Sections
@@ -17,16 +17,37 @@ pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
     let cfg = &snap.cfg;
     b.group_title("CORE MODULES");
     b.switch_row(
-        "Enable Dynamic Island",
-        "Show the top-center interactive NotchMonard Island",
+        "Enable Notch / Dynamic Island",
+        "Show or hide the top-center interactive NotchMonard Island",
         cfg.island_enabled,
         BoolField::IslandEnabled,
+    );
+    b.switch_row(
+        "Hidden until hover",
+        "Show/Hide Notch on desktop until your cursor hovers the top center edge",
+        cfg.hidden_until_hover,
+        BoolField::HiddenUntilHover,
     );
     b.switch_row(
         "Enable NotchMonard Taskbar",
         "Detachable & top-bar dockable taskbar with live apps and widgets",
         cfg.taskbar_enabled,
         BoolField::TaskbarEnabled,
+    );
+    b.switch_row(
+        "Run at startup",
+        "Automatically launch NotchMonard when you sign in to Windows",
+        cfg.run_at_startup,
+        BoolField::RunAtStartup,
+    );
+    let settings_themes: Vec<_> = SettingsTheme::ALL
+        .iter()
+        .map(|&t| (t.label(), cfg.settings_theme == t, None, Action::SetSettingsTheme(t)))
+        .collect();
+    b.segmented_row(
+        "Settings theme",
+        "Match Windows system theme or force Dark / Light",
+        &settings_themes,
     );
     b.switch_row(
         "Keep Awake",
@@ -123,8 +144,8 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
     );
     b.slider_row(
         "Open size",
-        "Expanded panel scale factor",
-        (cfg.open_size_percent as f32 - 80.0) / 60.0,
+        "Expanded panel scale factor (100–200% in 10% steps)",
+        ((cfg.open_size_percent as f32 - 100.0) / 100.0).clamp(0.0, 1.0),
         &format!("{}%", cfg.open_size_percent),
         SliderId::OpenSizePercent,
     );
@@ -166,11 +187,27 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         })
         .collect();
     b.segmented_row("Surface", "Dark glass, graphite, pure black, or pastel tints", &surfaces);
+
+    let settings_themes: Vec<_> = SettingsTheme::ALL
+        .iter()
+        .map(|&t| (t.label(), cfg.settings_theme == t, None, Action::SetSettingsTheme(t)))
+        .collect();
+    b.segmented_row(
+        "Settings theme",
+        "Match Windows system theme or force Dark / Light",
+        &settings_themes,
+    );
 }
 
 pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     let cfg = &snap.cfg;
     b.group_title("INTERACTION & BEHAVIOR");
+    b.switch_row(
+        "Enable Notch / Dynamic Island",
+        "Turn the top-center NotchMonard Island on or off",
+        cfg.island_enabled,
+        BoolField::IslandEnabled,
+    );
     let alignments: Vec<_> = IslandAlignment::ALL
         .iter()
         .map(|&al| (al.label(), cfg.island_alignment == al, None, Action::SetIslandAlignment(al)))
@@ -194,8 +231,8 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     );
     b.slider_row(
         "Open delay",
-        "Hover dwell duration before automatically expanding",
-        cfg.open_delay_ms as f32 / 600.0,
+        "Hover dwell duration over the Notch before opening (50–300 ms)",
+        ((cfg.open_delay_ms as f32 - 50.0) / 250.0).clamp(0.0, 1.0),
         &format!("{} ms", cfg.open_delay_ms),
         SliderId::OpenDelayMs,
     );
@@ -217,6 +254,15 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         "Automatically hide the island during fullscreen games or videos",
         cfg.hide_in_fullscreen,
         BoolField::HideInFullscreen,
+    );
+
+    b.spacer(8.0);
+    b.group_title("NOW PLAYING & LYRICS");
+    b.switch_row(
+        "Live Lyrics (LRCLIB)",
+        "Look up synced lyrics from lrclib.net when a song is playing (no requests when off)",
+        cfg.lyrics_enabled,
+        BoolField::LyricsEnabled,
     );
 }
 
@@ -382,6 +428,35 @@ pub(super) fn build_panels(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         cfg.notifications_clock_times,
         BoolField::NotificationsClockTimes,
     );
+
+    b.spacer(6.0);
+    b.group_title("NOTIFICATION APP FILTERS");
+    let mut filter_apps: Vec<String> = snap.seen_notification_apps.clone();
+    for ex in &cfg.excluded_notification_apps {
+        if !filter_apps.iter().any(|a| a.eq_ignore_ascii_case(ex)) {
+            filter_apps.push(ex.clone());
+        }
+    }
+    for app_name in filter_apps {
+        let excluded = cfg.is_notification_app_excluded(&app_name);
+        let sub = if excluded {
+            "Excluded — notifications from this app will not appear in Notch"
+        } else {
+            "Allowed — notifications from this app appear in Notch"
+        };
+        let btn_label = if excluded { "Allow" } else { "Exclude" };
+        b.action_row(
+            &app_name,
+            sub,
+            btn_label,
+            if excluded {
+                Some(crate::theme::Rgba::from_hex_alpha(0xEF4444, 0.28))
+            } else {
+                None
+            },
+            Action::ToggleNotificationAppExclusion(app_name.clone()),
+        );
+    }
 
     b.spacer(8.0);
     b.group_title("PRODUCTIVITY PANELS");
@@ -558,7 +633,7 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
     let port_r = RectF::new(minus_r.x + btn_sz + 6.0 * s, cy, port_w, btn_sz);
     let plus_r = RectF::new(port_r.x + port_w + 6.0 * s, cy, btn_sz, btn_sz);
     b.draw_button(minus_r, "-", None, Action::AdjustObsPort(-1));
-    b.c.fill_rounded_rect(port_r.x, port_r.y, port_r.w, port_r.h, 7.0 * s, 7.0 * s, Rgba::from_hex(BG_CONTROL));
+    b.c.fill_rounded_rect(port_r.x, port_r.y, port_r.w, port_r.h, 7.0 * s, 7.0 * s, b.pal.bg_control);
     b.c.draw_text(
         &cfg.obs_port.to_string(),
         port_r.x,
@@ -568,7 +643,7 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
         b.font,
         13.5 * s,
         true,
-        Rgba::from_hex(0xF8FAFC),
+        b.pal.text_primary,
         TextAlign::Center,
     );
     b.draw_button(plus_r, "+", None, Action::AdjustObsPort(1));
@@ -709,7 +784,7 @@ pub(super) fn build_about(b: &mut UiBuilder<'_, '_>) {
         b.font,
         20.0 * s,
         true,
-        Rgba::from_hex(0xF8FAFC),
+        b.pal.text_primary,
         TextAlign::Left,
     );
     b.c.draw_text_wrapped(
@@ -721,7 +796,7 @@ pub(super) fn build_about(b: &mut UiBuilder<'_, '_>) {
         b.font,
         13.5 * s,
         false,
-        Rgba::from_hex(0x94A3B8),
+        b.pal.text_secondary,
     );
     b.y += hero_h + 14.0 * s;
 

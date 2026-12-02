@@ -11,27 +11,29 @@ use crate::ui::icons::{draw_icon, IconId};
 use crate::win32::d2d::{Canvas, NotchEdge, TextAlign};
 
 use super::{
-    Action, BoolField, ClickTarget, RectF, SettingsSection, SettingsSnapshot, SliderId, Spring1,
-    BG_CARD, BG_CONTROL, BG_CONTROL_HOVER, BG_SIDEBAR, SIDEBAR_W,
+    Action, BoolField, ClickTarget, RectF, SettingsPalette, SettingsSection, SettingsSnapshot,
+    SliderId, Spring1, SIDEBAR_W,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_sidebar(
     c: &Canvas<'_>,
     h: f32,
     s: f32,
     font: &str,
+    pal: &SettingsPalette,
     active: SettingsSection,
     hover: Option<(f32, f32)>,
     targets: &mut Vec<ClickTarget>,
 ) {
     let sidebar_w = SIDEBAR_W * s;
-    c.fill_rect(0.0, 0.0, sidebar_w, h, Rgba::from_hex(BG_SIDEBAR));
+    c.fill_rect(0.0, 0.0, sidebar_w, h, pal.bg_sidebar);
     c.fill_rect(
         sidebar_w - 1.0,
         0.0,
         1.0,
         h,
-        Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+        pal.border_hairline,
     );
 
     // Brand Header: sleek monochrome "N" badge + NotchMonard + v0.1.0
@@ -43,7 +45,7 @@ pub(super) fn draw_sidebar(
         badge.h,
         8.0 * s,
         8.0 * s,
-        Rgba::from_hex_alpha(0xFFFFFF, 0.09),
+        pal.sidebar_badge_bg,
     );
     c.stroke_rounded_rect(
         badge.x,
@@ -53,7 +55,7 @@ pub(super) fn draw_sidebar(
         8.0 * s,
         8.0 * s,
         1.0,
-        Rgba::from_hex_alpha(0xFFFFFF, 0.14),
+        pal.sidebar_badge_border,
     );
     c.draw_text(
         "N",
@@ -64,7 +66,7 @@ pub(super) fn draw_sidebar(
         font,
         16.0 * s,
         true,
-        Rgba::WHITE,
+        pal.sidebar_badge_fg,
         TextAlign::Center,
     );
     c.draw_text(
@@ -76,7 +78,7 @@ pub(super) fn draw_sidebar(
         font,
         15.5 * s,
         true,
-        Rgba::from_hex(0xF8FAFC),
+        pal.text_primary,
         TextAlign::Left,
     );
     c.draw_text(
@@ -88,7 +90,7 @@ pub(super) fn draw_sidebar(
         font,
         11.5 * s,
         false,
-        Rgba::from_hex_alpha(0xFFFFFF, 0.42),
+        pal.text_muted,
         TextAlign::Left,
     );
 
@@ -97,7 +99,7 @@ pub(super) fn draw_sidebar(
         64.0 * s,
         sidebar_w - 32.0 * s,
         1.0,
-        Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+        pal.border_hairline,
     );
 
     let mut y = 76.0 * s;
@@ -114,9 +116,14 @@ pub(super) fn draw_sidebar(
                 item.h,
                 8.0 * s,
                 8.0 * s,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.08),
+                pal.sidebar_active_bg,
             );
-            c.fill_circle(item.x + item.w - 12.0 * s, item.y + item.h * 0.5, 3.0 * s, Rgba::WHITE);
+            c.fill_circle(
+                item.x + item.w - 12.0 * s,
+                item.y + item.h * 0.5,
+                3.0 * s,
+                pal.sidebar_active_fg,
+            );
         } else if is_hov {
             c.fill_rounded_rect(
                 item.x,
@@ -125,16 +132,16 @@ pub(super) fn draw_sidebar(
                 item.h,
                 8.0 * s,
                 8.0 * s,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.04),
+                pal.sidebar_hover_bg,
             );
         }
 
         let fg = if is_act {
-            Rgba::WHITE
+            pal.sidebar_active_fg
         } else if is_hov {
-            Rgba::from_hex_alpha(0xFFFFFF, 0.85)
+            pal.sidebar_hover_fg
         } else {
-            Rgba::from_hex_alpha(0xFFFFFF, 0.56)
+            pal.sidebar_fg
         };
 
         draw_icon(
@@ -176,6 +183,7 @@ pub(super) fn draw_live_preview_banner(
     s: f32,
     snap: &SettingsSnapshot,
     font: &str,
+    pal: &SettingsPalette,
     show_taskbar_preview: bool,
     preview_open: bool,
     hover: Option<(f32, f32)>,
@@ -388,7 +396,7 @@ pub(super) fn draw_live_preview_banner(
         14.0 * s,
         14.0 * s,
         1.0,
-        Rgba::from_hex_alpha(0xFFFFFF, 0.10),
+        pal.banner_border,
     );
 }
 
@@ -552,6 +560,7 @@ fn draw_preview_pet(c: &Canvas<'_>, cx: f32, cy: f32, kind: PetKind, accent: Rgb
 pub(super) struct UiBuilder<'a, 'b> {
     pub(super) c: &'a Canvas<'b>,
     pub(super) font: &'a str,
+    pub(super) pal: &'a SettingsPalette,
     pub(super) s: f32,
     pub(super) x: f32,
     pub(super) w: f32,
@@ -576,7 +585,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             self.font,
             12.0 * s,
             true,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.45),
+            self.pal.text_muted,
             TextAlign::Left,
         );
         self.y += 24.0 * s;
@@ -589,7 +598,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             r.y + r.h - 1.0,
             r.w,
             1.0,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+            self.pal.border_hairline,
         );
         r
     }
@@ -597,7 +606,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     pub(super) fn row_card_bg(&self, h: f32) -> RectF {
         let s = self.s;
         let r = RectF::new(self.x, self.y, self.w, h);
-        self.c.fill_rounded_rect(r.x, r.y, r.w, r.h, 11.0 * s, 11.0 * s, Rgba::from_hex(BG_CARD));
+        self.c.fill_rounded_rect(r.x, r.y, r.w, r.h, 11.0 * s, 11.0 * s, self.pal.bg_card);
         self.c.stroke_rounded_rect(
             r.x,
             r.y,
@@ -606,7 +615,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             11.0 * s,
             11.0 * s,
             1.0,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.07),
+            self.pal.border_hairline,
         );
         r
     }
@@ -631,9 +640,9 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         let tc = t.clamp(0.0, 1.0);
 
         let off = if hov {
-            Rgba::from_hex_alpha(0xFFFFFF, 0.16)
+            self.pal.switch_off_hover
         } else {
-            Rgba::from_hex_alpha(0xFFFFFF, 0.10)
+            self.pal.switch_off_bg
         };
         let track_col = off.lerp(Rgba::from_hex(0x34C759), tc);
         self.c.fill_rounded_rect(sw.x, sw.y, sw.w, sw.h, sw_h * 0.5, sw_h * 0.5, track_col);
@@ -646,7 +655,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 sw_h * 0.5,
                 sw_h * 0.5,
                 1.0,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.12 * (1.0 - tc)),
+                self.pal.switch_off_border.with_alpha(self.pal.switch_off_border.a * (1.0 - tc)),
             );
         }
 
@@ -695,7 +704,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             self.font,
             13.5 * s,
             true,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.85),
+            self.pal.text_primary,
             TextAlign::Right,
         );
 
@@ -713,7 +722,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             track_h,
             track_h * 0.5,
             track_h * 0.5,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+            self.pal.slider_track_bg,
         );
         self.c.fill_rounded_rect(
             track_x,
@@ -722,12 +731,12 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             track_h,
             track_h * 0.5,
             track_h * 0.5,
-            Rgba::WHITE,
+            self.pal.slider_fill,
         );
         let thumb_x = track_x + track_w * ratio;
         let thumb_r = if self.is_hovered(hit_rect) { 8.5 * s } else { 7.5 * s };
-        self.c.fill_circle(thumb_x, track_cy, thumb_r, Rgba::WHITE);
-        self.c.stroke_circle(thumb_x, track_cy, thumb_r, 1.5, Rgba::from_hex(0x060608));
+        self.c.fill_circle(thumb_x, track_cy, thumb_r, self.pal.slider_thumb);
+        self.c.stroke_circle(thumb_x, track_cy, thumb_r, 1.5, self.pal.slider_thumb_ring);
 
         self.targets.push(ClickTarget {
             rect: hit_rect,
@@ -747,7 +756,8 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         if single_line {
             let h = if subtitle.is_empty() { 56.0 * s } else { 68.0 * s };
             let r = self.flat_row(h);
-            let seg_w = (items.len() as f32 * 102.0 * s).min(r.w * 0.62);
+            let max_share = if items.len() >= 5 { 0.68 } else { 0.62 };
+            let seg_w = (items.len() as f32 * 102.0 * s).min(r.w * max_share);
             self.draw_row_labels(r, title, subtitle, seg_w + 22.0 * s);
 
             let cont_h = 34.0 * s;
@@ -759,7 +769,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 cont.h,
                 9.0 * s,
                 9.0 * s,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+                self.pal.pill_track_bg,
             );
             self.c.stroke_rounded_rect(
                 cont.x,
@@ -769,7 +779,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 9.0 * s,
                 9.0 * s,
                 1.0,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.08),
+                self.pal.pill_track_border,
             );
 
             let pad = 3.0 * s;
@@ -796,7 +806,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 self.font,
                 16.0 * s,
                 true,
-                Rgba::from_hex(0xF8FAFC),
+                self.pal.text_primary,
                 TextAlign::Left,
             );
             if !subtitle.is_empty() {
@@ -809,7 +819,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                     self.font,
                     13.5 * s,
                     false,
-                    Rgba::from_hex_alpha(0xFFFFFF, 0.50),
+                    self.pal.text_secondary,
                     TextAlign::Left,
                 );
             }
@@ -836,7 +846,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                         pill.h,
                         8.0 * s,
                         8.0 * s,
-                        Rgba::from_hex_alpha(0xFFFFFF, 0.05),
+                        self.pal.pill_inactive_bg,
                     );
                     self.c.stroke_rounded_rect(
                         pill.x,
@@ -846,7 +856,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                         8.0 * s,
                         8.0 * s,
                         1.0,
-                        Rgba::from_hex_alpha(0xFFFFFF, 0.08),
+                        self.pal.pill_track_border,
                     );
                 }
                 self.draw_seg_pill(pill, label, *active, *dot, act.clone());
@@ -859,7 +869,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         let s = self.s;
         let hov = self.is_hovered(pill);
         if active {
-            self.c.fill_rounded_rect(pill.x, pill.y, pill.w, pill.h, 7.0 * s, 7.0 * s, Rgba::WHITE);
+            self.c.fill_rounded_rect(pill.x, pill.y, pill.w, pill.h, 7.0 * s, 7.0 * s, self.pal.pill_active_bg);
         } else if hov {
             self.c.fill_rounded_rect(
                 pill.x,
@@ -868,14 +878,14 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 pill.h,
                 7.0 * s,
                 7.0 * s,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.09),
+                self.pal.pill_inactive_hover,
             );
         }
 
         let fg = if active {
-            Rgba::from_hex(0x060608)
+            self.pal.pill_active_fg
         } else {
-            Rgba::from_hex(0xCBD5E1)
+            self.pal.pill_inactive_fg
         };
 
         if let Some(dot_col) = dot {
@@ -885,7 +895,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 pill.y + pill.h * 0.5,
                 5.0 * s,
                 1.0,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.25),
+                self.pal.border_control,
             );
             self.c.draw_text(
                 label,
@@ -944,21 +954,41 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     pub(super) fn draw_button(&mut self, btn: RectF, label: &str, accent_bg: Option<Rgba>, action: Action) {
         let s = self.s;
         let hov = self.is_hovered(btn);
-        let bg = match accent_bg {
+        let (bg, fg, border) = match accent_bg {
             Some(col) => {
-                if hov {
+                let fill = if self.pal.is_light {
+                    let base_a = col.a.max(0.88);
+                    col.with_alpha(if hov { (base_a + 0.12).min(1.0) } else { base_a })
+                } else if hov {
                     col.with_alpha((col.a + 0.14).min(1.0))
                 } else {
                     col
-                }
+                };
+                (
+                    fill,
+                    Rgba::WHITE,
+                    if self.pal.is_light {
+                        fill
+                    } else if hov {
+                        self.pal.border_control_hover
+                    } else {
+                        self.pal.border_control
+                    },
+                )
             }
-            None => {
+            None => (
                 if hov {
-                    Rgba::from_hex(BG_CONTROL_HOVER)
+                    self.pal.bg_control_hover
                 } else {
-                    Rgba::from_hex(BG_CONTROL)
-                }
-            }
+                    self.pal.bg_control
+                },
+                self.pal.text_primary,
+                if hov {
+                    self.pal.border_control_hover
+                } else {
+                    self.pal.border_control
+                },
+            ),
         };
         self.c.fill_rounded_rect(btn.x, btn.y, btn.w, btn.h, 8.0 * s, 8.0 * s, bg);
         self.c.stroke_rounded_rect(
@@ -969,7 +999,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             8.0 * s,
             8.0 * s,
             1.0,
-            Rgba::from_hex_alpha(0xFFFFFF, if hov { 0.22 } else { 0.12 }),
+            border,
         );
         self.c.draw_text(
             label,
@@ -980,7 +1010,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             self.font,
             13.5 * s,
             true,
-            Rgba::from_hex(0xF8FAFC),
+            fg,
             TextAlign::Center,
         );
         self.targets.push(ClickTarget {
@@ -994,7 +1024,15 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         let s = self.s;
         let h = 76.0 * s;
         let r = RectF::new(self.x, self.y, self.w, h);
-        self.c.fill_rounded_rect(r.x, r.y, r.w, r.h, 11.0 * s, 11.0 * s, accent.with_alpha(0.11));
+        self.c.fill_rounded_rect(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            11.0 * s,
+            11.0 * s,
+            accent.with_alpha(if self.pal.is_light { 0.09 } else { 0.11 }),
+        );
         self.c.stroke_rounded_rect(r.x, r.y, r.w, r.h, 11.0 * s, 11.0 * s, 1.0, accent.with_alpha(0.32));
         self.c.draw_text(
             title,
@@ -1017,7 +1055,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             self.font,
             13.0 * s,
             false,
-            Rgba::from_hex(0xCBD5E1),
+            self.pal.text_body,
         );
         self.y += h + 12.0 * s;
     }
@@ -1035,7 +1073,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             self.font,
             15.0 * s,
             false,
-            Rgba::from_hex(0xCBD5E1),
+            self.pal.text_body,
             TextAlign::Left,
         );
         let badge_w = (val.len() as f32 * 8.2 * s + 26.0 * s).clamp(74.0 * s, 260.0 * s);
@@ -1048,7 +1086,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             br.h,
             7.0 * s,
             7.0 * s,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+            self.pal.kbd_bg,
         );
         self.c.stroke_rounded_rect(
             br.x,
@@ -1058,7 +1096,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             7.0 * s,
             br.h.min(7.0 * s),
             1.0,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.10),
+            self.pal.kbd_border,
         );
         self.c.draw_text(
             val,
@@ -1069,7 +1107,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             self.font,
             13.0 * s,
             true,
-            Rgba::from_hex(0xF8FAFC),
+            self.pal.kbd_fg,
             TextAlign::Center,
         );
         self.y += h;
@@ -1088,7 +1126,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 self.font,
                 16.0 * s,
                 true,
-                Rgba::from_hex(0xF8FAFC),
+                self.pal.text_primary,
                 TextAlign::Left,
             );
         } else {
@@ -1101,7 +1139,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 self.font,
                 16.0 * s,
                 true,
-                Rgba::from_hex(0xF8FAFC),
+                self.pal.text_primary,
                 TextAlign::Left,
             );
             self.c.draw_text(
@@ -1113,7 +1151,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 self.font,
                 13.5 * s,
                 false,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.54),
+                self.pal.text_secondary,
                 TextAlign::Left,
             );
         }

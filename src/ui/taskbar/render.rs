@@ -54,11 +54,11 @@ pub(super) fn draw_top_bar(
     let (left_wing, right_wing) = if is_split {
         let gap_w = if cfg.island_enabled {
             let base = if island_w > 1.0 {
-                island_w + 20.0 * s
+                island_w + 24.0 * s
             } else {
                 SPLIT_GAP_W * s
             };
-            base.clamp(112.0 * s, (bar.w - 380.0 * s).max(160.0 * s))
+            base.clamp(112.0 * s, (bar.w - 220.0 * s).max(160.0 * s))
         } else {
             0.0
         };
@@ -67,9 +67,9 @@ pub(super) fn draw_top_bar(
             IslandAlignment::Center => bar.x + bar.w * 0.5,
             IslandAlignment::Right => bar.x + bar.w - 170.0 * s,
         };
-        let lw_w = (center_x - gap_w * 0.5 - bar.x).max(180.0 * s);
-        let rw_x = (center_x + gap_w * 0.5).min(bar.x + bar.w - 220.0 * s);
-        let rw_w = (bar.x + bar.w - rw_x).max(220.0 * s);
+        let lw_w = (center_x - gap_w * 0.5 - bar.x).max(96.0 * s);
+        let rw_x = (center_x + gap_w * 0.5).min(bar.x + bar.w - 110.0 * s);
+        let rw_w = (bar.x + bar.w - rw_x).max(110.0 * s);
         let lw = RectF::new(bar.x, bar.y, lw_w, bar.h);
         let rw = RectF::new(rw_x, bar.y, rw_w, bar.h);
         let pill_r = (10.0 * s).min(bar.h * 0.5);
@@ -95,6 +95,10 @@ pub(super) fn draw_top_bar(
             1.0,
             border_col,
         );
+        // Distinct 1px boundary line under each Split wing (never crossing inside the Notch)
+        let sep_col = p.accent.with_alpha(0.38);
+        c.fill_rect(lw.x, bar.y + bar.h + 2.0, lw.w, 1.0, sep_col);
+        c.fill_rect(rw.x, bar.y + bar.h + 2.0, rw.w, 1.0, sep_col);
         regions.push(HitRegion {
             rect: lw,
             target: HitTarget::Background,
@@ -109,6 +113,25 @@ pub(super) fn draw_top_bar(
     } else {
         // Full continuous flush Top Bar spanning left-to-right with 1px crisp bottom hairline
         draw_bar_shell(c, cfg, p, bar, radius, NotchEdge::Top, border_col);
+        let sep_col = p.accent.with_alpha(0.38);
+        if cfg.island_enabled && island_w > 1.0 {
+            let center_x = match cfg.island_alignment {
+                IslandAlignment::Left => bar.x + 170.0 * s,
+                IslandAlignment::Center => bar.x + bar.w * 0.5,
+                IslandAlignment::Right => bar.x + bar.w - 170.0 * s,
+            };
+            let gap_half = (island_w + 16.0 * s) * 0.5;
+            let gap_l = (center_x - gap_half).max(bar.x);
+            let gap_r = (center_x + gap_half).min(bar.x + bar.w);
+            if gap_l > bar.x {
+                c.fill_rect(bar.x, bar.y + bar.h + 2.0, gap_l - bar.x, 1.0, sep_col);
+            }
+            if gap_r < bar.x + bar.w {
+                c.fill_rect(gap_r, bar.y + bar.h + 2.0, (bar.x + bar.w) - gap_r, 1.0, sep_col);
+            }
+        } else {
+            c.fill_rect(bar.x, bar.y + bar.h + 2.0, bar.w, 1.0, sep_col);
+        }
         regions.push(HitRegion {
             rect: bar,
             target: HitTarget::Background,
@@ -116,9 +139,6 @@ pub(super) fn draw_top_bar(
         });
         (bar, bar)
     };
-
-    // Distinct 1px boundary line below Top Bar + Notch safe-zone so users can clearly see where the taskbar ends and apps begin
-    c.fill_rect(bar.x, bar.y + bar.h + 2.0, bar.w, 1.0, p.accent.with_alpha(0.38));
 
     // --- LEFT SIDE: Drag grip + Start + Running/Pinned Apps ---
     let cy = bar.y + bar.h * 0.5;

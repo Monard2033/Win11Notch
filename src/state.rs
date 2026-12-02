@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 
 use crate::config::AppConfig;
+use crate::theme::Rgba;
 
 pub type AppState = Arc<Mutex<SharedState>>;
 
@@ -79,6 +80,15 @@ pub enum MediaCommand {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct LyricsState {
+    pub current_track_key: String,
+    pub lines: Vec<(f64, String)>,
+    pub plain_text: Option<String>,
+    pub current_line: String,
+    pub loading: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct MediaState {
     pub title: String,
     pub artist: String,
@@ -90,6 +100,7 @@ pub struct MediaState {
     pub source_app: String,
     pub thumbnail_rgba: Option<(u32, u32, Vec<u8>)>,
     pub visualizer_bars: [f32; 12],
+    pub lyrics: LyricsState,
     pub pending_commands: VecDeque<MediaCommand>,
 }
 
@@ -132,6 +143,7 @@ pub struct AudioState {
     pub master_volume: f32,
     pub master_muted: bool,
     pub mic_muted: bool,
+    pub master_peak: f32,
     pub sessions: Vec<AppAudioSession>,
     pub pending_commands: VecDeque<AudioCommand>,
 }
@@ -142,6 +154,7 @@ impl Default for AudioState {
             master_volume: 0.5,
             master_muted: false,
             mic_muted: false,
+            master_peak: 0.0,
             sessions: Vec::new(),
             pending_commands: VecDeque::new(),
         }
@@ -246,6 +259,7 @@ pub struct NotificationItem {
     pub body: String,
     pub timestamp: String,
     pub kind: NoticeKind,
+    pub accent_color: Option<Rgba>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +268,7 @@ pub struct ActiveNotice {
     pub subtitle: String,
     pub value: Option<f32>,
     pub kind: NoticeKind,
+    pub accent_color: Option<Rgba>,
     pub expires_at: Instant,
 }
 
@@ -575,6 +590,7 @@ pub struct SharedState {
     pub downloads: Vec<DownloadItem>,
     pub notifications: Vec<NotificationItem>,
     pub active_notice: Option<ActiveNotice>,
+    pub seen_notification_apps: Vec<String>,
     pub timer: TimerState,
     pub scratchpad: ScratchpadState,
     pub agents: Vec<AgentSession>,
@@ -622,6 +638,18 @@ impl SharedState {
             downloads: Vec::new(),
             notifications: Vec::new(),
             active_notice: None,
+            seen_notification_apps: vec![
+                "Telegram".to_string(),
+                "Discord".to_string(),
+                "WhatsApp".to_string(),
+                "Brave".to_string(),
+                "Chrome".to_string(),
+                "Microsoft Edge".to_string(),
+                "Slack".to_string(),
+                "Microsoft Teams".to_string(),
+                "Outlook".to_string(),
+                "Steam".to_string(),
+            ],
             timer: TimerState::default(),
             scratchpad: ScratchpadState::default(),
             agents: Vec::new(),
@@ -672,6 +700,18 @@ impl SharedState {
         value: Option<f32>,
         kind: NoticeKind,
     ) {
+        self.push_notice_with_color(title, subtitle, value, kind, None);
+    }
+
+    /// Show a temporary pill/toast notice with an optional app-derived border accent color.
+    pub fn push_notice_with_color(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        value: Option<f32>,
+        kind: NoticeKind,
+        accent_color: Option<Rgba>,
+    ) {
         let base_secs = match kind {
             NoticeKind::Volume | NoticeKind::Brightness => 2,
             _ => self.config.notification_time_sec.max(2) as u64,
@@ -686,6 +726,7 @@ impl SharedState {
             subtitle: subtitle.into(),
             value,
             kind,
+            accent_color,
             expires_at: Instant::now() + Duration::from_secs(duration_secs),
         });
         self.dirty_island = true;
@@ -699,8 +740,34 @@ impl SharedState {
         body: impl Into<String>,
         kind: NoticeKind,
     ) {
-        let id = self.next_uid();
+        self.push_notification_with_color(app, title, body, kind, None);
+    }
+
+    /// Record a notification with optional app-icon accent color, honoring per-app exclusions.
+    pub fn push_notification_with_color(
+        &mut self,
+        app: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        kind: NoticeKind,
+        accent_color: Option<Rgba>,
+    ) {
         let app_str = app.into();
+        let trimmed_app = app_str.trim();
+        if !trimmed_app.is_empty()
+            && !self
+                .seen_notification_apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(trimmed_app))
+        {
+            self.seen_notification_apps.push(trimmed_app.to_string());
+            self.dirty_settings = true;
+        }
+        if self.config.is_notification_app_excluded(&app_str) {
+            return;
+        }
+
+        let id = self.next_uid();
         let title_str = title.into();
         let body_str = body.into();
         let timestamp = if self.config.notifications_clock_times {
@@ -718,6 +785,7 @@ impl SharedState {
                 body: body_str.clone(),
                 timestamp,
                 kind,
+                accent_color,
             },
         );
         if self.notifications.len() > 60 {
@@ -730,7 +798,7 @@ impl SharedState {
             } else {
                 body_str
             };
-            self.push_notice(title_str, sub, None, kind);
+            self.push_notice_with_color(title_str, sub, None, kind, accent_color);
         }
         self.dirty_island = true;
     }

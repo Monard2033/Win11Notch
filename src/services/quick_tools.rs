@@ -2,14 +2,14 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, ShellExecuteW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
@@ -114,6 +114,31 @@ pub fn empty_recycle_bin() {
     }
 }
 
+/// Return `true` if Windows is currently using Light Mode for apps (`AppsUseLightTheme == 1`).
+pub fn is_windows_light_theme() -> bool {
+    let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let apps_val = w!("AppsUseLightTheme");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut cur_light: u32 = 0;
+        let mut data_len = std::mem::size_of::<u32>() as u32;
+        let mut val_type = REG_VALUE_TYPE(0);
+        let res = RegQueryValueExW(
+            hkey,
+            apps_val,
+            None,
+            Some(&mut val_type),
+            Some((&mut cur_light as *mut u32) as *mut u8),
+            Some(&mut data_len),
+        );
+        let _ = RegCloseKey(hkey);
+        res.is_ok() && cur_light == 1
+    }
+}
+
 /// Toggle Windows 11 Dark / Light mode in HKCU Personalize registry keys and broadcast
 /// `WM_SETTINGCHANGE`. Returns `Ok(true)` if Dark Mode is now enabled, `Ok(false)` for Light Mode.
 pub fn toggle_windows_dark_mode() -> Result<bool, String> {
@@ -185,4 +210,88 @@ pub fn toggle_windows_dark_mode() -> Result<bool, String> {
 pub fn probe_obs_websocket(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+const RUN_SUBKEY: windows::core::PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE_NAME: windows::core::PCWSTR = w!("Win11Notch");
+
+/// Enable or disable running Win11Notch at Windows user logon via
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Win11Notch`.
+pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if enabled {
+            let open_res = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                0,
+                KEY_READ | KEY_WRITE,
+                &mut hkey,
+            );
+            if open_res.is_err() {
+                let create_res = RegCreateKeyW(HKEY_CURRENT_USER, RUN_SUBKEY, &mut hkey);
+                if create_res.is_err() {
+                    return Err(format!(
+                        "Failed to open or create Run registry key: {create_res:?}"
+                    ));
+                }
+            }
+
+            let exe_path = std::env::current_exe()
+                .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
+            let quoted = format!("\"{}\"", exe_path.display());
+            let bytes: Vec<u8> = quoted
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+
+            let set_res = RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(&bytes));
+            let _ = RegCloseKey(hkey);
+            if set_res.is_err() {
+                return Err(format!("Failed to write Run registry value: {set_res:?}"));
+            }
+            Ok(())
+        } else {
+            let open_res = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                0,
+                KEY_WRITE,
+                &mut hkey,
+            );
+            if open_res.is_err() {
+                return Ok(());
+            }
+            let del_res = RegDeleteValueW(hkey, RUN_VALUE_NAME);
+            let _ = RegCloseKey(hkey);
+            if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+                return Err(format!("Failed to delete Run registry value: {del_res:?}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Return `true` if `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Win11Notch` is present.
+pub fn is_run_at_startup_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut val_type = REG_VALUE_TYPE(0);
+        let mut data_len: u32 = 0;
+        let res = RegQueryValueExW(
+            hkey,
+            RUN_VALUE_NAME,
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut data_len),
+        );
+        let _ = RegCloseKey(hkey);
+        res.is_ok() && data_len > 2
+    }
 }

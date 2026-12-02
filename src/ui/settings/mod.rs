@@ -9,7 +9,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::ffi::c_void;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -27,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AnimationSpeed, AppConfig, FontChoice, IslandAlignment, IslandShape, MotionMode, PetKind,
-    RestingMode, SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
+    RestingMode, SettingsTheme, SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
 };
 use crate::services::{ai_agents, quick_tools};
 use crate::state::{AppState, AudioCommand, NoticeKind};
@@ -52,12 +54,141 @@ fn compute_res_scale() -> f32 {
     ((mon.height() as f32 / 900.0) * 0.70).clamp(0.75, 1.60)
 }
 
-// NotchPixel ultra-clean pitch-black palette
-const BG_APP: u32 = 0x060608;
-pub(super) const BG_SIDEBAR: u32 = 0x050507;
-pub(super) const BG_CARD: u32 = 0x0D0D11;
-pub(super) const BG_CONTROL: u32 = 0x16161C;
-pub(super) const BG_CONTROL_HOVER: u32 = 0x22222A;
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SettingsPalette {
+    pub(super) is_light: bool,
+    pub(super) bg_app: Rgba,
+    pub(super) bg_sidebar: Rgba,
+    pub(super) bg_card: Rgba,
+    pub(super) bg_control: Rgba,
+    pub(super) bg_control_hover: Rgba,
+    pub(super) text_primary: Rgba,
+    pub(super) text_secondary: Rgba,
+    pub(super) text_body: Rgba,
+    pub(super) text_muted: Rgba,
+    pub(super) border_hairline: Rgba,
+    pub(super) border_control: Rgba,
+    pub(super) border_control_hover: Rgba,
+    pub(super) sidebar_badge_bg: Rgba,
+    pub(super) sidebar_badge_border: Rgba,
+    pub(super) sidebar_badge_fg: Rgba,
+    pub(super) sidebar_active_bg: Rgba,
+    pub(super) sidebar_active_fg: Rgba,
+    pub(super) sidebar_hover_bg: Rgba,
+    pub(super) sidebar_hover_fg: Rgba,
+    pub(super) sidebar_fg: Rgba,
+    pub(super) pill_track_bg: Rgba,
+    pub(super) pill_track_border: Rgba,
+    pub(super) pill_active_bg: Rgba,
+    pub(super) pill_active_fg: Rgba,
+    pub(super) pill_inactive_bg: Rgba,
+    pub(super) pill_inactive_hover: Rgba,
+    pub(super) pill_inactive_fg: Rgba,
+    pub(super) switch_off_bg: Rgba,
+    pub(super) switch_off_hover: Rgba,
+    pub(super) switch_off_border: Rgba,
+    pub(super) slider_track_bg: Rgba,
+    pub(super) slider_fill: Rgba,
+    pub(super) slider_thumb: Rgba,
+    pub(super) slider_thumb_ring: Rgba,
+    pub(super) scrollbar_thumb: Rgba,
+    pub(super) banner_border: Rgba,
+    pub(super) kbd_bg: Rgba,
+    pub(super) kbd_border: Rgba,
+    pub(super) kbd_fg: Rgba,
+}
+
+impl SettingsPalette {
+    pub(super) fn new(light: bool) -> Self {
+        if light {
+            Self {
+                is_light: true,
+                bg_app: Rgba::from_hex(0xFFFFFF),
+                bg_sidebar: Rgba::from_hex(0xF7F7F9),
+                bg_card: Rgba::from_hex(0xF9FAFB),
+                bg_control: Rgba::from_hex(0xF3F4F6),
+                bg_control_hover: Rgba::from_hex(0xE5E7EB),
+                text_primary: Rgba::from_hex(0x111827),
+                text_secondary: Rgba::from_hex(0x6B7280),
+                text_body: Rgba::from_hex(0x374151),
+                text_muted: Rgba::from_hex(0x6B7280),
+                border_hairline: Rgba::from_hex(0xE5E7EB),
+                border_control: Rgba::from_hex(0xD1D5DB),
+                border_control_hover: Rgba::from_hex(0x9CA3AF),
+                sidebar_badge_bg: Rgba::from_hex(0x111827),
+                sidebar_badge_border: Rgba::from_hex(0x111827),
+                sidebar_badge_fg: Rgba::WHITE,
+                sidebar_active_bg: Rgba::from_hex(0x111827),
+                sidebar_active_fg: Rgba::WHITE,
+                sidebar_hover_bg: Rgba::from_hex_alpha(0x111827, 0.06),
+                sidebar_hover_fg: Rgba::from_hex(0x111827),
+                sidebar_fg: Rgba::from_hex(0x4B5563),
+                pill_track_bg: Rgba::from_hex(0xF3F4F6),
+                pill_track_border: Rgba::from_hex(0xE5E7EB),
+                pill_active_bg: Rgba::from_hex(0x111827),
+                pill_active_fg: Rgba::WHITE,
+                pill_inactive_bg: Rgba::from_hex(0xF9FAFB),
+                pill_inactive_hover: Rgba::from_hex(0xE5E7EB),
+                pill_inactive_fg: Rgba::from_hex(0x374151),
+                switch_off_bg: Rgba::from_hex(0xD1D5DB),
+                switch_off_hover: Rgba::from_hex(0x9CA3AF),
+                switch_off_border: Rgba::from_hex(0xCBD5E1),
+                slider_track_bg: Rgba::from_hex(0xE5E7EB),
+                slider_fill: Rgba::from_hex(0x111827),
+                slider_thumb: Rgba::from_hex(0x111827),
+                slider_thumb_ring: Rgba::WHITE,
+                scrollbar_thumb: Rgba::from_hex_alpha(0x111827, 0.22),
+                banner_border: Rgba::from_hex(0xE5E7EB),
+                kbd_bg: Rgba::from_hex(0xF3F4F6),
+                kbd_border: Rgba::from_hex(0xE5E7EB),
+                kbd_fg: Rgba::from_hex(0x111827),
+            }
+        } else {
+            Self {
+                is_light: false,
+                bg_app: Rgba::from_hex(0x060608),
+                bg_sidebar: Rgba::from_hex(0x050507),
+                bg_card: Rgba::from_hex(0x0D0D11),
+                bg_control: Rgba::from_hex(0x16161C),
+                bg_control_hover: Rgba::from_hex(0x22222A),
+                text_primary: Rgba::from_hex(0xF8FAFC),
+                text_secondary: Rgba::from_hex(0x94A3B8),
+                text_body: Rgba::from_hex(0xCBD5E1),
+                text_muted: Rgba::from_hex_alpha(0xFFFFFF, 0.45),
+                border_hairline: Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+                border_control: Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                border_control_hover: Rgba::from_hex_alpha(0xFFFFFF, 0.22),
+                sidebar_badge_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.09),
+                sidebar_badge_border: Rgba::from_hex_alpha(0xFFFFFF, 0.14),
+                sidebar_badge_fg: Rgba::WHITE,
+                sidebar_active_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.08),
+                sidebar_active_fg: Rgba::WHITE,
+                sidebar_hover_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.04),
+                sidebar_hover_fg: Rgba::from_hex_alpha(0xFFFFFF, 0.85),
+                sidebar_fg: Rgba::from_hex_alpha(0xFFFFFF, 0.56),
+                pill_track_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+                pill_track_border: Rgba::from_hex_alpha(0xFFFFFF, 0.08),
+                pill_active_bg: Rgba::WHITE,
+                pill_active_fg: Rgba::from_hex(0x060608),
+                pill_inactive_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.05),
+                pill_inactive_hover: Rgba::from_hex_alpha(0xFFFFFF, 0.09),
+                pill_inactive_fg: Rgba::from_hex(0xCBD5E1),
+                switch_off_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.10),
+                switch_off_hover: Rgba::from_hex_alpha(0xFFFFFF, 0.16),
+                switch_off_border: Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                slider_track_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                slider_fill: Rgba::WHITE,
+                slider_thumb: Rgba::WHITE,
+                slider_thumb_ring: Rgba::from_hex(0x060608),
+                scrollbar_thumb: Rgba::from_hex_alpha(0xFFFFFF, 0.22),
+                banner_border: Rgba::from_hex_alpha(0xFFFFFF, 0.10),
+                kbd_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.06),
+                kbd_border: Rgba::from_hex_alpha(0xFFFFFF, 0.10),
+                kbd_fg: Rgba::from_hex(0xF8FAFC),
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -188,6 +319,7 @@ pub(super) enum Action {
     SetFont(FontChoice),
     SetSurface(SurfaceStyle),
     SetAnimSpeed(AnimationSpeed),
+    SetSettingsTheme(SettingsTheme),
     SetTaskbarPosition(TaskbarPosition),
     SetTaskbarStyle(IslandShape),
     SetTaskbarLayout(TaskbarLayout),
@@ -207,6 +339,7 @@ pub(super) enum Action {
     ToolColorPicker,
     ToolDarkMode,
     ToolEmptyRecycleBin,
+    ToggleNotificationAppExclusion(String),
     SliderTrack {
         id: SliderId,
         track_x: f32,
@@ -218,6 +351,8 @@ pub(super) enum Action {
 pub(super) enum BoolField {
     IslandEnabled,
     TaskbarEnabled,
+    RunAtStartup,
+    LyricsEnabled,
     KeepAwake,
     HigherContrast,
     ReduceMotion,
@@ -316,6 +451,7 @@ struct SettingsInner {
     last_frame: Instant,
     anim_active: bool,
     local_dirty: bool,
+    last_light_theme: Option<bool>,
 }
 
 /// Native dark Windows 11 Settings Window for NotchMonard.
@@ -388,6 +524,7 @@ impl SettingsWindow {
             last_frame: Instant::now(),
             anim_active: false,
             local_dirty: true,
+            last_light_theme: None,
         }));
 
         unsafe {
@@ -532,6 +669,7 @@ pub(super) struct SettingsSnapshot {
     pub(super) clipboard_count: usize,
     pub(super) files_count: usize,
     pub(super) notif_count: usize,
+    pub(super) seen_notification_apps: Vec<String>,
     pub(super) agents_count: usize,
     pub(super) last_color: Option<String>,
     pub(super) media_title: String,
@@ -557,6 +695,7 @@ impl SettingsInner {
             clipboard_count: s.clipboard.len(),
             files_count: s.shelf_files.len(),
             notif_count: s.notifications.len(),
+            seen_notification_apps: s.seen_notification_apps.clone(),
             agents_count: s.agents.len(),
             last_color: s.color_picker_result.clone(),
             media_title: s.media.title.clone(),
@@ -576,6 +715,16 @@ impl SettingsInner {
         }
 
         let font = resolve_font_family(snap.cfg.font_family);
+        let is_light = match snap.cfg.settings_theme {
+            SettingsTheme::Light => true,
+            SettingsTheme::Dark => false,
+            SettingsTheme::System => quick_tools::is_windows_light_theme(),
+        };
+        let pal = SettingsPalette::new(is_light);
+        if self.last_light_theme != Some(pal.is_light) {
+            self.last_light_theme = Some(pal.is_light);
+            set_titlebar_dark(self.hwnd, !pal.is_light);
+        }
         let s = self.res_scale;
         let sidebar_w = SIDEBAR_W * s;
         let section = self.section;
@@ -604,10 +753,10 @@ impl SettingsInner {
         };
         let _ = surface.draw(&engine, |c| {
             targets.clear();
-            c.clear(Rgba::from_hex(BG_APP));
+            c.clear(pal.bg_app);
 
             // --- LEFT SIDEBAR ---
-            draw_sidebar(c, h, s, font, section, hover, &mut targets);
+            draw_sidebar(c, h, s, font, &pal, section, hover, &mut targets);
 
             // --- RIGHT CONTENT VIEWPORT ---
             let content_x = sidebar_w;
@@ -629,7 +778,7 @@ impl SettingsInner {
                 font,
                 28.0 * s,
                 true,
-                Rgba::from_hex(0xF8FAFC),
+                pal.text_primary,
                 TextAlign::Left,
             );
             y += 38.0 * s;
@@ -642,7 +791,7 @@ impl SettingsInner {
                 font,
                 14.5 * s,
                 false,
-                Rgba::from_hex(0x94A3B8),
+                pal.text_secondary,
                 TextAlign::Left,
             );
             y += 32.0 * s;
@@ -656,6 +805,7 @@ impl SettingsInner {
                     s,
                     &snap,
                     font,
+                    &pal,
                     section == SettingsSection::Taskbar,
                     preview_open,
                     hover,
@@ -667,6 +817,7 @@ impl SettingsInner {
             let mut b = UiBuilder {
                 c,
                 font,
+                pal: &pal,
                 s,
                 x: inner_x,
                 w: inner_w,
@@ -709,7 +860,7 @@ impl SettingsInner {
                     thumb_h,
                     2.0,
                     2.0,
-                    Rgba::from_hex_alpha(0xFFFFFF, 0.22),
+                    pal.scrollbar_thumb,
                 );
             }
 
@@ -861,13 +1012,15 @@ impl SettingsInner {
                     s.config.size_percent = (75.0 + ratio * 65.0).round() as u32;
                 }
                 SliderId::OpenSizePercent => {
-                    s.config.open_size_percent = (80.0 + ratio * 60.0).round() as u32;
+                    s.config.open_size_percent =
+                        (100 + ((ratio * 10.0).round() as u32) * 10).clamp(100, 200);
                 }
                 SliderId::CornerPercent => {
                     s.config.corner_percent = (ratio * 100.0).round() as u32;
                 }
                 SliderId::OpenDelayMs => {
-                    s.config.open_delay_ms = ((ratio * 600.0 / 10.0).round() * 10.0) as u32;
+                    s.config.open_delay_ms =
+                        (50 + ((ratio * 250.0 / 10.0).round() * 10.0) as u32).clamp(50, 300);
                 }
                 SliderId::NotificationTimeSec => {
                     s.config.notification_time_sec = (2.0 + ratio * 13.0).round() as u32;
@@ -901,11 +1054,19 @@ impl SettingsInner {
             }
             Action::ToggleBool(field) => {
                 let mut keep_awake_changed: Option<bool> = None;
+                let mut run_at_startup_changed: Option<bool> = None;
                 let mut restore_win_tb = false;
                 if let Ok(mut s) = self.state.lock() {
                     match field {
                         BoolField::IslandEnabled => s.config.island_enabled = !s.config.island_enabled,
                         BoolField::TaskbarEnabled => s.config.taskbar_enabled = !s.config.taskbar_enabled,
+                        BoolField::RunAtStartup => {
+                            s.config.run_at_startup = !s.config.run_at_startup;
+                            run_at_startup_changed = Some(s.config.run_at_startup);
+                        }
+                        BoolField::LyricsEnabled => {
+                            s.config.lyrics_enabled = !s.config.lyrics_enabled;
+                        }
                         BoolField::KeepAwake => {
                             s.config.keep_awake_enabled = !s.config.keep_awake_enabled;
                             s.keep_awake_active = s.config.keep_awake_enabled;
@@ -1005,6 +1166,14 @@ impl SettingsInner {
                 if let Some(enabled) = keep_awake_changed {
                     quick_tools::apply_keep_awake(enabled);
                 }
+                if let Some(enabled) = run_at_startup_changed {
+                    if let Err(err) = quick_tools::set_run_at_startup(enabled) {
+                        if let Ok(mut s) = self.state.lock() {
+                            s.push_notice("Startup Registry", err, None, NoticeKind::Warning);
+                            s.mark_all_dirty();
+                        }
+                    }
+                }
                 if restore_win_tb {
                     force_restore_windows_taskbar();
                 }
@@ -1018,6 +1187,7 @@ impl SettingsInner {
             Action::SetFont(v) => self.mutate_cfg(|c| c.font_family = v),
             Action::SetSurface(v) => self.mutate_cfg(|c| c.surface = v),
             Action::SetAnimSpeed(v) => self.mutate_cfg(|c| c.animation_speed = v),
+            Action::SetSettingsTheme(t) => self.mutate_cfg(|c| c.settings_theme = t),
             Action::SetTaskbarPosition(v) => self.mutate_cfg(|c| c.taskbar_position = v),
             Action::SetTaskbarStyle(v) => self.mutate_cfg(|c| c.taskbar_style = v),
             Action::SetTaskbarLayout(v) => self.mutate_cfg(|c| c.taskbar_layout = v),
@@ -1172,6 +1342,9 @@ impl SettingsInner {
                     s.push_notice("Recycle Bin", "Emptied successfully", None, NoticeKind::Success);
                 }
             }
+            Action::ToggleNotificationAppExclusion(app) => {
+                self.mutate_cfg(|c| c.toggle_notification_app_exclusion(&app));
+            }
             Action::SliderTrack { .. } => {}
         }
     }
@@ -1183,6 +1356,21 @@ impl SettingsInner {
             let _ = s.config.save();
             s.mark_all_dirty();
         }
+    }
+}
+
+fn set_titlebar_dark(hwnd: HWND, dark: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let enabled = BOOL(if dark { 1 } else { 0 });
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &enabled as *const BOOL as *const c_void,
+            size_of::<BOOL>() as u32,
+        );
     }
 }
 

@@ -307,11 +307,36 @@ fn default_pinned_apps() -> Vec<PinnedApp> {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SettingsTheme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl SettingsTheme {
+    pub const ALL: [Self; 3] = [Self::System, Self::Dark, Self::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     #[serde(default)]
     pub config_version: u32,
+
+    // --- General ---
+    pub run_at_startup: bool,
+    pub settings_theme: SettingsTheme,
+    pub lyrics_enabled: bool,
 
     // --- Appearance ---
     pub shape: IslandShape,
@@ -362,6 +387,7 @@ pub struct AppConfig {
     pub mirror_notifications: bool,
     pub notification_time_sec: u32,
     pub notifications_clock_times: bool,
+    pub excluded_notification_apps: Vec<String>,
     pub files_tab_enabled: bool,
     pub send_to_phone_enabled: bool,
     pub send_to_phone_port: u16,
@@ -397,6 +423,11 @@ impl Default for AppConfig {
         Self {
             config_version: 3,
 
+            // General
+            run_at_startup: false,
+            settings_theme: SettingsTheme::System,
+            lyrics_enabled: false,
+
             // Appearance
             shape: IslandShape::Island,
             distance_from_top: 10,
@@ -415,7 +446,7 @@ impl Default for AppConfig {
             island_alignment: IslandAlignment::Center,
             hidden_until_hover: true,
             orbit_buttons: true,
-            open_delay_ms: 150,
+            open_delay_ms: 180,
             reverse_scroll: false,
             animation_speed: AnimationSpeed::Quick,
             reduce_motion: false,
@@ -446,6 +477,7 @@ impl Default for AppConfig {
             mirror_notifications: true,
             notification_time_sec: 5,
             notifications_clock_times: false,
+            excluded_notification_apps: Vec::new(),
             files_tab_enabled: true,
             send_to_phone_enabled: true,
             send_to_phone_port: 47829,
@@ -483,7 +515,7 @@ impl AppConfig {
     pub fn clamp(&mut self) {
         self.distance_from_top = self.distance_from_top.clamp(0, 40);
         self.size_percent = self.size_percent.clamp(75, 140);
-        self.open_size_percent = self.open_size_percent.clamp(80, 140);
+        self.open_size_percent = self.open_size_percent.clamp(80, 200);
         self.corner_percent = self.corner_percent.clamp(0, 100);
         self.open_delay_ms = self.open_delay_ms.clamp(0, 600);
         self.notification_time_sec = self.notification_time_sec.clamp(2, 30);
@@ -496,6 +528,36 @@ impl AppConfig {
         }
         if self.ai_hook_port == 0 {
             self.ai_hook_port = 47824;
+        }
+    }
+
+    /// Return `true` if notifications from `app` are excluded by the user.
+    pub fn is_notification_app_excluded(&self, app: &str) -> bool {
+        let needle = app.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        self.excluded_notification_apps.iter().any(|entry| {
+            let e = entry.trim().to_ascii_lowercase();
+            !e.is_empty() && (needle == e || needle.contains(&e) || e.contains(&needle))
+        })
+    }
+
+    /// Toggle exclusion status for an application name in `excluded_notification_apps`.
+    pub fn toggle_notification_app_exclusion(&mut self, app: &str) {
+        let trimmed = app.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = self
+            .excluded_notification_apps
+            .iter()
+            .position(|e| e.trim().to_ascii_lowercase() == lower)
+        {
+            self.excluded_notification_apps.remove(pos);
+        } else {
+            self.excluded_notification_apps.push(trimmed.to_string());
         }
     }
 

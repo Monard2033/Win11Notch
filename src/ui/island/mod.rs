@@ -80,6 +80,7 @@ pub(super) enum SysSubTab {
 pub(super) enum DragTarget {
     MediaSeek { x: f32, w: f32 },
     MasterVolume { x: f32, w: f32 },
+    VerticalMasterVolume { y: f32, h: f32 },
     SessionVolume { pid: u32, x: f32, w: f32 },
 }
 
@@ -97,7 +98,9 @@ pub(super) enum HitAction {
     MediaNext,
     MediaSeekBar,
     MasterVolumeBar,
+    VerticalMasterVolumeBar,
     ToggleMasterMute,
+    SetPowerPlan(u8),
     // Controls
     ToggleKeepAwake,
     TriggerSnip,
@@ -662,9 +665,9 @@ impl IslandInner {
         } else {
             let (mx, my_top, my_bot) = if self.expanded && cfg.orbit_buttons {
                 (
-                    (58.0 * dpi_scale).round() as i32,
+                    (72.0 * dpi_scale).round() as i32,
                     (12.0 * dpi_scale).round() as i32,
-                    (54.0 * dpi_scale).round() as i32,
+                    (68.0 * dpi_scale).round() as i32,
                 )
             } else if self.expanded {
                 let m = (12.0 * dpi_scale).round() as i32;
@@ -716,8 +719,10 @@ impl IslandInner {
             active_tab,
             stealth_hidden,
         );
-        let target_w = target_w_log * dpi_scale;
-        let target_h = target_h_log * dpi_scale;
+        let max_w_px = (mon.width() as f32 - 80.0 * dpi_scale).max(480.0 * dpi_scale);
+        let max_h_px = (mon.height() as f32 - 140.0 * dpi_scale).max(240.0 * dpi_scale);
+        let target_w = (target_w_log * dpi_scale).min(max_w_px);
+        let target_h = (target_h_log * dpi_scale).min(max_h_px);
 
         if !self.springs_initialized {
             self.cur_w.snap(target_w);
@@ -741,11 +746,9 @@ impl IslandInner {
         let moved_h = self.cur_h.step(dt, cfg.animation_speed, cfg.reduce_motion);
         let springs_moving = moved_o || moved_w || moved_h;
 
-        // Publish live resting/notice Notch width so Split Top Taskbar dynamically adapts its gap
+        // Publish live Notch width so Split/Full Top Taskbar dynamically adapts its gap without overlapping
         let live_gap_w = if !cfg.island_enabled {
             0.0
-        } else if self.expanded || self.openness.value > 0.25 {
-            self.cur_w.value.min(480.0 * dpi_scale)
         } else {
             self.cur_w.value
         };
@@ -908,7 +911,7 @@ impl IslandInner {
         };
 
         if self.expanded {
-            let open_scale = (cfg.open_size_percent as f32 / 100.0).clamp(0.80, 1.40);
+            let open_scale = (cfg.open_size_percent as f32 / 100.0).clamp(0.80, 2.00);
             let base_w = 486.0 + notch_extra_w;
             let base_h = match active_tab {
                 IslandTab::Files if self.show_qr => 252.0,
@@ -1024,7 +1027,7 @@ impl IslandInner {
         } else {
             0.0
         };
-        let pad_x = (14.0 + 44.0 * orbit_t + 42.0 * orbit_t) * dpi_scale;
+        let pad_x = (14.0 + 56.0 * orbit_t + 44.0 * orbit_t) * dpi_scale;
         let pad_top = if stealth_hidden {
             0.0
         } else {
@@ -1033,7 +1036,7 @@ impl IslandInner {
                 IslandShape::Island => 8.0 * dpi_scale,
             }
         };
-        let pad_bottom = (16.0 + 40.0 * orbit_t + 24.0 * orbit_t) * dpi_scale;
+        let pad_bottom = (16.0 + 52.0 * orbit_t + 28.0 * orbit_t) * dpi_scale;
 
         let body_w = self.cur_w.value.max(40.0);
         let body_h = self.cur_h.value.max(6.0);
@@ -1217,7 +1220,7 @@ impl IslandInner {
         }
 
         if let Some(drag) = self.dragging {
-            self.apply_drag(drag, x);
+            self.apply_drag(drag, x, y);
             self.local_dirty = true;
             return;
         }
@@ -1267,7 +1270,7 @@ impl IslandInner {
                 unsafe {
                     let _ = SetCapture(self.hwnd);
                 }
-                self.apply_drag(drag, x);
+                self.apply_drag(drag, x, y);
                 self.local_dirty = true;
             }
             HitAction::MasterVolumeBar => {
@@ -1279,7 +1282,19 @@ impl IslandInner {
                 unsafe {
                     let _ = SetCapture(self.hwnd);
                 }
-                self.apply_drag(drag, x);
+                self.apply_drag(drag, x, y);
+                self.local_dirty = true;
+            }
+            HitAction::VerticalMasterVolumeBar => {
+                let drag = DragTarget::VerticalMasterVolume {
+                    y: region.y,
+                    h: region.h,
+                };
+                self.dragging = Some(drag);
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+                self.apply_drag(drag, x, y);
                 self.local_dirty = true;
             }
             HitAction::SessionVolumeBar(pid) => {
@@ -1292,7 +1307,7 @@ impl IslandInner {
                 unsafe {
                     let _ = SetCapture(self.hwnd);
                 }
-                self.apply_drag(drag, x);
+                self.apply_drag(drag, x, y);
                 self.local_dirty = true;
             }
             other => {
@@ -1356,7 +1371,7 @@ impl IslandInner {
         if let Some((hx, hy)) = self.hover_pos {
             if let Some(region) = self.hit_regions.iter().rev().find(|r| r.contains(hx, hy)) {
                 match region.action {
-                    HitAction::MasterVolumeBar => {
+                    HitAction::MasterVolumeBar | HitAction::VerticalMasterVolumeBar => {
                         if let Ok(mut s) = self.state.lock() {
                             let next = (s.audio.master_volume + dir as f32 * 0.05).clamp(0.0, 1.0);
                             s.audio.master_volume = next;
@@ -1434,12 +1449,15 @@ impl IslandInner {
         }
     }
 
-    fn apply_drag(&mut self, target: DragTarget, mouse_x: f32) {
+    fn apply_drag(&mut self, target: DragTarget, mouse_x: f32, mouse_y: f32) {
         let ratio = match target {
             DragTarget::MediaSeek { x, w }
             | DragTarget::MasterVolume { x, w }
             | DragTarget::SessionVolume { x, w, .. } => {
                 ((mouse_x - x) / w.max(1.0)).clamp(0.0, 1.0)
+            }
+            DragTarget::VerticalMasterVolume { y, h } => {
+                (1.0 - (mouse_y - y) / h.max(1.0)).clamp(0.0, 1.0)
             }
         };
 
@@ -1453,7 +1471,7 @@ impl IslandInner {
                         s.dirty_island = true;
                     }
                 }
-                DragTarget::MasterVolume { .. } => {
+                DragTarget::MasterVolume { .. } | DragTarget::VerticalMasterVolume { .. } => {
                     s.audio.master_volume = ratio;
                     s.audio.push_command(AudioCommand::SetMasterVolume(ratio));
                     s.dirty_island = true;
@@ -1943,8 +1961,26 @@ impl IslandInner {
                     s.mark_all_dirty();
                 }
             }
+            HitAction::SetPowerPlan(plan) => {
+                let (guid, label) = match plan {
+                    0 => ("a1841308-3541-4fab-bc81-f71556f20b4a", "Power Saver"),
+                    2 => ("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "High Performance"),
+                    _ => ("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
+                };
+                std::thread::spawn(move || {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("powercfg")
+                        .args(["/setactive", guid])
+                        .creation_flags(0x0800_0000)
+                        .status();
+                });
+                if let Ok(mut s) = self.state.lock() {
+                    s.push_notice("Power Plan", label, None, NoticeKind::Power);
+                }
+            }
             HitAction::MediaSeekBar
             | HitAction::MasterVolumeBar
+            | HitAction::VerticalMasterVolumeBar
             | HitAction::SessionVolumeBar(_) => {}
         }
     }

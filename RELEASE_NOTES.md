@@ -1,4 +1,4 @@
-## Win11Notch v0.1.5
+## Win11Notch v0.2.0
 
 Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,12 @@ Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook N
 
 ---
 
-### What's New in v0.1.5
+### What's New in v0.2.0
+
+- **Notification Border Accent & Maximal App Support:** Incoming Windows app notifications (WinRT `UserNotificationListener` + universal UI Automation fallback) light up the Notch border with a crisp `2px solid` color sampled from the app's icon, plus per-app Allow/Exclude filters in **Settings → Panels → Notification App Filters**.
+- **Proportional Music Card & Stage Visualizer:** Expanded Notch (`100%–200%` in `10%` steps) scales content proportionally with `1:1` center-cropped (`cover`) album/video art, artwork-accented typography & source chip, dense NotchPixel-style waveform scrubber, **LRCLIB** synced lyrics, a 48-bar mirrored **Stage** visualizer with real `IAudioMeterInformation` master audio peak reactivity, and a compact centered volume slider.
+- **Samsung One UI 7 Style Controls Tab:** Redesigned Controls panel with two tall vertical pills (`CPU %` and interactive vertical `Master Volume`), a `2×3` colored badge tile grid, and a `Battery | Balanced | Performance` Windows power-plan strip.
+- **Run at Startup & 3-State Settings Theme (`System` / `Dark` / `Light`):** Native Windows Registry `HKCU\...\Run\Win11Notch` startup integration, crisp White/Light Settings theme following Windows system theme or manual override, plus `+30%` larger Orbit buttons and prominent **Enable Notch** & **Hidden until hover** controls.
 
 - **Orbit Button Soft Tooltips:** Hovering over the orbiting Quick Access buttons around the Notch now smoothly fades in action tooltips after a 40ms delay.
 - **100-Item Text & Image Clipboard History:** Clipboard shelf now stores up to 100 entries including both text and bitmap images (`CF_DIB` / `CF_DIBV5`, e.g., Lightshot Copy) with live thumbnail previews.
@@ -29,6 +34,6 @@ Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook N
 
 ### Installation
 
-1. Download **`Win11Notch-v0.1.5-win64.zip`** (recommended — includes bundled `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto).
+1. Download **`Win11Notch-v0.2.0-win64.zip`** (recommended — includes bundled `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto).
 2. Extract anywhere and run **`Win11Notch.exe`**.
 3. *(Optional)* Use `--settings` to open Settings immediately, or press `Alt + Shift + S` anytime.

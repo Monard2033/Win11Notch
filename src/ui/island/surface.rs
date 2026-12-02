@@ -163,6 +163,14 @@ pub(super) fn render_island_surface(
     let corner_r = lerp_f32(collapsed_r, expanded_r, o.min(1.04));
     let shoulder_r = lerp_f32(6.0 * scale, 16.0 * scale, o.min(1.05));
     let hairline = (0.75 * scale).max(0.5);
+    let (border_w, border_col) = if let Some(ref notice) = state.active_notice {
+        let col = notice
+            .accent_color
+            .unwrap_or_else(|| notice_kind_color(notice.kind, &palette));
+        (2.0 * scale, col.with_alpha(0.95))
+    } else {
+        (hairline, Rgba::WHITE.with_alpha(0.09))
+    };
 
     // Outer rounded shadow + NotchPixel artwork-tinted radial glow (strictly inscribed — zero square-corner artifacts)
     match cfg.shape {
@@ -211,7 +219,7 @@ pub(super) fn render_island_surface(
                 corner_r,
                 NotchEdge::Top,
                 Rgba::TRANSPARENT,
-                Some((hairline, Rgba::WHITE.with_alpha(0.09))),
+                Some((border_w, border_col)),
             );
         }
         IslandShape::Island => {
@@ -245,8 +253,8 @@ pub(super) fn render_island_surface(
                 h,
                 corner_r,
                 corner_r,
-                hairline,
-                Rgba::WHITE.with_alpha(0.09),
+                border_w,
+                border_col,
             );
 
             // Subtle specular inner top highlight (stronger on Glass / Acrylic for rich frosted look)
@@ -305,13 +313,15 @@ pub(super) fn render_island_surface(
             hits.as_deref_mut(),
         );
     } else {
+        let open_scale = (cfg.open_size_percent as f32 / 100.0).clamp(0.80, 2.00);
+        let content_scale = scale * lerp_f32(1.0, open_scale, 0.85);
         render_expanded_content(
             canvas,
             ix,
             iy,
             iw,
             ih,
-            scale,
+            content_scale,
             cfg,
             state,
             &palette,
@@ -369,10 +379,10 @@ fn render_orbit_buttons(
     if anim_t <= 0.01 {
         return;
     }
-    let btn_d = 36.0 * scale * (0.72 + 0.28 * anim_t);
+    let btn_d = 47.0 * scale * (0.72 + 0.28 * anim_t);
     let r = btn_d * 0.5;
-    let icon_sz = 15.0 * scale * (0.72 + 0.28 * anim_t);
-    let stroke_w = 1.5 * scale;
+    let icon_sz = 23.0 * scale * (0.72 + 0.28 * anim_t);
+    let stroke_w = 1.8 * scale;
     let rim_w = (1.0 * scale).max(0.75);
     let mut hovered_tooltip: Option<(f32, f32, &str, OrbitTooltipSide)> = None;
 
@@ -416,7 +426,7 @@ fn render_orbit_buttons(
     for (i, (icon, active, action, label)) in left_items.into_iter().enumerate() {
         let frac = (i as f32 + 0.5) / 3.0;
         let cy = y + h * (0.16 + frac * 0.68);
-        let arc_offset = (if i == 1 { 34.0 } else { 28.0 }) * scale * anim_t;
+        let arc_offset = (if i == 1 { 42.0 } else { 35.0 }) * scale * anim_t;
         let cx = x - arc_offset;
         if draw_orb(cx, cy, icon, active, action, hits) {
             hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Left));
@@ -437,7 +447,7 @@ fn render_orbit_buttons(
     for (i, (icon, active, action, label)) in right_items.into_iter().enumerate() {
         let frac = (i as f32 + 0.5) / 3.0;
         let cy = y + h * (0.16 + frac * 0.68);
-        let arc_offset = (if i == 1 { 34.0 } else { 28.0 }) * scale * anim_t;
+        let arc_offset = (if i == 1 { 42.0 } else { 35.0 }) * scale * anim_t;
         let cx = x + w + arc_offset;
         if draw_orb(cx, cy, icon, active, action, hits) {
             hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Right));
@@ -462,7 +472,7 @@ fn render_orbit_buttons(
         let cx = start_x + t * span;
         // Subtle downward curve: deeper at center, slightly higher at edges
         let curve = 1.0 - (2.0 * t - 1.0).powi(2);
-        let cy = y + h + (24.0 + 7.0 * curve) * scale * anim_t;
+        let cy = y + h + (30.0 + 8.0 * curve) * scale * anim_t;
         if draw_orb(cx, cy, icon, active, action, hits) {
             hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Bottom));
         }
@@ -869,7 +879,9 @@ fn render_collapsed_notice(
     font: &str,
     mut hits: Option<&mut Vec<HitRegion>>,
 ) {
-    let accent = notice_kind_color(notice.kind, palette);
+    let accent = notice
+        .accent_color
+        .unwrap_or_else(|| notice_kind_color(notice.kind, palette));
     let badge_sz = if compact_single_line { 18.0 * scale } else { 20.0 * scale };
     let badge_y = y + (h - badge_sz) * 0.5;
     canvas.fill_rounded_rect(
@@ -1114,6 +1126,7 @@ fn render_expanded_content(
     canvas.set_alpha_mul(e);
     let by = by + slide_y;
 
+    let accent = view.dominant_glow.unwrap_or(palette.accent);
     match state.active_tab {
         IslandTab::Music => render_tab_music(
             canvas,
@@ -1126,6 +1139,7 @@ fn render_expanded_content(
             state,
             palette,
             font,
+            accent,
             view.openness,
             hover_pos,
             &mut hits,
