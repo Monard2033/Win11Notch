@@ -1,4 +1,4 @@
-## Win11Notch v0.2.1
+## Win11Notch v0.2.2
 
 Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,11 @@ Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook N
 
 ---
 
-### What's New in v0.2.1
+### What's New in v0.2.2
+
+- **Clean Top Bar Spacing:** Restored `1px` top spacing for the `Split` Top Bar and replaced the visible bottom separator line with an invisible `5px` AppBar safe-zone so maximized apps stay cleanly separated with zero visual clutter.
+
+### Previous Highlights (v0.2.1)
 
 - **Taskbar `Island` vs `Notch` Styles:** Implemented distinct **Island** (floating rounded pill with edge gap) and **Notch** (edge-hugging concave Bezier silhouette) rendering across Top, Bottom, Left, and Right docked bars.
 - **Smarter Defaults & Clean UI:** Default configuration enables **Run at startup**, **System** Settings theme, **Both** Taskbar mode (`Top` + `Split` + `Island`), **Hide over maximized** off, and removes cluttering Taskbar CPU/Media pills.
@@ -40,6 +44,6 @@ Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook N
 
 ### Installation
 
-1. Download **`Win11Notch-v0.2.1-win64.zip`** (recommended — includes bundled `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto).
+1. Download **`Win11Notch-v0.2.2-win64.zip`** (recommended — includes bundled `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto).
 2. Extract anywhere and run **`Win11Notch.exe`**.
 3. *(Optional)* Use `--settings` to open Settings immediately, or press `Alt + Shift + S` anytime.

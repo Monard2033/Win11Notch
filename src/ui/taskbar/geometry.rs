@@ -61,8 +61,8 @@ pub(super) fn compute_window_geometry(
     match cfg.taskbar_position {
         TaskbarPosition::Top => {
             let is_split = cfg.taskbar_layout == TaskbarLayout::Split;
-            let margin_x = if is_split || !is_notch { (6.0 * s).round() as i32 } else { 0 };
-            let margin_y = if !is_notch { (4.0 * s).round() as i32 } else { 0 };
+            let margin_x = if is_split { (6.0 * s).round() as i32 } else { 0 };
+            let margin_y = if is_split { 1 } else { 0 };
             let w = (primary.width() - margin_x * 2).max(480) as u32;
             let bar_h = dyn_bar_h.max(TOP_BAR_H);
             let h = (bar_h + TOOLTIP_MARGIN_V * s).ceil() as u32;

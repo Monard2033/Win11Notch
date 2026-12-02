@@ -101,10 +101,7 @@ pub(super) fn draw_top_bar(
                 border_col,
             );
         }
-        // Distinct 1px boundary line under each Split wing (never crossing inside the Notch)
-        let sep_col = p.accent.with_alpha(0.38);
-        c.fill_rect(lw.x, bar.y + bar.h + 2.0, lw.w, 1.0, sep_col);
-        c.fill_rect(rw.x, bar.y + bar.h + 2.0, rw.w, 1.0, sep_col);
+        // Invisible 5px safe-zone below Top Bar is reserved via AppBar thickness in taskbar/mod.rs
         regions.push(HitRegion {
             rect: lw,
             target: HitTarget::Background,
@@ -119,25 +116,6 @@ pub(super) fn draw_top_bar(
     } else {
         // Full continuous flush Top Bar spanning left-to-right with 1px crisp bottom hairline
         draw_bar_shell(c, cfg, p, bar, radius, NotchEdge::Top, border_col);
-        let sep_col = p.accent.with_alpha(0.38);
-        if cfg.island_enabled && island_w > 1.0 {
-            let center_x = match cfg.island_alignment {
-                IslandAlignment::Left => bar.x + 170.0 * s,
-                IslandAlignment::Center => bar.x + bar.w * 0.5,
-                IslandAlignment::Right => bar.x + bar.w - 170.0 * s,
-            };
-            let gap_half = (island_w + 16.0 * s) * 0.5;
-            let gap_l = (center_x - gap_half).max(bar.x);
-            let gap_r = (center_x + gap_half).min(bar.x + bar.w);
-            if gap_l > bar.x {
-                c.fill_rect(bar.x, bar.y + bar.h + 2.0, gap_l - bar.x, 1.0, sep_col);
-            }
-            if gap_r < bar.x + bar.w {
-                c.fill_rect(gap_r, bar.y + bar.h + 2.0, (bar.x + bar.w) - gap_r, 1.0, sep_col);
-            }
-        } else {
-            c.fill_rect(bar.x, bar.y + bar.h + 2.0, bar.w, 1.0, sep_col);
-        }
         regions.push(HitRegion {
             rect: bar,
             target: HitTarget::Background,
