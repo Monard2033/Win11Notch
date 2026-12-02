@@ -248,7 +248,7 @@ impl SettingsSection {
             Self::Streaming => "Capture exclusion privacy and OBS Studio WebSocket integration",
             Self::AiAgents => "Live AI coding agent hooks and completion alerts",
             Self::Utilities => "Vorssaint-style quick desktop utilities and live workspace stats",
-            Self::About => "NotchMonard architecture, version, and acknowledgments",
+            Self::About => "Win11Notch architecture, version, and acknowledgments",
         }
     }
 
@@ -479,7 +479,7 @@ impl SettingsWindow {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("NotchMonardSettingsClass"),
-                w!("NotchMonard Settings"),
+                w!("Win11Notch Settings"),
                 WS_OVERLAPPEDWINDOW,
                 x,
                 y,
@@ -1055,7 +1055,7 @@ impl SettingsInner {
             Action::ToggleBool(field) => {
                 let mut keep_awake_changed: Option<bool> = None;
                 let mut run_at_startup_changed: Option<bool> = None;
-                let mut restore_win_tb = false;
+                let restore_win_tb = false;
                 if let Ok(mut s) = self.state.lock() {
                     match field {
                         BoolField::IslandEnabled => s.config.island_enabled = !s.config.island_enabled,
@@ -1090,9 +1090,17 @@ impl SettingsInner {
                             s.config.hide_in_fullscreen = !s.config.hide_in_fullscreen;
                         }
                         BoolField::TaskbarReplaceWindows => {
-                            s.config.taskbar_replace_windows = !s.config.taskbar_replace_windows;
-                            if !s.config.taskbar_replace_windows {
-                                restore_win_tb = true;
+                            if s.config.taskbar_enabled && s.config.taskbar_replace_windows {
+                                // Locked ON while in Custom Only mode
+                                s.push_notice(
+                                    "Locked in Custom Only",
+                                    "Switch Taskbar mode to Both or Windows Only to disable",
+                                    None,
+                                    NoticeKind::Info,
+                                );
+                            } else {
+                                s.config.taskbar_enabled = true;
+                                s.config.taskbar_replace_windows = true;
                             }
                         }
                         BoolField::TaskbarReserveSpace => {

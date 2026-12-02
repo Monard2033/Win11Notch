@@ -1,4 +1,4 @@
-## Win11Notch v0.2.0
+## Win11Notch v0.2.1
 
 Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,13 @@ Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook N
 
 ---
 
-### What's New in v0.2.0
+### What's New in v0.2.1
+
+- **Taskbar `Island` vs `Notch` Styles:** Implemented distinct **Island** (floating rounded pill with edge gap) and **Notch** (edge-hugging concave Bezier silhouette) rendering across Top, Bottom, Left, and Right docked bars.
+- **Smarter Defaults & Clean UI:** Default configuration enables **Run at startup**, **System** Settings theme, **Both** Taskbar mode (`Top` + `Split` + `Island`), **Hide over maximized** off, and removes cluttering Taskbar CPU/Media pills.
+- **Custom Only Lock & `Win11Notch` Branding:** **Replace Windows Taskbar** displays a muted locked-ON state in **Custom Only** mode with clear guidance, and Settings header dynamically reflects **Win11Notch** + version.
+
+### Previous Highlights (v0.2.0)
 
 - **Notification Border Accent & Maximal App Support:** Incoming Windows app notifications (WinRT `UserNotificationListener` + universal UI Automation fallback) light up the Notch border with a crisp `2px solid` color sampled from the app's icon, plus per-app Allow/Exclude filters in **Settings → Panels → Notification App Filters**.
 - **Proportional Music Card & Stage Visualizer:** Expanded Notch (`100%–200%` in `10%` steps) scales content proportionally with `1:1` center-cropped (`cover`) album/video art, artwork-accented typography & source chip, dense NotchPixel-style waveform scrubber, **LRCLIB** synced lyrics, a 48-bar mirrored **Stage** visualizer with real `IAudioMeterInformation` master audio peak reactivity, and a compact centered volume slider.
@@ -34,6 +40,6 @@ Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook N
 
 ### Installation
 
-1. Download **`Win11Notch-v0.2.0-win64.zip`** (recommended — includes bundled `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto).
+1. Download **`Win11Notch-v0.2.1-win64.zip`** (recommended — includes bundled `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto).
 2. Extract anywhere and run **`Win11Notch.exe`**.
 3. *(Optional)* Use `--settings` to open Settings immediately, or press `Alt + Shift + S` anytime.

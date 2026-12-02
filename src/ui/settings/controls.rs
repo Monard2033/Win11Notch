@@ -36,7 +36,7 @@ pub(super) fn draw_sidebar(
         pal.border_hairline,
     );
 
-    // Brand Header: sleek monochrome "N" badge + NotchMonard + v0.1.0
+    // Brand Header: sleek monochrome "W" badge + Win11Notch + version
     let badge = RectF::new(18.0 * s, 18.0 * s, 34.0 * s, 34.0 * s);
     c.fill_rounded_rect(
         badge.x,
@@ -58,7 +58,7 @@ pub(super) fn draw_sidebar(
         pal.sidebar_badge_border,
     );
     c.draw_text(
-        "N",
+        "W",
         badge.x,
         badge.y,
         badge.w,
@@ -70,7 +70,7 @@ pub(super) fn draw_sidebar(
         TextAlign::Center,
     );
     c.draw_text(
-        "NotchMonard",
+        "Win11Notch",
         60.0 * s,
         17.0 * s,
         170.0 * s,
@@ -82,7 +82,7 @@ pub(super) fn draw_sidebar(
         TextAlign::Left,
     );
     c.draw_text(
-        "v0.1.0",
+        concat!("v", env!("CARGO_PKG_VERSION")),
         60.0 * s,
         36.0 * s,
         170.0 * s,
@@ -308,7 +308,7 @@ pub(super) fn draw_live_preview_banner(
                 &snap.media_title
             };
             let artist = if snap.media_artist.is_empty() {
-                "NotchMonard Live Preview"
+                "Win11Notch Live Preview"
             } else {
                 &snap.media_artist
             };
@@ -621,6 +621,17 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     }
 
     pub(super) fn switch_row(&mut self, title: &str, subtitle: &str, value: bool, field: BoolField) {
+        self.switch_row_locked(title, subtitle, value, field, false);
+    }
+
+    pub(super) fn switch_row_locked(
+        &mut self,
+        title: &str,
+        subtitle: &str,
+        value: bool,
+        field: BoolField,
+        locked: bool,
+    ) {
         let s = self.s;
         let h = if subtitle.is_empty() { 54.0 * s } else { 68.0 * s };
         let r = self.flat_row(h);
@@ -629,7 +640,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         let sw_w = 48.0 * s;
         let sw_h = 26.0 * s;
         let sw = RectF::new(r.x + r.w - sw_w - 4.0 * s, r.y + (h - sw_h) * 0.5, sw_w, sw_h);
-        let hov = self.is_hovered(sw);
+        let hov = !locked && self.is_hovered(sw);
 
         let target = if value { 1.0 } else { 0.0 };
         let spring = self.toggles.entry(field).or_insert(Spring1 { pos: target, vel: 0.0 });
@@ -644,9 +655,14 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         } else {
             self.pal.switch_off_bg
         };
-        let track_col = off.lerp(Rgba::from_hex(0x34C759), tc);
+        let on_col = if locked {
+            Rgba::from_hex_alpha(0x6B7280, 0.55)
+        } else {
+            Rgba::from_hex(0x34C759)
+        };
+        let track_col = off.lerp(on_col, tc);
         self.c.fill_rounded_rect(sw.x, sw.y, sw.w, sw.h, sw_h * 0.5, sw_h * 0.5, track_col);
-        if tc < 0.98 {
+        if tc < 0.98 || locked {
             self.c.stroke_rounded_rect(
                 sw.x,
                 sw.y,
@@ -655,7 +671,11 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
                 sw_h * 0.5,
                 sw_h * 0.5,
                 1.0,
-                self.pal.switch_off_border.with_alpha(self.pal.switch_off_border.a * (1.0 - tc)),
+                self.pal.switch_off_border.with_alpha(if locked {
+                    0.35
+                } else {
+                    self.pal.switch_off_border.a * (1.0 - tc)
+                }),
             );
         }
 
@@ -668,9 +688,14 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             knob_cx,
             knob_cy + 1.0 * s,
             knob_r + 0.5 * s,
-            Rgba::new(0.0, 0.0, 0.0, 0.28),
+            Rgba::new(0.0, 0.0, 0.0, if locked { 0.14 } else { 0.28 }),
         );
-        self.c.fill_circle(knob_cx, knob_cy, knob_r, Rgba::WHITE);
+        self.c.fill_circle(
+            knob_cx,
+            knob_cy,
+            knob_r,
+            if locked { Rgba::WHITE.with_alpha(0.78) } else { Rgba::WHITE },
+        );
 
         self.targets.push(ClickTarget {
             rect: sw,

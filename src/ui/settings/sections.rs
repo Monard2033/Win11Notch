@@ -29,14 +29,14 @@ pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
         BoolField::HiddenUntilHover,
     );
     b.switch_row(
-        "Enable NotchMonard Taskbar",
+        "Enable Win11Notch Taskbar",
         "Detachable & top-bar dockable taskbar with live apps and widgets",
         cfg.taskbar_enabled,
         BoolField::TaskbarEnabled,
     );
     b.switch_row(
         "Run at startup",
-        "Automatically launch NotchMonard when you sign in to Windows",
+        "Automatically launch Win11Notch when you sign in to Windows",
         cfg.run_at_startup,
         BoolField::RunAtStartup,
     );
@@ -298,7 +298,7 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
     if cfg.taskbar_enabled {
         b.group_title("PLACEMENT & DETACHABLE DOCKING");
         b.switch_row(
-            "Enable NotchMonard Taskbar",
+            "Enable Win11Notch Taskbar",
             "Floating glass or concave notch bar with live windows, clock, and widgets",
             cfg.taskbar_enabled,
             BoolField::TaskbarEnabled,
@@ -357,11 +357,17 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
     );
 
     b.group_title("DESKTOP INTEGRATION");
-    b.switch_row(
+    let replace_sub = if cfg.taskbar_replace_windows {
+        "Locked ON in Custom Only mode — switch Taskbar mode to Both or Windows Only to restore native taskbar"
+    } else {
+        "Off in Both mode — turn ON to switch to Custom Only and hide native Windows taskbar"
+    };
+    b.switch_row_locked(
         "Replace Windows Taskbar",
-        "Hides native Windows taskbar; always restored automatically on disable or app exit",
+        replace_sub,
         cfg.taskbar_replace_windows,
         BoolField::TaskbarReplaceWindows,
+        cfg.taskbar_replace_windows,
     );
     b.action_row(
         "Safety Recovery",
@@ -386,23 +392,11 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
     b.spacer(8.0);
     b.group_title("TASKBAR WIDGETS");
     b.switch_row(
-        "Show System Metrics on Taskbar",
-        "Display compact live CPU and RAM pill on the taskbar",
-        cfg.taskbar_show_metrics,
-        BoolField::TaskbarShowMetrics,
+        "Show Desktop button",
+        "Add a slim Show Desktop strip at the far edge of the taskbar (Win+D)",
+        cfg.taskbar_show_desktop_btn,
+        BoolField::TaskbarShowDesktopBtn,
     );
-        b.switch_row(
-            "Show Now Playing on Taskbar",
-            "Display compact play/pause and track title pill when media is active",
-            cfg.taskbar_show_media,
-            BoolField::TaskbarShowMedia,
-        );
-        b.switch_row(
-            "Show Desktop button",
-            "Add a slim Show Desktop strip at the far edge of the taskbar (Win+D)",
-            cfg.taskbar_show_desktop_btn,
-            BoolField::TaskbarShowDesktopBtn,
-        );
     }
 }
 
@@ -776,7 +770,7 @@ pub(super) fn build_about(b: &mut UiBuilder<'_, '_>) {
     );
     b.c.draw_text("N", r.x + 18.0 * s, r.y + 24.0 * s, logo_sz, logo_sz, b.font, 30.0 * s, true, Rgba::WHITE, TextAlign::Center);
     b.c.draw_text(
-        "NotchMonard v0.1.0",
+        concat!("Win11Notch v", env!("CARGO_PKG_VERSION")),
         r.x + 96.0 * s,
         r.y + 22.0 * s,
         r.w - 114.0 * s,

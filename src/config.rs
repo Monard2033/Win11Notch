@@ -424,7 +424,7 @@ impl Default for AppConfig {
             config_version: 3,
 
             // General
-            run_at_startup: false,
+            run_at_startup: true,
             settings_theme: SettingsTheme::System,
             lyrics_enabled: false,
 
@@ -461,15 +461,15 @@ impl Default for AppConfig {
             taskbar_enabled: true,
             taskbar_replace_windows: false,
             taskbar_style: IslandShape::Island,
-            taskbar_layout: TaskbarLayout::Full,
+            taskbar_layout: TaskbarLayout::Split,
             taskbar_position: TaskbarPosition::Top,
             taskbar_detached_x: 120,
             taskbar_detached_y: 60,
             taskbar_detached_vertical: false,
             taskbar_reserve_space: true,
             taskbar_hide_over_maximized: false,
-            taskbar_show_metrics: true,
-            taskbar_show_media: true,
+            taskbar_show_metrics: false,
+            taskbar_show_media: false,
             taskbar_show_desktop_btn: true,
             taskbar_pinned_apps: default_pinned_apps(),
 

@@ -73,28 +73,34 @@ pub(super) fn draw_top_bar(
         let lw = RectF::new(bar.x, bar.y, lw_w, bar.h);
         let rw = RectF::new(rw_x, bar.y, rw_w, bar.h);
         let pill_r = (10.0 * s).min(bar.h * 0.5);
-        c.fill_rounded_rect(lw.x, lw.y, lw.w, lw.h, pill_r, pill_r, p.bg);
-        c.stroke_rounded_rect(
-            lw.x + 0.5,
-            lw.y + 0.5,
-            lw.w - 1.0,
-            lw.h - 1.0,
-            pill_r,
-            pill_r,
-            1.0,
-            border_col,
-        );
-        c.fill_rounded_rect(rw.x, rw.y, rw.w, rw.h, pill_r, pill_r, p.bg);
-        c.stroke_rounded_rect(
-            rw.x + 0.5,
-            rw.y + 0.5,
-            rw.w - 1.0,
-            rw.h - 1.0,
-            pill_r,
-            pill_r,
-            1.0,
-            border_col,
-        );
+        if cfg.taskbar_style == IslandShape::Notch {
+            let sh_r = (8.0 * s).min(bar.h * 0.3);
+            c.fill_notch_path(lw.x, lw.y, lw.w, lw.h, sh_r, pill_r, NotchEdge::Top, p.bg, Some((1.0, border_col)));
+            c.fill_notch_path(rw.x, rw.y, rw.w, rw.h, sh_r, pill_r, NotchEdge::Top, p.bg, Some((1.0, border_col)));
+        } else {
+            c.fill_rounded_rect(lw.x, lw.y, lw.w, lw.h, pill_r, pill_r, p.bg);
+            c.stroke_rounded_rect(
+                lw.x + 0.5,
+                lw.y + 0.5,
+                lw.w - 1.0,
+                lw.h - 1.0,
+                pill_r,
+                pill_r,
+                1.0,
+                border_col,
+            );
+            c.fill_rounded_rect(rw.x, rw.y, rw.w, rw.h, pill_r, pill_r, p.bg);
+            c.stroke_rounded_rect(
+                rw.x + 0.5,
+                rw.y + 0.5,
+                rw.w - 1.0,
+                rw.h - 1.0,
+                pill_r,
+                pill_r,
+                1.0,
+                border_col,
+            );
+        }
         // Distinct 1px boundary line under each Split wing (never crossing inside the Notch)
         let sep_col = p.accent.with_alpha(0.38);
         c.fill_rect(lw.x, bar.y + bar.h + 2.0, lw.w, 1.0, sep_col);
@@ -962,50 +968,49 @@ pub(super) fn draw_vertical_dock(
 
 fn draw_bar_shell(
     c: &Canvas<'_>,
-    _cfg: &AppConfig,
+    cfg: &AppConfig,
     p: &SurfacePalette,
     rect: RectF,
     radius: f32,
     edge: NotchEdge,
     border: Rgba,
 ) {
+    if cfg.taskbar_style == IslandShape::Island {
+        // Floating rounded pill silhouette
+        let r = radius.max(8.0);
+        c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, r, p.bg);
+        c.stroke_rounded_rect(
+            rect.x + 0.5,
+            rect.y + 0.5,
+            rect.w - 1.0,
+            rect.h - 1.0,
+            r,
+            r,
+            1.0,
+            border,
+        );
+        return;
+    }
+
+    // Edge-hugging concave Notch silhouette
+    let sh_r = 10.0;
+    let r = radius.max(6.0);
     match edge {
         NotchEdge::Top => {
             c.fill_rect(rect.x, rect.y, rect.w, rect.h, p.bg);
             c.fill_rect(rect.x, rect.y + rect.h - 1.0, rect.w, 1.0, border);
         }
-        NotchEdge::Bottom => {
-            c.fill_rect(rect.x, rect.y, rect.w, rect.h, p.bg);
-            c.fill_rect(rect.x, rect.y, rect.w, 1.0, border);
-        }
-        NotchEdge::Left => {
-            // Keep screen-touching left edge flush while rounding the inner top/bottom corners (>= 5px)
-            let r = radius.max(5.0);
-            c.fill_rounded_rect(rect.x - r, rect.y, rect.w + r, rect.h, r, r, p.bg);
-            c.stroke_rounded_rect(
-                rect.x - r,
-                rect.y + 0.5,
-                rect.w + r - 0.5,
-                rect.h - 1.0,
+        NotchEdge::Bottom | NotchEdge::Left | NotchEdge::Right => {
+            c.fill_notch_path(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                sh_r,
                 r,
-                r,
-                1.0,
-                border,
-            );
-        }
-        NotchEdge::Right => {
-            // Keep screen-touching right edge flush while rounding the inner top/bottom corners (>= 5px)
-            let r = radius.max(5.0);
-            c.fill_rounded_rect(rect.x, rect.y, rect.w + r, rect.h, r, r, p.bg);
-            c.stroke_rounded_rect(
-                rect.x + 0.5,
-                rect.y + 0.5,
-                rect.w + r - 0.5,
-                rect.h - 1.0,
-                r,
-                r,
-                1.0,
-                border,
+                edge,
+                p.bg,
+                Some((1.0, border)),
             );
         }
     }

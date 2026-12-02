@@ -61,8 +61,8 @@ pub(super) fn compute_window_geometry(
     match cfg.taskbar_position {
         TaskbarPosition::Top => {
             let is_split = cfg.taskbar_layout == TaskbarLayout::Split;
-            let margin_x = if is_split { (6.0 * s).round() as i32 } else { 0 };
-            let margin_y = if is_split { 1 } else { 0 };
+            let margin_x = if is_split || !is_notch { (6.0 * s).round() as i32 } else { 0 };
+            let margin_y = if !is_notch { (4.0 * s).round() as i32 } else { 0 };
             let w = (primary.width() - margin_x * 2).max(480) as u32;
             let bar_h = dyn_bar_h.max(TOP_BAR_H);
             let h = (bar_h + TOOLTIP_MARGIN_V * s).ceil() as u32;
@@ -78,14 +78,15 @@ pub(super) fn compute_window_geometry(
         TaskbarPosition::Bottom => {
             let desired_w =
                 estimate_horizontal_dock_width(cfg, apps.len(), media_has_session, false) * s;
-            let max_w = primary.width().max(480) as f32;
-            let bar_w = if is_notch { max_w } else { desired_w.min(max_w) };
+            let max_w = (primary.width() - if is_notch { 0 } else { 16 }).max(480) as f32;
+            let bar_w = desired_w.min(max_w);
             let bar_h = dyn_bar_h.max(BOTTOM_BAR_H);
             let win_w = bar_w.ceil() as u32;
             let margin_v = TOOLTIP_MARGIN_V * s;
             let win_h = (bar_h + margin_v).ceil() as u32;
+            let edge_gap = if is_notch { 0 } else { (6.0 * s).round() as i32 };
             let x = primary.left + (primary.width() - win_w as i32) / 2;
-            let y = primary.bottom - win_h as i32;
+            let y = primary.bottom - win_h as i32 - edge_gap;
             (
                 x,
                 y,
@@ -99,12 +100,13 @@ pub(super) fn compute_window_geometry(
             let margin_h = (TOOLTIP_MARGIN_H * s).ceil();
             let desired_h =
                 estimate_vertical_dock_height(cfg, apps.len(), media_has_session, false) * s;
-            let max_h = primary.height().max(320) as f32;
+            let max_h = (primary.height() - if is_notch { 0 } else { 16 }).max(320) as f32;
             let bar_h = desired_h.min(max_h);
             let bar_w = SIDE_BAR_W * s;
             let win_w = (bar_w + margin_h).ceil() as u32;
             let win_h = bar_h.ceil() as u32;
-            let x = primary.left;
+            let edge_gap = if is_notch { 0 } else { (6.0 * s).round() as i32 };
+            let x = primary.left + edge_gap;
             let y = primary.top + (primary.height() - win_h as i32) / 2;
             (
                 x,
@@ -120,12 +122,13 @@ pub(super) fn compute_window_geometry(
             let margin_h = margin_h_px as f32;
             let desired_h =
                 estimate_vertical_dock_height(cfg, apps.len(), media_has_session, false) * s;
-            let max_h = primary.height().max(320) as f32;
+            let max_h = (primary.height() - if is_notch { 0 } else { 16 }).max(320) as f32;
             let bar_h = desired_h.min(max_h);
             let bar_w = SIDE_BAR_W * s;
             let win_w = (bar_w + margin_h).ceil() as u32;
             let win_h = bar_h.ceil() as u32;
-            let x = primary.right - win_w as i32;
+            let edge_gap = if is_notch { 0 } else { (6.0 * s).round() as i32 };
+            let x = primary.right - win_w as i32 - edge_gap;
             let y = primary.top + (primary.height() - win_h as i32) / 2;
             (
                 x,
