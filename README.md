@@ -15,8 +15,8 @@ Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Det
   - Live running-window enumeration with extracted app icons, pinned apps, media pill, CPU/RAM metrics, volume control, clock, and Start/Notification Center triggers.
 - **Click-Through Gamer Telemetry Strip (`src/ui/gamer_overlay.rs`)**
   - Lightweight FPS, CPU, GPU, RAM, and Network HUD strip (fullscreen-only or always-on).
-- **Native Dark Settings Window (`src/ui/settings_window.rs`)**
-  - Live interactive preview + 11 categorized sections (`General`, `Appearance`, `Island`, `Taskbar`, `Panels`, `HUDs & Audio`, `Gaming`, `Streaming`, `AI Agents`, `Utilities`, `About`).
+- **Native Dark/Light Settings Window (`src/ui/settings_window.rs`)**
+  - Unified continuous multi-section scrolling at up to 240 Hz with viewport culling, bold cross-section dividers, draggable scrollbar, two-way sidebar sync, live interactive previews, and 11 categorized sections (`General`, `Appearance`, `Island`, `Taskbar`, `Panels`, `HUDs & Audio`, `Gaming`, `Streaming`, `AI Agents`, `Utilities`, `About`).
 - **Capture Privacy & Streaming**
   - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` toggle across all 4 windows + OBS WebSocket probe.
 - **Live AI Coding Agent Hooks (`127.0.0.1:47824`)**
@@ -60,8 +60,17 @@ Check server health via `GET http://127.0.0.1:47824/health`.
 
 ## Download & Releases
 
-Pre-built portable Windows x64 binaries (`Win11Notch-v*-win64.zip` and `Win11Notch.exe`) are published on [GitHub Releases](https://github.com/Monard2033/Win11Notch/releases).
-Extract the ZIP (including `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto) and run `Win11Notch.exe`.
+Pre-built Windows x64 packages are published on [GitHub Releases](https://github.com/Monard2033/Win11Notch/releases):
+- **Windows Installer (Recommended):** **`Win11Notch-<version>-Setup.exe`** installs into `C:\Program Files\Win11Notch\` alongside all bundled `assets\fonts\` (Geist, Inter, Manrope, Noto Sans, Nunito, Roboto), documentation (`README.md`, `LICENSE`, `PRIVACY.md`, `SECURITY.md`), optional Start Menu / Desktop shortcuts, and graceful upgrade/uninstall cleanup.
+- **Portable ZIP:** **`Win11Notch-v<version>-win64.zip`** includes `Win11Notch.exe`, bundled fonts, and docs to extract and run anywhere.
+
+## Code Signing Policy & Privacy
+
+- **Privacy:** Win11Notch runs offline-first with zero telemetry or analytics. See [PRIVACY.md](PRIVACY.md).
+- **Security:** Supported versions and responsible disclosure instructions are documented in [SECURITY.md](SECURITY.md).
+- **Network Policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it (user-initiated LAN Send-to-Phone sharing, local loopback integrations, or opt-in Live Lyrics via `lrclib.net`).
+- **Code Signing (SignPath Foundation):** Official signed releases are built automatically from public tagged commits via GitHub Actions (`.github/workflows/release.yml`) and submitted for free open-source code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- **Team & Review Roles:** Maintainer, build reviewer, and release approver: repository owner (`@Monard2033`).
 
 ## Build & Run
 
@@ -71,6 +80,9 @@ cargo test
 
 # Build optimized release binary (no console window)
 cargo build --release
+
+# Build with uiAccess="true" manifest (for signed installs inside C:\Program Files\)
+cargo build --release --features uiaccess
 
 # Launch Win11Notch
 .\target\release\Win11Notch.exe

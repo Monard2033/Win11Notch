@@ -157,7 +157,7 @@ impl GamerOverlayWindow {
             && cfg.taskbar_position == TaskbarPosition::Top
             && !fullscreen
         {
-            52
+            cfg.taskbar_horizontal_height.clamp(35, 100) as i32 + 17
         } else {
             10
         };

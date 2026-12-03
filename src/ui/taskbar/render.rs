@@ -14,8 +14,8 @@ use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{draw_icon, IconId};
 use crate::win32::d2d::{Canvas, NotchEdge, TextAlign};
 
-use super::geometry::{bar_corner_radius, taskbar_res_scale};
-use super::{APP_SLOT_GAP, APP_SLOT_PAD, DisplayApp, HitRegion, HitTarget, RectF, SPLIT_GAP_W};
+use super::geometry::{bar_corner_radius, taskbar_res_scale, HorizDockMetrics, VertDockMetrics};
+use super::{DisplayApp, HitRegion, HitTarget, RectF, SPLIT_GAP_W};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_top_bar(
@@ -125,13 +125,14 @@ pub(super) fn draw_top_bar(
     };
 
     // --- LEFT SIDE: Drag grip + Start + Running/Pinned Apps ---
+    let m = HorizDockMetrics::from_height(cfg, bar.h);
     let cy = bar.y + bar.h * 0.5;
-    let pad_l = 14.0 * s;
+    let pad_l = 12.0 + ((bar.h - 35.0).max(0.0) / 65.0) * 6.0;
     let mut x = left_wing.x + pad_l;
 
     // Drag/Detach grip
-    let grip_w = 20.0 * s;
-    let btn_sz = (bar.h - 6.0).clamp(26.0, 38.0 * s);
+    let grip_w = m.grip_w;
+    let btn_sz = m.btn_sz;
     let grip_rect = RectF::new(x, cy - btn_sz * 0.5, grip_w, btn_sz);
     draw_drag_grip(c, p, grip_rect, false, is_hovered(hover_pos, grip_rect));
     regions.push(HitRegion {
@@ -139,7 +140,7 @@ pub(super) fn draw_top_bar(
         target: HitTarget::DragHandle,
         tooltip: Some("Drag to detach Taskbar".to_string()),
     });
-    x += grip_w + 4.0 * s;
+    x += grip_w + 4.0;
 
     // Start button (centered on cy)
     let start_rect = RectF::new(x, cy - btn_sz * 0.5, btn_sz, btn_sz);
@@ -149,15 +150,29 @@ pub(super) fn draw_top_bar(
         target: HitTarget::StartButton,
         tooltip: Some("Start (Right-click: Windows Start)".to_string()),
     });
-    x += btn_sz + 6.0 * s;
+    x += btn_sz + 6.0;
 
     // Subtle divider
-    c.fill_rect(x, cy - 10.0 * s, 1.0, 20.0 * s, p.border);
-    x += 10.0 * s;
+    let div_h = (bar.h * 0.56).clamp(18.0, 48.0);
+    c.fill_rect(x, cy - div_h * 0.5, 1.0, div_h, p.border);
+    x += 9.0;
 
-    let right_reserve = 340.0 * s;
+    let clock_w = if bar.h >= 40.0 {
+        m.clock_w
+    } else {
+        m.clock_w.max(122.0)
+    };
+    let right_reserve = m.bell_w
+        + clock_w
+        + m.btn_sz * 3.0
+        + if cfg.taskbar_show_desktop_btn {
+            m.strip_w + 8.0
+        } else {
+            0.0
+        }
+        + 40.0;
     let max_app_right = if is_split {
-        left_wing.x + left_wing.w - 14.0 * s
+        left_wing.x + left_wing.w - 14.0
     } else if cfg.island_enabled
         && !cfg.hidden_until_hover
         && cfg.island_alignment == IslandAlignment::Center
@@ -167,9 +182,8 @@ pub(super) fn draw_top_bar(
     } else {
         bar.x + bar.w - right_reserve
     };
-    let icon_px = (bar.h - 2.0 * APP_SLOT_PAD - 8.0).clamp(20.0, 34.0 * s);
-    let slot_sz = icon_px + 2.0 * APP_SLOT_PAD;
-    let slot_pitch = slot_sz + APP_SLOT_GAP * s;
+    let slot_sz = m.slot_sz;
+    let slot_pitch = m.slot_pitch;
     for app in apps {
         if x + slot_sz > max_app_right {
             break;
@@ -195,9 +209,9 @@ pub(super) fn draw_top_bar(
     }
 
     // --- RIGHT SIDE (laid out from right edge inward) ---
-    let mut rx = right_wing.x + right_wing.w - 12.0 * s;
+    let mut rx = right_wing.x + right_wing.w - 12.0;
     if cfg.taskbar_show_desktop_btn {
-        let strip_w = 14.0 * s;
+        let strip_w = m.strip_w;
         let strip = RectF::new(
             right_wing.x + right_wing.w - strip_w,
             right_wing.y,
@@ -215,9 +229,9 @@ pub(super) fn draw_top_bar(
         }
         c.fill_rect(
             strip.x,
-            strip.y + 6.0 * s,
+            strip.y + 6.0,
             1.0,
-            (strip.h - 12.0 * s).max(4.0),
+            (strip.h - 12.0).max(4.0),
             Rgba::from_hex_alpha(0xFFFFFF, 0.16),
         );
         regions.push(HitRegion {
@@ -225,10 +239,10 @@ pub(super) fn draw_top_bar(
             target: HitTarget::ShowDesktop,
             tooltip: Some("Show Desktop".to_string()),
         });
-        rx = strip.x - 8.0 * s;
+        rx = strip.x - 8.0;
     }
     let min_right_x = if is_split {
-        right_wing.x + 12.0 * s
+        right_wing.x + 12.0
     } else if cfg.island_enabled
         && !cfg.hidden_until_hover
         && cfg.island_alignment == IslandAlignment::Center
@@ -236,7 +250,7 @@ pub(super) fn draw_top_bar(
     {
         bar.x + bar.w * 0.5 + 144.0 * s
     } else {
-        x + 14.0 * s
+        x + 14.0
     };
 
     // 1. Notification Bell
@@ -256,12 +270,11 @@ pub(super) fn draw_top_bar(
             target: HitTarget::NotificationBell,
             tooltip: Some("Notifications".to_string()),
         });
-        rx -= btn_sz + 4.0 * s;
+        rx -= btn_sz + 4.0;
     }
 
-    // 2. Clock & Date pill (14.5pt crisp, 142px wide)
-    let clock_w = 142.0 * s;
-    let pill_h = (30.0 * s).min(bar.h - 4.0);
+    // 2. Clock & Date pill
+    let pill_h = (bar.h - 4.0).clamp(28.0, 60.0);
     let clock_rect = RectF::new(rx - clock_w, cy - pill_h * 0.5, clock_w, pill_h);
     if clock_rect.x >= min_right_x {
         draw_clock_pill(
@@ -278,7 +291,7 @@ pub(super) fn draw_top_bar(
             target: HitTarget::ClockDate,
             tooltip: Some("Clock & Timer (Right-click: Calendar)".to_string()),
         });
-        rx -= clock_w + 6.0 * s;
+        rx -= clock_w + 6.0;
     }
 
     // 3. Settings Gear
@@ -290,7 +303,7 @@ pub(super) fn draw_top_bar(
             target: HitTarget::SettingsGear,
             tooltip: Some("NotchMonard Settings".to_string()),
         });
-        rx -= btn_sz + 4.0 * s;
+        rx -= btn_sz + 4.0;
     }
 
     // 4. Dock/Detach quick button
@@ -302,7 +315,7 @@ pub(super) fn draw_top_bar(
             target: HitTarget::DockToggle,
             tooltip: Some("Detach Taskbar (Right-click: Cycle edge)".to_string()),
         });
-        rx -= btn_sz + 4.0 * s;
+        rx -= btn_sz + 4.0;
     }
 
     // 5. Volume / Quick Controls
@@ -371,16 +384,12 @@ pub(super) fn draw_horizontal_dock(
         tooltip: None,
     });
 
+    let m = HorizDockMetrics::from_height(cfg, bar.h);
     let cy = bar.y + bar.h * 0.5;
-    let mut x = bar.x
-        + if !detached && cfg.taskbar_style == IslandShape::Notch {
-            16.0
-        } else {
-            10.0
-        };
+    let mut x = bar.x + m.pad_x;
 
     // Drag handle
-    let grip = RectF::new(x, cy - 13.0, 16.0, 26.0);
+    let grip = RectF::new(x, cy - m.btn_sz * 0.5, m.grip_w, m.btn_sz);
     draw_drag_grip(c, p, grip, false, is_hovered(hover_pos, grip));
     regions.push(HitRegion {
         rect: grip,
@@ -391,48 +400,60 @@ pub(super) fn draw_horizontal_dock(
             "Drag off edge to detach".to_string()
         }),
     });
-    x += 20.0;
+    x += m.grip_w + 4.0;
 
     // Orientation rotate toggle when Detached
     if detached {
-        let rot = RectF::new(x, cy - 13.0, 24.0, 26.0);
+        let rot = RectF::new(x, cy - m.rot_w * 0.5, m.rot_w, m.rot_w);
         draw_rotate_button(c, p, font, rot, false, is_hovered(hover_pos, rot));
         regions.push(HitRegion {
             rect: rot,
             target: HitTarget::RotateDetached,
             tooltip: Some("Switch to Vertical dock".to_string()),
         });
-        x += 28.0;
+        x += m.rot_w + 4.0;
     }
 
     // Start button
-    let start_r = RectF::new(x, cy - 14.0, 28.0, 28.0);
+    let start_r = RectF::new(x, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
     draw_start_button(c, p, start_r, is_hovered(hover_pos, start_r));
     regions.push(HitRegion {
         rect: start_r,
         target: HitTarget::StartButton,
         tooltip: Some("Start".to_string()),
     });
-    x += 34.0;
+    x += m.btn_sz + 6.0;
 
-    c.fill_rect(x, cy - 10.0, 1.0, 20.0, p.border);
+    let div_h = (bar.h * 0.56).clamp(18.0, 48.0);
+    c.fill_rect(x, cy - div_h * 0.5, 1.0, div_h, p.border);
     x += 8.0;
 
     // Reserve right side controls first so we know exact space for apps
-    let mut right_needed = 32.0 + 96.0 + 30.0 + 30.0 + 30.0 + 16.0;
+    let mut right_needed = m.bell_w
+        + 4.0
+        + m.clock_w
+        + 6.0
+        + (m.btn_sz + 4.0) * 3.0
+        + if cfg.taskbar_show_desktop_btn {
+            m.strip_w + 8.0
+        } else {
+            0.0
+        }
+        + m.pad_x
+        + 6.0;
     if cfg.taskbar_show_metrics {
-        right_needed += 108.0;
+        right_needed += m.metrics_w + 6.0;
     }
     if cfg.taskbar_show_media && media_has_session {
-        right_needed += 130.0;
+        right_needed += m.media_max_w + 6.0;
     }
-    let max_app_right = (bar.x + bar.w - right_needed).max(x + 36.0);
+    let max_app_right = (bar.x + bar.w - right_needed).max(x + m.slot_pitch);
 
     for app in apps {
-        if x + 36.0 > max_app_right {
+        if x + m.slot_sz > max_app_right {
             break;
         }
-        let slot = RectF::new(x, cy - 16.0, 34.0, 32.0);
+        let slot = RectF::new(x, cy - m.slot_sz * 0.5, m.slot_sz, m.slot_sz);
         draw_app_slot(c, p, font, slot, app, is_hovered(hover_pos, slot), false, false);
         regions.push(HitRegion {
             rect: slot,
@@ -444,18 +465,13 @@ pub(super) fn draw_horizontal_dock(
             },
             tooltip: Some(app.title.clone()),
         });
-        x += 36.0;
+        x += m.slot_pitch;
     }
 
     // Right section (from right edge inward)
-    let pad_r = if !detached && cfg.taskbar_style == IslandShape::Notch {
-        16.0
-    } else {
-        10.0
-    };
-    let mut rx = bar.x + bar.w - pad_r;
+    let mut rx = bar.x + bar.w - m.pad_x;
     if cfg.taskbar_show_desktop_btn {
-        let strip_w = 14.0;
+        let strip_w = m.strip_w;
         let strip = RectF::new(bar.x + bar.w - strip_w, bar.y, strip_w, bar.h);
         if is_hovered(hover_pos, strip) {
             c.fill_rect(
@@ -482,7 +498,7 @@ pub(super) fn draw_horizontal_dock(
     }
     let min_rx = x + 6.0;
 
-    let bell = RectF::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+    let bell = RectF::new(rx - m.bell_w, cy - m.bell_w * 0.5, m.bell_w, m.bell_w);
     if bell.x >= min_rx {
         draw_bell_button(
             c,
@@ -498,10 +514,11 @@ pub(super) fn draw_horizontal_dock(
             target: HitTarget::NotificationBell,
             tooltip: Some("Notifications".to_string()),
         });
-        rx -= 32.0;
+        rx -= m.bell_w + 4.0;
     }
 
-    let clock = RectF::new(rx - 94.0, cy - 14.0, 94.0, 28.0);
+    let pill_h = (bar.h - 7.0).clamp(26.0, 50.0);
+    let clock = RectF::new(rx - m.clock_w, cy - pill_h * 0.5, m.clock_w, pill_h);
     if clock.x >= min_rx {
         draw_clock_pill(
             c,
@@ -517,10 +534,10 @@ pub(super) fn draw_horizontal_dock(
             target: HitTarget::ClockDate,
             tooltip: Some("Clock & Timer".to_string()),
         });
-        rx -= 98.0;
+        rx -= m.clock_w + 6.0;
     }
 
-    let gear = RectF::new(rx - 26.0, cy - 13.0, 26.0, 26.0);
+    let gear = RectF::new(rx - m.btn_sz, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
     if gear.x >= min_rx {
         draw_gear_button(c, p, gear, is_hovered(hover_pos, gear));
         regions.push(HitRegion {
@@ -528,10 +545,10 @@ pub(super) fn draw_horizontal_dock(
             target: HitTarget::SettingsGear,
             tooltip: Some("Settings".to_string()),
         });
-        rx -= 30.0;
+        rx -= m.btn_sz + 4.0;
     }
 
-    let dock = RectF::new(rx - 26.0, cy - 13.0, 26.0, 26.0);
+    let dock = RectF::new(rx - m.btn_sz, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
     if dock.x >= min_rx {
         draw_dock_button(c, p, dock, detached, is_hovered(hover_pos, dock));
         regions.push(HitRegion {
@@ -543,10 +560,10 @@ pub(super) fn draw_horizontal_dock(
                 "Detach Taskbar (Right-click: Cycle)".to_string()
             }),
         });
-        rx -= 30.0;
+        rx -= m.btn_sz + 4.0;
     }
 
-    let vol = RectF::new(rx - 26.0, cy - 13.0, 26.0, 26.0);
+    let vol = RectF::new(rx - m.btn_sz, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
     if vol.x >= min_rx {
         draw_volume_button(c, p, vol, audio_muted, is_hovered(hover_pos, vol));
         regions.push(HitRegion {
@@ -554,11 +571,11 @@ pub(super) fn draw_horizontal_dock(
             target: HitTarget::VolumeQuick,
             tooltip: Some("Audio Controls".to_string()),
         });
-        rx -= 30.0;
+        rx -= m.btn_sz + 4.0;
     }
 
     if cfg.taskbar_show_metrics {
-        let met = RectF::new(rx - 102.0, cy - 13.0, 102.0, 26.0);
+        let met = RectF::new(rx - m.metrics_w, cy - pill_h * 0.5, m.metrics_w, pill_h);
         if met.x >= min_rx {
             draw_metrics_pill(
                 c,
@@ -574,15 +591,15 @@ pub(super) fn draw_horizontal_dock(
                 target: HitTarget::MetricsPill,
                 tooltip: Some("System Metrics".to_string()),
             });
-            rx -= 108.0;
+            rx -= m.metrics_w + 6.0;
         }
     }
 
     if cfg.taskbar_show_media && media_has_session {
         let avail = rx - min_rx;
-        let mw = avail.clamp(0.0, 126.0);
+        let mw = avail.clamp(0.0, m.media_max_w);
         if mw >= 48.0 {
-            let med = RectF::new(rx - mw, cy - 13.0, mw, 26.0);
+            let med = RectF::new(rx - mw, cy - pill_h * 0.5, mw, pill_h);
             draw_media_pill(
                 c,
                 p,
@@ -622,7 +639,6 @@ pub(super) fn draw_vertical_dock(
     snap_preview: Option<TaskbarPosition>,
     regions: &mut Vec<HitRegion>,
 ) {
-    let s = taskbar_res_scale();
     let detached = cfg.taskbar_position == TaskbarPosition::Detached;
     let is_right = cfg.taskbar_position == TaskbarPosition::Right;
     let radius = bar_corner_radius(cfg, bar.w * 0.5);
@@ -661,64 +677,70 @@ pub(super) fn draw_vertical_dock(
         tooltip: None,
     });
 
+    let m = VertDockMetrics::from_width(cfg, bar.w);
     let cx = bar.x + bar.w * 0.5;
-    let mut y = bar.y
-        + if !detached && cfg.taskbar_style == IslandShape::Notch {
-            16.0 * s
-        } else {
-            10.0 * s
-        };
+    let mut y = bar.y + m.pad_y;
 
     // Drag grip
-    let grip = RectF::new(cx - 13.0 * s, y, 26.0 * s, 16.0 * s);
+    let grip_w = m.btn_sz;
+    let grip = RectF::new(cx - grip_w * 0.5, y, grip_w, m.grip_h);
     draw_drag_grip(c, p, grip, true, is_hovered(hover_pos, grip));
     regions.push(HitRegion {
         rect: grip,
         target: HitTarget::DragHandle,
         tooltip: Some("Drag to move or snap".to_string()),
     });
-    y += 20.0 * s;
+    y += m.grip_h + 4.0;
 
     // Rotate orientation toggle when Detached
     if detached {
-        let rot = RectF::new(cx - 14.0 * s, y, 28.0 * s, 24.0 * s);
+        let rot = RectF::new(cx - m.rot_h * 0.5, y, m.rot_h, m.rot_h);
         draw_rotate_button(c, p, font, rot, true, is_hovered(hover_pos, rot));
         regions.push(HitRegion {
             rect: rot,
             target: HitTarget::RotateDetached,
             tooltip: Some("Switch to Horizontal dock".to_string()),
         });
-        y += 28.0 * s;
+        y += m.rot_h + 4.0;
     }
 
     // Start button
-    let start_r = RectF::new(cx - 15.0 * s, y, 30.0 * s, 30.0 * s);
+    let start_r = RectF::new(cx - m.start_sz * 0.5, y, m.start_sz, m.start_sz);
     draw_start_button(c, p, start_r, is_hovered(hover_pos, start_r));
     regions.push(HitRegion {
         rect: start_r,
         target: HitTarget::StartButton,
         tooltip: Some("Start".to_string()),
     });
-    y += 35.0 * s;
+    y += m.start_sz + 5.0;
 
-    c.fill_rect(cx - 12.0 * s, y, 24.0 * s, 1.0, p.border);
-    y += 7.0 * s;
+    let div_w = (bar.w * 0.45).clamp(16.0, 48.0);
+    c.fill_rect(cx - div_w * 0.5, y, div_w, 1.0, p.border);
+    y += 7.0;
 
     // Calculate bottom cluster height
-    let mut bottom_needed = (32.0 + 48.0 + 30.0 + 30.0 + 30.0 + 22.0) * s;
+    let mut bottom_needed = m.pad_y
+        + (m.btn_sz + 4.0) * 4.0
+        + m.clock_h
+        + 4.0
+        + if cfg.taskbar_show_desktop_btn {
+            m.strip_h + 8.0
+        } else {
+            0.0
+        };
     if cfg.taskbar_show_metrics {
-        bottom_needed += 44.0 * s;
+        bottom_needed += m.met_h + 4.0;
     }
     if cfg.taskbar_show_media && media_has_session {
-        bottom_needed += 32.0 * s;
+        bottom_needed += m.btn_sz + 4.0;
     }
-    let max_app_bottom = (bar.y + bar.h - bottom_needed).max(y + 38.0 * s);
+    let max_app_bottom = (bar.y + bar.h - bottom_needed).max(y + m.slot_pitch);
 
     for app in apps {
-        if y + 36.0 * s > max_app_bottom {
+        if y + m.slot_sz > max_app_bottom {
             break;
         }
-        let slot = RectF::new(cx - 17.0 * s, y, 34.0 * s, 34.0 * s);
+        let slot = RectF::new(cx - m.slot_sz * 0.5, y, m.slot_sz, m.slot_sz);
         draw_app_slot(c, p, font, slot, app, is_hovered(hover_pos, slot), true, !is_right);
         regions.push(HitRegion {
             rect: slot,
@@ -730,18 +752,13 @@ pub(super) fn draw_vertical_dock(
             },
             tooltip: Some(app.title.clone()),
         });
-        y += 37.0 * s;
+        y += m.slot_pitch;
     }
 
     // Bottom vertical cluster (from bottom edge upward)
-    let pad_b = if !detached && cfg.taskbar_style == IslandShape::Notch {
-        16.0 * s
-    } else {
-        10.0 * s
-    };
-    let mut by = bar.y + bar.h - pad_b;
+    let mut by = bar.y + bar.h - m.pad_y;
     if cfg.taskbar_show_desktop_btn {
-        let strip_h = 14.0 * s;
+        let strip_h = m.strip_h;
         let strip = RectF::new(bar.x, bar.y + bar.h - strip_h, bar.w, strip_h);
         if is_hovered(hover_pos, strip) {
             c.fill_rect(
@@ -753,9 +770,9 @@ pub(super) fn draw_vertical_dock(
             );
         }
         c.fill_rect(
-            strip.x + 6.0 * s,
+            strip.x + 6.0,
             strip.y,
-            (strip.w - 12.0 * s).max(4.0),
+            (strip.w - 12.0).max(4.0),
             1.0,
             Rgba::from_hex_alpha(0xFFFFFF, 0.16),
         );
@@ -764,11 +781,11 @@ pub(super) fn draw_vertical_dock(
             target: HitTarget::ShowDesktop,
             tooltip: Some("Show Desktop".to_string()),
         });
-        by = strip.y - 8.0 * s;
+        by = strip.y - 8.0;
     }
-    let min_by = y + 6.0 * s;
+    let min_by = y + 6.0;
 
-    let bell = RectF::new(cx - 15.0 * s, by - 28.0 * s, 30.0 * s, 28.0 * s);
+    let bell = RectF::new(cx - m.btn_sz * 0.5, by - m.btn_sz, m.btn_sz, m.btn_sz);
     if bell.y >= min_by {
         draw_bell_button(
             c,
@@ -784,12 +801,10 @@ pub(super) fn draw_vertical_dock(
             target: HitTarget::NotificationBell,
             tooltip: Some("Notifications".to_string()),
         });
-        by -= 32.0 * s;
+        by -= m.btn_sz + 4.0;
     }
 
-    let clock_w = (bar.w - 10.0 * s).max(48.0 * s);
-    let clock_h = 44.0 * s;
-    let clock = RectF::new(cx - clock_w * 0.5, by - clock_h, clock_w, clock_h);
+    let clock = RectF::new(cx - m.clock_w * 0.5, by - m.clock_h, m.clock_w, m.clock_h);
     if clock.y >= min_by {
         if is_hovered(hover_pos, clock) {
             c.fill_rounded_rect(
@@ -797,31 +812,35 @@ pub(super) fn draw_vertical_dock(
                 clock.y,
                 clock.w,
                 clock.h,
-                8.0 * s,
-                8.0 * s,
+                8.0,
+                8.0,
                 p.card_hover,
             );
         }
+        let time_fs = (m.clock_w * 0.25).clamp(9.5, 19.0);
+        let date_fs = (m.clock_w * 0.19).clamp(8.0, 15.5);
+        let top_h = m.clock_h * 0.52;
+        let bot_h = m.clock_h - top_h;
         c.draw_text(
             time_str,
-            clock.x,
-            clock.y + 3.0 * s,
-            clock.w,
-            20.0 * s,
+            clock.x + 1.0,
+            clock.y + 2.0,
+            (clock.w - 2.0).max(8.0),
+            top_h,
             font,
-            15.5 * s,
+            time_fs,
             true,
             p.text_primary,
             TextAlign::Center,
         );
         c.draw_text(
             date_str,
-            clock.x,
-            clock.y + 23.0 * s,
-            clock.w,
-            18.0 * s,
+            clock.x + 1.0,
+            clock.y + top_h - 1.0,
+            (clock.w - 2.0).max(8.0),
+            bot_h,
             font,
-            13.5 * s,
+            date_fs,
             false,
             p.text_muted,
             TextAlign::Center,
@@ -831,10 +850,10 @@ pub(super) fn draw_vertical_dock(
             target: HitTarget::ClockDate,
             tooltip: Some("Clock & Timer".to_string()),
         });
-        by -= 48.0 * s;
+        by -= m.clock_h + 4.0;
     }
 
-    let gear = RectF::new(cx - 14.0 * s, by - 26.0 * s, 28.0 * s, 26.0 * s);
+    let gear = RectF::new(cx - m.btn_sz * 0.5, by - m.btn_sz, m.btn_sz, m.btn_sz);
     if gear.y >= min_by {
         draw_gear_button(c, p, gear, is_hovered(hover_pos, gear));
         regions.push(HitRegion {
@@ -842,10 +861,10 @@ pub(super) fn draw_vertical_dock(
             target: HitTarget::SettingsGear,
             tooltip: Some("Settings".to_string()),
         });
-        by -= 30.0 * s;
+        by -= m.btn_sz + 4.0;
     }
 
-    let dock = RectF::new(cx - 14.0 * s, by - 26.0 * s, 28.0 * s, 26.0 * s);
+    let dock = RectF::new(cx - m.btn_sz * 0.5, by - m.btn_sz, m.btn_sz, m.btn_sz);
     if dock.y >= min_by {
         draw_dock_button(c, p, dock, detached, is_hovered(hover_pos, dock));
         regions.push(HitRegion {
@@ -853,10 +872,10 @@ pub(super) fn draw_vertical_dock(
             target: HitTarget::DockToggle,
             tooltip: Some("Toggle Top Bar / Detached".to_string()),
         });
-        by -= 30.0 * s;
+        by -= m.btn_sz + 4.0;
     }
 
-    let vol = RectF::new(cx - 14.0 * s, by - 26.0 * s, 28.0 * s, 26.0 * s);
+    let vol = RectF::new(cx - m.btn_sz * 0.5, by - m.btn_sz, m.btn_sz, m.btn_sz);
     if vol.y >= min_by {
         draw_volume_button(c, p, vol, audio_muted, is_hovered(hover_pos, vol));
         regions.push(HitRegion {
@@ -864,40 +883,41 @@ pub(super) fn draw_vertical_dock(
             target: HitTarget::VolumeQuick,
             tooltip: Some("Audio Controls".to_string()),
         });
-        by -= 30.0 * s;
+        by -= m.btn_sz + 4.0;
     }
 
     if cfg.taskbar_show_metrics {
-        let met_w = (bar.w - 12.0 * s).max(46.0 * s);
-        let met_h = 40.0 * s;
-        let met = RectF::new(cx - met_w * 0.5, by - met_h, met_w, met_h);
+        let met = RectF::new(cx - m.met_w * 0.5, by - m.met_h, m.met_w, m.met_h);
         if met.y >= min_by {
             let bg = if is_hovered(hover_pos, met) {
                 p.card_hover
             } else {
                 p.card
             };
-            c.fill_rounded_rect(met.x, met.y, met.w, met.h, 8.0 * s, 8.0 * s, bg);
+            c.fill_rounded_rect(met.x, met.y, met.w, met.h, 8.0, 8.0, bg);
+            let cpu_fs = (m.met_w * 0.24).clamp(9.5, 17.5);
+            let ram_fs = (m.met_w * 0.21).clamp(9.0, 15.5);
+            let half_h = m.met_h * 0.5;
             c.draw_text(
                 &format!("{:.0}%", cpu_pct),
-                met.x,
-                met.y + 3.0 * s,
-                met.w,
-                18.0 * s,
+                met.x + 1.0,
+                met.y + 1.5,
+                (met.w - 2.0).max(8.0),
+                half_h,
                 font,
-                14.5 * s,
+                cpu_fs,
                 true,
                 p.accent,
                 TextAlign::Center,
             );
             c.draw_text(
                 &format!("{:.0}%", ram_pct),
-                met.x,
-                met.y + 20.0 * s,
-                met.w,
-                17.0 * s,
+                met.x + 1.0,
+                met.y + half_h - 1.5,
+                (met.w - 2.0).max(8.0),
+                half_h,
                 font,
-                13.5 * s,
+                ram_fs,
                 false,
                 p.text_secondary,
                 TextAlign::Center,
@@ -907,12 +927,12 @@ pub(super) fn draw_vertical_dock(
                 target: HitTarget::MetricsPill,
                 tooltip: Some(format!("CPU {:.0}% · RAM {:.0}%", cpu_pct, ram_pct)),
             });
-            by -= 44.0 * s;
+            by -= m.met_h + 4.0;
         }
     }
 
     if cfg.taskbar_show_media && media_has_session {
-        let med = RectF::new(cx - 15.0 * s, by - 28.0 * s, 30.0 * s, 28.0 * s);
+        let med = RectF::new(cx - m.btn_sz * 0.5, by - m.btn_sz, m.btn_sz, m.btn_sz);
         if med.y >= min_by {
             let bg = if is_hovered(hover_pos, med) {
                 p.card_hover
@@ -921,7 +941,7 @@ pub(super) fn draw_vertical_dock(
             } else {
                 p.card
             };
-            c.fill_rounded_rect(med.x, med.y, med.w, med.h, 8.0 * s, 8.0 * s, bg);
+            c.fill_rounded_rect(med.x, med.y, med.w, med.h, 8.0, 8.0, bg);
             draw_icon(
                 c,
                 if media_playing {
@@ -931,7 +951,7 @@ pub(super) fn draw_vertical_dock(
                 },
                 med.x + med.w * 0.5,
                 med.y + med.h * 0.5,
-                13.0 * s,
+                (m.btn_sz * 0.46).clamp(11.0, 24.0),
                 p.text_primary,
                 1.4,
             );
@@ -1001,31 +1021,32 @@ fn draw_drag_grip(
     _vertical_bar: bool,
     hovered: bool,
 ) {
-    let s = taskbar_res_scale();
     if hovered {
         c.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0, 6.0, p.card_hover);
     }
     let col = if hovered { p.text_primary } else { p.text_muted };
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
-    draw_icon(c, IconId::DragGrip, cx, cy, 15.5 * s, col, 1.45);
+    let icon_sz = (r.w.min(r.h) * 0.65).clamp(12.0, 26.0);
+    draw_icon(c, IconId::DragGrip, cx, cy, icon_sz, col, 1.45);
 }
 
 fn draw_start_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, hovered: bool) {
-    let s = taskbar_res_scale();
+    let rad = (r.w.min(r.h) * 0.28).clamp(6.0, 14.0);
     let bg = if hovered {
         p.card_hover
     } else {
         p.card.with_alpha(p.card.a * 0.65)
     };
-    c.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * s, 8.0 * s, bg);
+    c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, bg);
     let col = if hovered { Rgba::WHITE } else { p.text_primary };
+    let icon_sz = (r.w.min(r.h) * 0.58).clamp(14.0, 36.0);
     draw_icon(
         c,
         IconId::StartGrid,
         r.x + r.w * 0.5,
         r.y + r.h * 0.5,
-        17.0 * s,
+        icon_sz,
         col,
         1.45,
     );
@@ -1042,15 +1063,16 @@ fn draw_app_slot(
     vertical: bool,
     indicator_on_inner: bool,
 ) {
-    let s = taskbar_res_scale();
+    let slot_min = r.w.min(r.h);
+    let rad = (slot_min * 0.26).clamp(6.0, 14.0);
     if app.is_active {
         c.fill_rounded_rect(
             r.x,
             r.y,
             r.w,
             r.h,
-            8.0 * s,
-            8.0 * s,
+            rad,
+            rad,
             Rgba::from_hex_alpha(0xFFFFFF, 0.12),
         );
         c.stroke_rounded_rect(
@@ -1058,8 +1080,8 @@ fn draw_app_slot(
             r.y + 0.5,
             r.w - 1.0,
             r.h - 1.0,
-            8.0 * s,
-            8.0 * s,
+            rad,
+            rad,
             1.0,
             Rgba::from_hex_alpha(0xFFFFFF, 0.18),
         );
@@ -1069,8 +1091,8 @@ fn draw_app_slot(
             r.y,
             r.w,
             r.h,
-            8.0 * s,
-            8.0 * s,
+            rad,
+            rad,
             Rgba::from_hex_alpha(0xFFFFFF, 0.16),
         );
         c.stroke_rounded_rect(
@@ -1078,24 +1100,31 @@ fn draw_app_slot(
             r.y + 0.5,
             r.w - 1.0,
             r.h - 1.0,
-            8.0 * s,
-            8.0 * s,
+            rad,
+            rad,
             1.0,
             Rgba::from_hex_alpha(0xFFFFFF, 0.28),
         );
     }
 
-    let base_icon = (r.w.min(r.h) - 2.0 * APP_SLOT_PAD).clamp(14.0, 34.0 * s);
+    let base_icon = (slot_min * 0.72).clamp(16.0, 68.0);
     let icon_size = if hovered {
-        (base_icon + 2.5 * s).min(r.h)
+        (base_icon + (slot_min * 0.08).clamp(1.5, 4.5)).min(slot_min - 3.5)
     } else {
         base_icon
     };
-    let ix = r.x + (r.w - icon_size) * 0.5;
-    let iy = r.y + (r.h - icon_size) * 0.5;
+    let pill_nudge = (slot_min * 0.032).clamp(0.75, 1.5);
+    let mut ix = r.x + (r.w - icon_size) * 0.5;
+    let mut iy = r.y + (r.h - icon_size) * 0.5;
+    if vertical {
+        ix += if indicator_on_inner { pill_nudge } else { -pill_nudge };
+    } else {
+        iy -= pill_nudge;
+    }
 
     if let Some((iw, ih, ref rgba)) = app.icon_rgba {
-        c.draw_rgba_bitmap(rgba, iw, ih, ix, iy, icon_size, icon_size, 6.0 * s);
+        // Draw unclipped native icon silhouette using its true alpha channel.
+        c.draw_rgba_bitmap(rgba, iw, ih, ix, iy, icon_size, icon_size, 0.0);
     } else {
         // Fallback crisp monochrome monogram pill
         let badge_col = if app.is_active {
@@ -1103,8 +1132,9 @@ fn draw_app_slot(
         } else {
             p.card
         };
-        c.fill_rounded_rect(ix, iy, icon_size, icon_size, 6.0 * s, 6.0 * s, badge_col);
-        c.stroke_rounded_rect(ix, iy, icon_size, icon_size, 6.0 * s, 6.0 * s, 1.0, p.border);
+        let badge_r = (icon_size * 0.24).clamp(4.0, 12.0);
+        c.fill_rounded_rect(ix, iy, icon_size, icon_size, badge_r, badge_r, badge_col);
+        c.stroke_rounded_rect(ix, iy, icon_size, icon_size, badge_r, badge_r, 1.0, p.border);
         let initial: String = app
             .name
             .chars()
@@ -1118,14 +1148,14 @@ fn draw_app_slot(
             icon_size,
             icon_size,
             font,
-            14.5 * s,
+            (icon_size * 0.56).clamp(11.0, 32.0),
             true,
             p.text_primary,
             TextAlign::Center,
         );
     }
 
-    // NotchPixel-style pill indicator: bright white (12px) for active foreground, soft dim grey (4px) for running background, none for unlaunched pinned
+    // NotchPixel-style pill indicator: bright white for active foreground, soft dim grey for running background
     if app.is_running {
         let ind_col = if app.is_active {
             Rgba::WHITE
@@ -1134,38 +1164,40 @@ fn draw_app_slot(
         } else {
             Rgba::from_hex_alpha(0xFFFFFF, 0.50)
         };
+        let pill_len = if app.is_active {
+            (slot_min * 0.38).clamp(10.0, 24.0)
+        } else {
+            (slot_min * 0.14).clamp(4.0, 8.0)
+        };
         if vertical {
-            let ind_h = if app.is_active { 12.0 * s } else { 4.0 * s };
             let ind_x = if indicator_on_inner {
-                r.x + 2.0
+                r.x + 1.5
             } else {
-                r.x + r.w - 4.5
+                r.x + r.w - 4.0
             };
             c.fill_rounded_rect(
                 ind_x,
-                r.y + (r.h - ind_h) * 0.5,
+                r.y + (r.h - pill_len) * 0.5,
                 2.5,
-                ind_h,
+                pill_len,
                 1.25,
                 1.25,
                 ind_col,
             );
         } else {
-            // Indicator pill tucked cleanly at the bottom edge of the slot so the centered icon stays balanced
-            let ind_w = if app.is_active { 12.0 * s } else { 4.0 * s };
             let ind_h = 2.5;
-            let ind_x = r.x + (r.w - ind_w) * 0.5;
+            let ind_x = r.x + (r.w - pill_len) * 0.5;
             let ind_y = r.y + r.h - ind_h - 1.0;
             c.fill_rounded_rect(
                 ind_x - 1.0,
                 ind_y - 1.0,
-                ind_w + 2.0,
+                pill_len + 2.0,
                 ind_h + 2.0,
                 2.0,
                 2.0,
                 Rgba::new(0.0, 0.0, 0.0, 0.45),
             );
-            c.fill_rounded_rect(ind_x, ind_y, ind_w, ind_h, 1.25, 1.25, ind_col);
+            c.fill_rounded_rect(ind_x, ind_y, pill_len, ind_h, 1.25, 1.25, ind_col);
         }
     }
 }
@@ -1179,7 +1211,7 @@ fn draw_media_pill(
     title: &str,
     hovered: bool,
 ) {
-    let s = taskbar_res_scale();
+    let rad = (r.h * 0.28).clamp(6.0, 12.0);
     let bg = if hovered {
         p.card_hover
     } else if playing {
@@ -1187,25 +1219,28 @@ fn draw_media_pill(
     } else {
         p.card
     };
-    c.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * s, 8.0 * s, bg);
+    c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, bg);
+    let icon_sz = (r.h * 0.48).clamp(12.0, 21.0);
+    let fs = (r.h * 0.34).clamp(11.5, 16.0);
     draw_icon(
         c,
         if playing { IconId::Pause } else { IconId::Play },
-        r.x + 15.0 * s,
+        r.x + (r.h * 0.48).clamp(13.0, 22.0),
         r.y + r.h * 0.5,
-        14.0 * s,
+        icon_sz,
         p.text_primary,
         1.45,
     );
     let label = if title.is_empty() { "Media" } else { title };
+    let text_x = (r.h * 0.82).clamp(24.0, 40.0);
     c.draw_text(
         label,
-        r.x + 28.0 * s,
+        r.x + text_x,
         r.y,
-        (r.w - 35.0 * s).max(12.0),
+        (r.w - text_x - 8.0).max(12.0),
         r.h,
         font,
-        13.5 * s,
+        fs,
         false,
         p.text_primary,
         TextAlign::Left,
@@ -1221,27 +1256,31 @@ fn draw_metrics_pill(
     ram: f32,
     hovered: bool,
 ) {
-    let s = taskbar_res_scale();
+    let rad = (r.h * 0.28).clamp(6.0, 12.0);
     let bg = if hovered { p.card_hover } else { p.card };
-    c.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * s, 8.0 * s, bg);
+    c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, bg);
+    let icon_sz = (r.h * 0.48).clamp(13.0, 22.0);
     draw_icon(
         c,
         IconId::Cpu,
-        r.x + 15.0 * s,
+        r.x + (r.h * 0.46).clamp(13.0, 21.0),
         r.y + r.h * 0.5,
-        15.5 * s,
+        icon_sz,
         p.text_secondary,
         1.4,
     );
     let txt = format!("{:.0}% · {:.0}%", cpu, ram);
+    let text_x = (r.h * 0.78).clamp(22.0, 36.0);
+    let avail_w = (r.w - text_x - 6.0).max(16.0);
+    let fs = (r.h * 0.34).clamp(11.5, 16.0).min(avail_w / 5.4);
     c.draw_text(
         &txt,
-        r.x + 25.0 * s,
+        r.x + text_x,
         r.y,
-        r.w - 30.0 * s,
+        avail_w,
         r.h,
         font,
-        13.5 * s,
+        fs,
         true,
         p.text_secondary,
         TextAlign::Center,
@@ -1249,9 +1288,9 @@ fn draw_metrics_pill(
 }
 
 fn draw_volume_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, muted: bool, hovered: bool) {
-    let s = taskbar_res_scale();
+    let rad = (r.w.min(r.h) * 0.26).clamp(6.0, 13.0);
     if hovered {
-        c.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, 7.0 * s, p.card_hover);
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
     let col = if muted {
         p.text_muted
@@ -1260,6 +1299,7 @@ fn draw_volume_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, muted: bool,
     } else {
         p.text_secondary
     };
+    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
     draw_icon(
         c,
         if muted {
@@ -1269,14 +1309,14 @@ fn draw_volume_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, muted: bool,
         },
         r.x + r.w * 0.5,
         r.y + r.h * 0.5,
-        17.0 * s,
+        icon_sz,
         col,
         1.45,
     );
 }
 
 fn draw_dock_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, detached: bool, hovered: bool) {
-    let s = taskbar_res_scale();
+    let rad = (r.w.min(r.h) * 0.26).clamp(6.0, 13.0);
     let bg = if hovered {
         p.card_hover
     } else if detached {
@@ -1284,12 +1324,13 @@ fn draw_dock_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, detached: bool
     } else {
         Rgba::TRANSPARENT
     };
-    c.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, 7.0 * s, bg);
+    c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, bg);
     let col = if detached || hovered {
         p.text_primary
     } else {
         p.text_secondary
     };
+    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
     draw_icon(
         c,
         if detached {
@@ -1299,7 +1340,7 @@ fn draw_dock_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, detached: bool
         },
         r.x + r.w * 0.5,
         r.y + r.h * 0.5,
-        17.0 * s,
+        icon_sz,
         col,
         1.45,
     );
@@ -1313,15 +1354,16 @@ fn draw_rotate_button(
     is_vertical: bool,
     hovered: bool,
 ) {
-    let s = taskbar_res_scale();
+    let rad = (r.w.min(r.h) * 0.26).clamp(6.0, 12.0);
     if hovered {
-        c.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * s, 6.0 * s, p.card_hover);
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
     let col = if hovered {
         p.text_primary
     } else {
         p.text_secondary
     };
+    let icon_sz = (r.w.min(r.h) * 0.56).clamp(13.0, 28.0);
     draw_icon(
         c,
         if is_vertical {
@@ -1331,28 +1373,29 @@ fn draw_rotate_button(
         },
         r.x + r.w * 0.5,
         r.y + r.h * 0.5,
-        16.0 * s,
+        icon_sz,
         col,
         1.45,
     );
 }
 
 fn draw_gear_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, hovered: bool) {
-    let s = taskbar_res_scale();
+    let rad = (r.w.min(r.h) * 0.26).clamp(6.0, 13.0);
     if hovered {
-        c.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, 7.0 * s, p.card_hover);
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
     let col = if hovered {
         p.text_primary
     } else {
         p.text_secondary
     };
+    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
     draw_icon(
         c,
         IconId::Gear,
         r.x + r.w * 0.5,
         r.y + r.h * 0.5,
-        17.0 * s,
+        icon_sz,
         col,
         1.45,
     );
@@ -1367,23 +1410,56 @@ fn draw_clock_pill(
     date_str: &str,
     hovered: bool,
 ) {
-    let s = taskbar_res_scale();
+    let rad = (r.h * 0.28).clamp(6.0, 13.0);
     if hovered {
-        c.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, 7.0 * s, p.card_hover);
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
-    let txt = format!("{time_str} · {date_str}");
-    c.draw_text(
-        &txt,
-        r.x + 4.0 * s,
-        r.y,
-        r.w - 8.0 * s,
-        r.h,
-        font,
-        14.5 * s,
-        true,
-        p.text_primary,
-        TextAlign::Center,
-    );
+    let avail_w = (r.w - 8.0).max(20.0);
+    if r.h >= 33.0 {
+        let time_fs = (r.h * 0.44).clamp(13.5, 25.0).min(avail_w * 0.27);
+        let date_fs = (r.h * 0.33).clamp(11.0, 18.5).min(avail_w * 0.21);
+        let top_h = r.h * 0.54;
+        let bot_h = r.h - top_h;
+        c.draw_text(
+            time_str,
+            r.x + 4.0,
+            r.y + 0.5,
+            avail_w,
+            top_h,
+            font,
+            time_fs,
+            true,
+            p.text_primary,
+            TextAlign::Center,
+        );
+        c.draw_text(
+            date_str,
+            r.x + 4.0,
+            r.y + top_h - 1.5,
+            avail_w,
+            bot_h,
+            font,
+            date_fs,
+            false,
+            p.text_secondary,
+            TextAlign::Center,
+        );
+    } else {
+        let txt = format!("{time_str} · {date_str}");
+        let fs = (r.h * 0.45).clamp(12.0, 15.0).min(avail_w / 7.5);
+        c.draw_text(
+            &txt,
+            r.x + 4.0,
+            r.y,
+            avail_w,
+            r.h,
+            font,
+            fs,
+            true,
+            p.text_primary,
+            TextAlign::Center,
+        );
+    }
 }
 
 fn draw_bell_button(
@@ -1395,9 +1471,9 @@ fn draw_bell_button(
     agent_attention: bool,
     hovered: bool,
 ) {
-    let s = taskbar_res_scale();
+    let rad = (r.w.min(r.h) * 0.26).clamp(6.0, 13.0);
     if hovered {
-        c.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, 7.0 * s, p.card_hover);
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
@@ -1406,12 +1482,15 @@ fn draw_bell_button(
     } else {
         p.text_secondary
     };
-    draw_icon(c, IconId::Bell, cx, cy, 17.0 * s, col, 1.45);
+    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
+    draw_icon(c, IconId::Bell, cx, cy, icon_sz, col, 1.45);
 
     if notif_count > 0 || agent_attention {
-        let bx = cx + 7.0 * s;
-        let by = cy - 7.0 * s;
-        c.fill_circle(bx, by, 6.5 * s, Rgba::WHITE);
+        let badge_off = icon_sz * 0.40;
+        let badge_r = (icon_sz * 0.36).clamp(5.0, 9.0);
+        let bx = cx + badge_off;
+        let by = cy - badge_off;
+        c.fill_circle(bx, by, badge_r, Rgba::WHITE);
         if notif_count > 0 {
             let label = if notif_count > 9 {
                 "9+".to_string()
@@ -1420,12 +1499,12 @@ fn draw_bell_button(
             };
             c.draw_text(
                 &label,
-                bx - 6.0 * s,
-                by - 6.0 * s,
-                12.0 * s,
-                12.0 * s,
+                bx - badge_r,
+                by - badge_r,
+                badge_r * 2.0,
+                badge_r * 2.0,
                 font,
-                9.5 * s,
+                (badge_r * 1.45).clamp(8.5, 13.0),
                 true,
                 Rgba::from_hex(0x060608),
                 TextAlign::Center,

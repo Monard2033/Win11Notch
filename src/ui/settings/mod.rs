@@ -20,11 +20,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDC_HAND,
-    MINMAXINFO, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, WINDOW_EX_STYLE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW,
+    IDC_HAND, MINMAXINFO, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, WINDOW_EX_STYLE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
@@ -35,19 +36,44 @@ use crate::services::{ai_agents, quick_tools};
 use crate::state::{AppState, AudioCommand, NoticeKind};
 use crate::theme::{resolve_font_family, Rgba};
 use crate::ui::icons::IconId;
-use crate::win32::d2d::{D2dEngine, HwndD2dSurface, TextAlign};
+use crate::win32::d2d::{D2dEngine, HwndD2dSurface};
 use crate::win32::dpi;
 use crate::win32::taskbar_ctrl::launch_exe;
 use crate::win32::{enable_dark_titlebar, set_capture_exclusion};
 
-use controls::{draw_live_preview_banner, draw_sidebar, UiBuilder};
+use controls::{draw_live_preview_banner, draw_section_banner, draw_sidebar, UiBuilder};
 use sections::*;
 
 const INITIAL_W: i32 = 960;
 const INITIAL_H: i32 = 680;
 const MIN_W: i32 = 760;
 const MIN_H: i32 = 520;
+const SETTINGS_ANIM_TIMER_ID: usize = 77;
 pub(super) const SIDEBAR_W: f32 = 250.0;
+
+fn active_section_for_scroll(
+    offsets: &[(SettingsSection, f32); 11],
+    scroll_y: f32,
+    max_scroll: f32,
+    view_h: f32,
+) -> SettingsSection {
+    if max_scroll > 0.0 && scroll_y >= max_scroll - 6.0 {
+        return offsets
+            .last()
+            .map(|&(sec, _)| sec)
+            .unwrap_or(SettingsSection::About);
+    }
+    let threshold = scroll_y + view_h * 0.28;
+    let mut current = offsets[0].0;
+    for &(sec, off) in offsets {
+        if off <= threshold {
+            current = sec;
+        } else {
+            break;
+        }
+    }
+    current
+}
 
 fn compute_res_scale() -> f32 {
     let mon = dpi::primary_monitor();
@@ -301,6 +327,9 @@ pub(super) enum SliderId {
     OpenSizePercent,
     CornerPercent,
     OpenDelayMs,
+    TabScrollDelayMs,
+    TaskbarHorizHeight,
+    TaskbarVertWidth,
     NotificationTimeSec,
     MasterVolume,
 }
@@ -361,6 +390,7 @@ pub(super) enum BoolField {
     OrbitButtons,
     ReverseScroll,
     HideInFullscreen,
+    HideInFullscreenAttached,
     TaskbarReplaceWindows,
     TaskbarReserveSpace,
     TaskbarHideOverMax,
@@ -439,7 +469,14 @@ struct SettingsInner {
     section: SettingsSection,
     preview_open: bool,
     scroll_y: f32,
+    scroll_target: Option<f32>,
     max_scroll: f32,
+    section_offsets: [(SettingsSection, f32); 11],
+    scrollbar_thumb: Option<(RectF, f32, f32)>,
+    dragging_scrollbar: Option<f32>,
+    scroll_timer_active: bool,
+    last_hover_target_idx: Option<usize>,
+    last_hover_scrollbar: bool,
 
     mouse_inside: bool,
     hover_pos: Option<(f32, f32)>,
@@ -514,7 +551,14 @@ impl SettingsWindow {
             section: SettingsSection::General,
             preview_open: false,
             scroll_y: 0.0,
+            scroll_target: None,
             max_scroll: 0.0,
+            section_offsets: std::array::from_fn(|i| (SettingsSection::ALL[i], 0.0)),
+            scrollbar_thumb: None,
+            dragging_scrollbar: None,
+            scroll_timer_active: false,
+            last_hover_target_idx: None,
+            last_hover_scrollbar: false,
             mouse_inside: false,
             hover_pos: None,
             targets: Vec::with_capacity(96),
@@ -598,7 +642,10 @@ impl SettingsWindow {
 
         let should_render = {
             let inner = self.inner.borrow();
-            inner.visible && (state_dirty || inner.local_dirty || inner.anim_active)
+            inner.visible
+                && (state_dirty
+                    || inner.local_dirty
+                    || (!inner.scroll_timer_active && inner.anim_active))
         };
 
         if should_render {
@@ -727,18 +774,47 @@ impl SettingsInner {
         }
         let s = self.res_scale;
         let sidebar_w = SIDEBAR_W * s;
-        let section = self.section;
         let preview_open = self.preview_open;
         let hover = self.hover_pos;
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.001, 0.033);
+        self.last_frame = now;
+        let mut animating = false;
+
+        // Smooth scroll glide when jumping to a sidebar section or wheel-scrolling
+        if let Some(target_raw) = self.scroll_target {
+            let target = target_raw.clamp(0.0, self.max_scroll.max(target_raw));
+            if snap.cfg.reduce_motion || (target - self.scroll_y).abs() < 0.6 {
+                self.scroll_y = target;
+                self.scroll_target = None;
+            } else {
+                let alpha = 1.0 - (-dt * 24.0).exp();
+                self.scroll_y += (target - self.scroll_y) * alpha;
+                animating = true;
+            }
+        }
+
+        // Sync active sidebar tab to visible scroll position unless actively gliding to a clicked tab
+        if self.scroll_target.is_none() && self.max_scroll > 0.0 {
+            self.section = active_section_for_scroll(
+                &self.section_offsets,
+                self.scroll_y,
+                self.max_scroll,
+                h,
+            );
+        }
+
+        let section = self.section;
         let scroll_y = self.scroll_y;
         let agent_statuses = self.agent_statuses;
 
-        let mut targets: Vec<ClickTarget> = Vec::with_capacity(96);
+        let mut targets: Vec<ClickTarget> = Vec::with_capacity(256);
         let mut content_total_h = 0.0f32;
-        let now = Instant::now();
-        let dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.033);
-        self.last_frame = now;
-        let mut animating = false;
+        let mut next_offsets = self.section_offsets;
+        let mut next_scrollbar_thumb: Option<(RectF, f32, f32)> = None;
         let toggles = &mut self.toggles;
 
         let engine = self.engine.clone();
@@ -758,62 +834,14 @@ impl SettingsInner {
             // --- LEFT SIDEBAR ---
             draw_sidebar(c, h, s, font, &pal, section, hover, &mut targets);
 
-            // --- RIGHT CONTENT VIEWPORT ---
+            // --- RIGHT CONTENT VIEWPORT (continuous multi-section scroll) ---
             let content_x = sidebar_w;
             let content_w = (w - sidebar_w).max(200.0);
             c.push_clip(content_x, 0.0, content_w, h);
 
             let pad = 32.0 * s;
             let inner_x = content_x + pad;
-            let inner_w = (content_w - pad * 2.0 - 8.0 * s).max(240.0);
-            let mut y = 26.0 * s - scroll_y;
-
-            // Section Title & Subtitle
-            c.draw_text(
-                section.label(),
-                inner_x,
-                y,
-                inner_w,
-                36.0 * s,
-                font,
-                28.0 * s,
-                true,
-                pal.text_primary,
-                TextAlign::Left,
-            );
-            y += 38.0 * s;
-            c.draw_text(
-                section.subtitle(),
-                inner_x,
-                y,
-                inner_w,
-                22.0 * s,
-                font,
-                14.5 * s,
-                false,
-                pal.text_secondary,
-                TextAlign::Left,
-            );
-            y += 32.0 * s;
-
-            // Top Live Preview Banner on General, Appearance, Island, Taskbar
-            if section.has_preview() {
-                let banner_h = 190.0 * s;
-                draw_live_preview_banner(
-                    c,
-                    RectF::new(inner_x, y, inner_w, banner_h),
-                    s,
-                    &snap,
-                    font,
-                    &pal,
-                    section == SettingsSection::Taskbar,
-                    preview_open,
-                    hover,
-                    &mut targets,
-                );
-                y += banner_h + 22.0 * s;
-            }
-
+            let inner_w = (content_w - pad * 2.0 - 10.0 * s).max(240.0);
             let mut b = UiBuilder {
                 c,
                 font,
@@ -821,7 +849,8 @@ impl SettingsInner {
                 s,
                 x: inner_x,
                 w: inner_w,
-                y,
+                y: 26.0 * s - scroll_y,
+                view_h: h,
                 hover,
                 targets: &mut targets,
                 toggles,
@@ -829,59 +858,145 @@ impl SettingsInner {
                 animating: &mut animating,
             };
 
-            match section {
-                SettingsSection::General => build_general(&mut b, &snap),
-                SettingsSection::Appearance => build_appearance(&mut b, &snap),
-                SettingsSection::Island => build_island(&mut b, &snap),
-                SettingsSection::Taskbar => build_taskbar(&mut b, &snap),
-                SettingsSection::Panels => build_panels(&mut b, &snap),
-                SettingsSection::HudsAudio => build_huds_audio(&mut b, &snap),
-                SettingsSection::Gaming => build_gaming(&mut b, &snap),
-                SettingsSection::Streaming => build_streaming(&mut b, &snap),
-                SettingsSection::AiAgents => build_ai_agents(&mut b, &snap, &agent_statuses),
-                SettingsSection::Utilities => build_utilities(&mut b, &snap),
-                SettingsSection::About => build_about(&mut b),
+            let total_secs = SettingsSection::ALL.len();
+            for (idx, &sec) in SettingsSection::ALL.iter().enumerate() {
+                // Record scroll offset slightly above section divider/header for crisp landing
+                let sec_scroll = if idx == 0 {
+                    0.0
+                } else {
+                    (b.y + scroll_y + 18.0 * s).max(0.0)
+                };
+                next_offsets[idx] = (sec, sec_scroll);
+
+                draw_section_banner(
+                    b.c,
+                    inner_x,
+                    &mut b.y,
+                    inner_w,
+                    h,
+                    s,
+                    font,
+                    &pal,
+                    sec,
+                    idx,
+                    total_secs,
+                    sec == section,
+                );
+
+                if sec.has_preview() {
+                    let banner_h = 176.0 * s;
+                    if b.y + banner_h >= -20.0 && b.y <= h + 20.0 {
+                        draw_live_preview_banner(
+                            b.c,
+                            RectF::new(inner_x, b.y, inner_w, banner_h),
+                            s,
+                            &snap,
+                            font,
+                            &pal,
+                            sec == SettingsSection::Taskbar,
+                            preview_open,
+                            hover,
+                            b.targets,
+                        );
+                    }
+                    b.y += banner_h + 20.0 * s;
+                }
+
+                match sec {
+                    SettingsSection::General => build_general(&mut b, &snap),
+                    SettingsSection::Appearance => build_appearance(&mut b, &snap),
+                    SettingsSection::Island => build_island(&mut b, &snap),
+                    SettingsSection::Taskbar => build_taskbar(&mut b, &snap),
+                    SettingsSection::Panels => build_panels(&mut b, &snap),
+                    SettingsSection::HudsAudio => build_huds_audio(&mut b, &snap),
+                    SettingsSection::Gaming => build_gaming(&mut b, &snap),
+                    SettingsSection::Streaming => build_streaming(&mut b, &snap),
+                    SettingsSection::AiAgents => build_ai_agents(&mut b, &snap, &agent_statuses),
+                    SettingsSection::Utilities => build_utilities(&mut b, &snap),
+                    SettingsSection::About => build_about(&mut b),
+                }
             }
 
-            content_total_h = (b.y + scroll_y) + 28.0;
+            content_total_h = (b.y + scroll_y) + 32.0;
 
-            // Draw sleek slim scrollbar thumb if scrollable
+            // Interactive draggable scrollbar thumb
             if content_total_h > h + 4.0 {
-                let track_h = h - 20.0;
-                let ratio = (h / content_total_h).clamp(0.12, 1.0);
-                let thumb_h = (track_h * ratio).max(28.0);
+                let track_y = 10.0;
+                let track_h = (h - 20.0).max(40.0);
+                let ratio = (h / content_total_h).clamp(0.08, 1.0);
+                let thumb_h = (track_h * ratio).max(30.0);
                 let max_s = (content_total_h - h).max(1.0);
+                let usable = (track_h - thumb_h).max(1.0);
                 let frac = (scroll_y / max_s).clamp(0.0, 1.0);
-                let thumb_y = 10.0 + frac * (track_h - thumb_h);
+                let thumb_y = track_y + frac * usable;
+                let hit_rect = RectF::new(w - 16.0, thumb_y, 16.0, thumb_h);
+                let thumb_hovered = self.dragging_scrollbar.is_some()
+                    || hover.is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
+                let thumb_w = if thumb_hovered { 6.0 } else { 4.0 };
+                let thumb_x = w - if thumb_hovered { 10.0 } else { 9.0 };
                 c.fill_rounded_rect(
-                    w - 9.0,
+                    thumb_x,
                     thumb_y,
-                    4.0,
+                    thumb_w,
                     thumb_h,
-                    2.0,
-                    2.0,
-                    pal.scrollbar_thumb,
+                    thumb_w * 0.5,
+                    thumb_w * 0.5,
+                    if thumb_hovered {
+                        pal.border_control_hover
+                    } else {
+                        pal.scrollbar_thumb
+                    },
                 );
+                next_scrollbar_thumb = Some((hit_rect, track_y, usable));
             }
 
             c.pop_clip();
         });
 
         self.anim_active = animating;
+        self.section_offsets = next_offsets;
+        self.scrollbar_thumb = next_scrollbar_thumb;
         self.max_scroll = (content_total_h - h).max(0.0);
         if self.scroll_y > self.max_scroll {
             self.scroll_y = self.max_scroll;
         }
+        if self.scroll_target.is_none() && self.max_scroll > 0.0 {
+            self.section = active_section_for_scroll(
+                &self.section_offsets,
+                self.scroll_y,
+                self.max_scroll,
+                h,
+            );
+        }
         self.targets = targets;
+        self.sync_anim_timer();
     }
 
-    fn hit_target(&self, x: f32, y: f32) -> Option<Action> {
+    fn sync_anim_timer(&mut self) {
+        let want = self.visible && (self.anim_active || self.scroll_target.is_some());
+        if want != self.scroll_timer_active {
+            self.scroll_timer_active = want;
+            unsafe {
+                if want {
+                    // 4ms active-only timer drives up to ~240Hz smooth scrolling and auto-stops at rest.
+                    let _ = SetTimer(self.hwnd, SETTINGS_ANIM_TIMER_ID, 4, None);
+                } else {
+                    let _ = KillTimer(self.hwnd, SETTINGS_ANIM_TIMER_ID);
+                }
+            }
+        }
+    }
+
+    fn hit_target_idx(&self, x: f32, y: f32) -> Option<usize> {
         let in_content_area = x >= SIDEBAR_W * self.res_scale;
         self.targets
             .iter()
-            .rev()
-            .find(|t| t.in_content == in_content_area && t.rect.contains(x, y))
-            .map(|t| t.action.clone())
+            .rposition(|t| t.in_content == in_content_area && t.rect.contains(x, y))
+    }
+
+    fn hit_target(&self, x: f32, y: f32) -> Option<Action> {
+        self.hit_target_idx(x, y)
+            .map(|idx| self.targets[idx].action.clone())
     }
 
     fn handle_resize(&mut self, w: u32, h: u32) {
@@ -902,10 +1017,25 @@ impl SettingsInner {
         if self.max_scroll <= 0.0 {
             return;
         }
-        let step = -(delta as f32 / 120.0) * 56.0;
-        let next = (self.scroll_y + step).clamp(0.0, self.max_scroll);
-        if (next - self.scroll_y).abs() > 0.1 {
-            self.scroll_y = next;
+        let reduce = self
+            .state
+            .lock()
+            .map(|s| s.config.reduce_motion)
+            .unwrap_or(false);
+        let step = -(delta as f32 / 120.0) * 110.0 * self.res_scale;
+        let base = self.scroll_target.unwrap_or(self.scroll_y);
+        let next = (base + step).clamp(0.0, self.max_scroll);
+        if reduce {
+            self.scroll_target = None;
+            if (next - self.scroll_y).abs() > 0.1 {
+                self.scroll_y = next;
+                self.render();
+            }
+        } else {
+            if self.scroll_target.is_none() {
+                self.last_frame = Instant::now();
+            }
+            self.scroll_target = Some(next);
             self.render();
         }
     }
@@ -926,16 +1056,51 @@ impl SettingsInner {
 
         self.hover_pos = Some((x, y));
 
+        if let Some(grab_off) = self.dragging_scrollbar {
+            if let Some((_, track_y, usable)) = self.scrollbar_thumb {
+                let frac = ((y - grab_off - track_y) / usable.max(1.0)).clamp(0.0, 1.0);
+                self.scroll_y = frac * self.max_scroll;
+                self.render();
+            }
+            return;
+        }
+
         if let Some(slider) = self.dragging_slider {
             self.apply_slider_pos(slider, x, false);
             self.render();
             return;
         }
 
-        self.render();
+        let hover_idx = self.hit_target_idx(x, y);
+        let hover_sb = self
+            .scrollbar_thumb
+            .is_some_and(|(r, _, _)| r.contains(x, y));
+        if hover_idx != self.last_hover_target_idx || hover_sb != self.last_hover_scrollbar {
+            self.last_hover_target_idx = hover_idx;
+            self.last_hover_scrollbar = hover_sb;
+            self.render();
+        }
     }
 
     fn handle_lbutton_down(&mut self, x: f32, y: f32) {
+        if let Some((thumb, track_y, usable)) = self.scrollbar_thumb {
+            if thumb.contains(x, y) {
+                self.scroll_target = None;
+                self.dragging_scrollbar = Some(y - thumb.y);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.render();
+                return;
+            } else if self.max_scroll > 0.0 && x >= self.width as f32 - 16.0 {
+                self.scroll_target = None;
+                let frac = ((y - thumb.h * 0.5 - track_y) / usable.max(1.0)).clamp(0.0, 1.0);
+                self.scroll_y = frac * self.max_scroll;
+                self.render();
+                return;
+            }
+        }
+
         let Some(action) = self.hit_target(x, y) else {
             return;
         };
@@ -965,6 +1130,13 @@ impl SettingsInner {
     }
 
     fn handle_lbutton_up(&mut self, x: f32) {
+        if self.dragging_scrollbar.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render();
+            return;
+        }
         if let Some(slider) = self.dragging_slider.take() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -977,7 +1149,7 @@ impl SettingsInner {
     fn handle_mouse_leave(&mut self) {
         self.mouse_inside = false;
         self.hover_pos = None;
-        if self.dragging_slider.is_none() {
+        if self.dragging_slider.is_none() && self.dragging_scrollbar.is_none() {
             self.render();
         }
     }
@@ -985,9 +1157,18 @@ impl SettingsInner {
     fn handle_set_cursor(&self) -> bool {
         let over_interactive = self
             .hover_pos
-            .and_then(|(x, y)| self.hit_target(x, y))
+            .and_then(|(x, y)| {
+                self.hit_target(x, y).or_else(|| {
+                    self.scrollbar_thumb
+                        .filter(|(r, _, _)| r.contains(x, y))
+                        .map(|_| Action::OpenConfigFolder)
+                })
+            })
             .is_some();
-        let id = if over_interactive || self.dragging_slider.is_some() {
+        let id = if over_interactive
+            || self.dragging_slider.is_some()
+            || self.dragging_scrollbar.is_some()
+        {
             IDC_HAND
         } else {
             IDC_ARROW
@@ -1022,6 +1203,18 @@ impl SettingsInner {
                     s.config.open_delay_ms =
                         (50 + ((ratio * 250.0 / 10.0).round() * 10.0) as u32).clamp(50, 300);
                 }
+                SliderId::TabScrollDelayMs => {
+                    s.config.tab_scroll_delay_ms =
+                        (50 + ((ratio * 130.0 / 10.0).round() * 10.0) as u32).clamp(50, 180);
+                }
+                SliderId::TaskbarHorizHeight => {
+                    s.config.taskbar_horizontal_height =
+                        (35.0 + ratio * 65.0).round().clamp(35.0, 100.0) as u32;
+                }
+                SliderId::TaskbarVertWidth => {
+                    s.config.taskbar_vertical_width =
+                        (36.0 + ratio * 64.0).round().clamp(36.0, 100.0) as u32;
+                }
                 SliderId::NotificationTimeSec => {
                     s.config.notification_time_sec = (2.0 + ratio * 13.0).round() as u32;
                 }
@@ -1041,12 +1234,16 @@ impl SettingsInner {
     fn execute_action(&mut self, action: Action) {
         match action {
             Action::SelectSection(sec) => {
-                if self.section != sec {
-                    self.section = sec;
-                    self.scroll_y = 0.0;
-                    if sec == SettingsSection::AiAgents {
-                        self.agent_statuses = fetch_agent_statuses();
-                    }
+                self.section = sec;
+                if let Some(&(_, target_y)) =
+                    self.section_offsets.iter().find(|&&(s, _)| s == sec)
+                {
+                    self.scroll_target = Some(target_y.clamp(0.0, self.max_scroll));
+                } else {
+                    self.scroll_target = Some(0.0);
+                }
+                if sec == SettingsSection::AiAgents {
+                    self.agent_statuses = fetch_agent_statuses();
                 }
             }
             Action::SetPreviewOpen(open) => {
@@ -1088,6 +1285,10 @@ impl SettingsInner {
                         BoolField::ReverseScroll => s.config.reverse_scroll = !s.config.reverse_scroll,
                         BoolField::HideInFullscreen => {
                             s.config.hide_in_fullscreen = !s.config.hide_in_fullscreen;
+                        }
+                        BoolField::HideInFullscreenAttached => {
+                            s.config.hide_in_fullscreen_attached =
+                                !s.config.hide_in_fullscreen_attached;
                         }
                         BoolField::TaskbarReplaceWindows => {
                             if s.config.taskbar_enabled && s.config.taskbar_replace_windows {
@@ -1477,9 +1678,21 @@ unsafe extern "system" fn settings_wndproc(
         WM_CLOSE => {
             if let Ok(mut inner) = cell.try_borrow_mut() {
                 inner.visible = false;
+                inner.scroll_target = None;
+                inner.sync_anim_timer();
                 inner.surface = None;
             }
             let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == SETTINGS_ANIM_TIMER_ID => {
+            if let Ok(mut inner) = cell.try_borrow_mut() {
+                if inner.visible && (inner.anim_active || inner.scroll_target.is_some()) {
+                    inner.render();
+                } else {
+                    inner.sync_anim_timer();
+                }
+            }
             LRESULT(0)
         }
         WM_SIZE => {
@@ -1532,6 +1745,7 @@ unsafe extern "system" fn settings_wndproc(
         WM_CAPTURECHANGED => {
             if let Ok(mut inner) = cell.try_borrow_mut() {
                 inner.dragging_slider = None;
+                inner.dragging_scrollbar = None;
             }
             LRESULT(0)
         }
@@ -1544,5 +1758,37 @@ unsafe extern "system" fn settings_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_position_syncs_active_sidebar_section() {
+        let mut offsets = std::array::from_fn(|i| (SettingsSection::ALL[i], 0.0));
+        for (i, slot) in offsets.iter_mut().enumerate() {
+            slot.1 = (i as f32) * 500.0;
+        }
+        let max_scroll = 4600.0;
+        let view_h = 680.0;
+
+        assert_eq!(
+            active_section_for_scroll(&offsets, 0.0, max_scroll, view_h),
+            SettingsSection::General
+        );
+        assert_eq!(
+            active_section_for_scroll(&offsets, 900.0, max_scroll, view_h),
+            SettingsSection::Island
+        );
+        assert_eq!(
+            active_section_for_scroll(&offsets, 1450.0, max_scroll, view_h),
+            SettingsSection::Taskbar
+        );
+        assert_eq!(
+            active_section_for_scroll(&offsets, max_scroll, max_scroll, view_h),
+            SettingsSection::About
+        );
     }
 }

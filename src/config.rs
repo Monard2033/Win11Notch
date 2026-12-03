@@ -357,6 +357,7 @@ pub struct AppConfig {
     pub hidden_until_hover: bool,
     pub orbit_buttons: bool,
     pub open_delay_ms: u32,
+    pub tab_scroll_delay_ms: u32,
     pub reverse_scroll: bool,
     pub animation_speed: AnimationSpeed,
     pub reduce_motion: bool,
@@ -376,6 +377,8 @@ pub struct AppConfig {
     pub taskbar_detached_x: i32,
     pub taskbar_detached_y: i32,
     pub taskbar_detached_vertical: bool,
+    pub taskbar_horizontal_height: u32,
+    pub taskbar_vertical_width: u32,
     pub taskbar_reserve_space: bool,
     pub taskbar_hide_over_maximized: bool,
     pub taskbar_show_metrics: bool,
@@ -404,6 +407,7 @@ pub struct AppConfig {
 
     // --- Gaming / Telemetry Strip ---
     pub hide_in_fullscreen: bool,
+    pub hide_in_fullscreen_attached: bool,
     pub gamer_overlay_enabled: bool,
     pub gamer_show_everywhere: bool,
     pub gamer_show_fps: bool,
@@ -447,6 +451,7 @@ impl Default for AppConfig {
             hidden_until_hover: true,
             orbit_buttons: true,
             open_delay_ms: 180,
+            tab_scroll_delay_ms: 80,
             reverse_scroll: false,
             animation_speed: AnimationSpeed::Quick,
             reduce_motion: false,
@@ -466,6 +471,8 @@ impl Default for AppConfig {
             taskbar_detached_x: 120,
             taskbar_detached_y: 60,
             taskbar_detached_vertical: false,
+            taskbar_horizontal_height: 50,
+            taskbar_vertical_width: 60,
             taskbar_reserve_space: true,
             taskbar_hide_over_maximized: false,
             taskbar_show_metrics: false,
@@ -494,6 +501,7 @@ impl Default for AppConfig {
 
             // Gaming / Telemetry Strip
             hide_in_fullscreen: false,
+            hide_in_fullscreen_attached: false,
             gamer_overlay_enabled: false,
             gamer_show_everywhere: false,
             gamer_show_fps: true,
@@ -518,6 +526,9 @@ impl AppConfig {
         self.open_size_percent = self.open_size_percent.clamp(80, 200);
         self.corner_percent = self.corner_percent.clamp(0, 100);
         self.open_delay_ms = self.open_delay_ms.clamp(0, 600);
+        self.tab_scroll_delay_ms = self.tab_scroll_delay_ms.clamp(50, 180);
+        self.taskbar_horizontal_height = self.taskbar_horizontal_height.clamp(35, 100);
+        self.taskbar_vertical_width = self.taskbar_vertical_width.clamp(36, 100);
         self.notification_time_sec = self.notification_time_sec.clamp(2, 30);
         self.clipboard_max_items = self.clipboard_max_items.clamp(10, 200);
         if self.send_to_phone_port == 0 {

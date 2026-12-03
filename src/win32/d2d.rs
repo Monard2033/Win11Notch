@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -572,7 +572,7 @@ fn create_hwnd_rt(
     let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
         hwnd,
         pixelSize: D2D_SIZE_U { width, height },
-        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     };
     unsafe {
         let rt = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
@@ -1805,21 +1805,16 @@ fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
 #[inline]
 fn hash_rgba_bitmap_key(rgba: &[u8], expected: usize, img_w: u32, img_h: u32) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
-    h = fnv1a_bytes(h, &(rgba.as_ptr() as usize).to_le_bytes());
     h = fnv1a_bytes(h, &expected.to_le_bytes());
     h = fnv1a_bytes(h, &img_w.to_le_bytes());
     h = fnv1a_bytes(h, &img_h.to_le_bytes());
     let data = &rgba[..expected];
-    let head = data.len().min(16);
-    h = fnv1a_bytes(h, &data[..head]);
-    if data.len() > 32 {
-        let mid = data.len() / 2;
-        let mid_end = (mid + 16).min(data.len());
-        h = fnv1a_bytes(h, &data[mid..mid_end]);
-    }
-    if data.len() > 16 {
-        let tail_start = data.len().saturating_sub(16);
-        h = fnv1a_bytes(h, &data[tail_start..]);
+    // Sample up to 64 evenly distributed 4-byte pixels across the entire bitmap so cloned icon Vecs hit the GPU cache.
+    let step = (data.len() / 256).max(1) * 4;
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        h = fnv1a_bytes(h, &data[i..i + 4]);
+        i += step;
     }
     h
 }

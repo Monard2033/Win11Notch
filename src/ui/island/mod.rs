@@ -1,30 +1,38 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClassNameW, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDPREV, HWND_TOPMOST,
+    IDC_ARROW, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{
@@ -53,6 +61,94 @@ pub mod tabs_secondary;
 use surface::{draw_stealth_trigger, render_island_surface};
 
 static REGISTER_ISLAND_CLASS: Once = Once::new();
+static ISLAND_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
+static SHELL_TRAY_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
+const WM_APP_FG_SWITCH: u32 = WM_APP + 201;
+
+fn diag_log(event: &str) {
+    let flag = std::env::temp_dir().join("win11notch_diag.flag");
+    if !flag.exists() {
+        return;
+    }
+    let log_path = std::env::temp_dir().join("win11notch_events.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "[{}] {}", Local::now().format("%H:%M:%S%.3f"), event);
+    }
+}
+
+unsafe extern "system" fn fg_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    fg_hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let raw = ISLAND_HWND_GLOBAL.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let island_hwnd = HWND(raw as *mut std::ffi::c_void);
+    if IsWindowVisible(island_hwnd).as_bool() {
+        let _ = SetWindowPos(
+            island_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+    let _ = PostMessageW(
+        island_hwnd,
+        WM_APP_FG_SWITCH,
+        WPARAM(fg_hwnd.0 as usize),
+        LPARAM(0),
+    );
+}
+
+unsafe extern "system" fn tray_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let raw_isl = ISLAND_HWND_GLOBAL.load(Ordering::Relaxed);
+    let raw_tray = SHELL_TRAY_HWND_GLOBAL.load(Ordering::Relaxed);
+    if raw_isl == 0 || raw_tray == 0 {
+        return;
+    }
+    let island_hwnd = HWND(raw_isl as *mut std::ffi::c_void);
+    let tray_hwnd = HWND(raw_tray as *mut std::ffi::c_void);
+    if !IsWindowVisible(island_hwnd).as_bool() {
+        return;
+    }
+    // Only re-assert if native Shell_TrayWnd actually sits above IslandWindow in Z-order
+    let mut cur = GetWindow(island_hwnd, GW_HWNDPREV).unwrap_or_default();
+    let mut guard = 0;
+    while !cur.0.is_null() && guard < 24 {
+        guard += 1;
+        if cur == tray_hwnd {
+            let _ = SetWindowPos(
+                island_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            diag_log("tray_reorder_hook -> reassert_topmost");
+            break;
+        }
+        cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+    }
+}
 
 fn ensure_window_class(hinstance: HINSTANCE) {
     REGISTER_ISLAND_CLASS.call_once(|| unsafe {
@@ -110,6 +206,7 @@ pub(super) enum HitAction {
     EmptyRecycleBin,
     LockScreen,
     // Notifications
+    OpenNotificationApp(String),
     DismissNotification(u64),
     ClearAllNotifications,
     NotifPage(i32),
@@ -233,6 +330,8 @@ pub(super) struct RenderSnapshot {
     pub(super) send_to_phone_url: Option<String>,
     pub(super) color_picker_result: Option<String>,
     pub(super) keep_awake_active: bool,
+    pub(super) fullscreen_detected: bool,
+    pub(super) maximized_detected: bool,
 }
 
 impl RenderSnapshot {
@@ -255,8 +354,31 @@ impl RenderSnapshot {
             send_to_phone_url: s.send_to_phone_url.clone(),
             color_picker_result: s.color_picker_result.clone(),
             keep_awake_active: s.keep_awake_active,
+            fullscreen_detected: s.fullscreen_detected,
+            maximized_detected: s.maximized_detected,
         }
     }
+}
+
+#[inline]
+fn should_stealth_collapse(
+    cfg: &AppConfig,
+    fullscreen: bool,
+    maximized: bool,
+    expanded: bool,
+    has_live_pill: bool,
+) -> bool {
+    if expanded {
+        return false;
+    }
+    let top_attached = cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
+    let hide_policy = if top_attached {
+        cfg.hide_in_fullscreen_attached
+    } else {
+        cfg.hide_in_fullscreen
+    };
+    let force_stealth = hide_policy && (fullscreen || maximized);
+    force_stealth || (cfg.hidden_until_hover && !has_live_pill)
 }
 
 struct IslandInner {
@@ -312,10 +434,16 @@ struct IslandInner {
     notif_offset: usize,
     clip_offset: usize,
     mixer_offset: usize,
+    scroll_accum: i32,
+    last_tab_scroll_at: Option<Instant>,
 
     // Idle-CPU throttling & change tracking
     local_dirty: bool,
     needs_topmost_reassert: bool,
+    in_topmost_reassert: bool,
+    last_topmost_at: Instant,
+    fg_watch_until: Option<Instant>,
+    last_unmovable_upper: (isize, Instant),
     last_capture_excluded: bool,
     last_clock_label: String,
     pet_accum: f32,
@@ -342,6 +470,8 @@ pub struct IslandWindow {
     hwnd: HWND,
     inner: Rc<RefCell<IslandInner>>,
     raw_userdata: *const RefCell<IslandInner>,
+    fg_hook: HWINEVENTHOOK,
+    tray_hook: HWINEVENTHOOK,
 }
 
 impl IslandWindow {
@@ -422,8 +552,14 @@ impl IslandWindow {
             notif_offset: 0,
             clip_offset: 0,
             mixer_offset: 0,
+            scroll_accum: 0,
+            last_tab_scroll_at: None,
             local_dirty: true,
             needs_topmost_reassert: true,
+            in_topmost_reassert: false,
+            last_topmost_at: Instant::now(),
+            fg_watch_until: None,
+            last_unmovable_upper: (0, Instant::now()),
             last_capture_excluded: initial_exclude,
             last_clock_label: String::new(),
             pet_accum: 0.0,
@@ -445,11 +581,46 @@ impl IslandWindow {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_userdata as isize);
         }
+        ISLAND_HWND_GLOBAL.store(hwnd.0 as isize, Ordering::Relaxed);
+        let fg_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(fg_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        let mut tray_hook = HWINEVENTHOOK::default();
+        unsafe {
+            if let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                if !tray_hwnd.0.is_null() {
+                    SHELL_TRAY_HWND_GLOBAL.store(tray_hwnd.0 as isize, Ordering::Relaxed);
+                    let mut tray_pid = 0u32;
+                    let tray_tid = GetWindowThreadProcessId(tray_hwnd, Some(&mut tray_pid));
+                    if tray_pid != 0 && tray_tid != 0 {
+                        tray_hook = SetWinEventHook(
+                            EVENT_OBJECT_REORDER,
+                            EVENT_OBJECT_REORDER,
+                            None,
+                            Some(tray_win_event_proc),
+                            tray_pid,
+                            tray_tid,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        );
+                    }
+                }
+            }
+        }
 
         let mut win = Self {
             hwnd,
             inner,
             raw_userdata,
+            fg_hook,
+            tray_hook,
         };
         win.render_if_needed();
         Ok(win)
@@ -491,6 +662,20 @@ impl IslandWindow {
 
 impl Drop for IslandWindow {
     fn drop(&mut self) {
+        if !self.tray_hook.0.is_null() {
+            unsafe {
+                let _ = UnhookWinEvent(self.tray_hook);
+            }
+            self.tray_hook = HWINEVENTHOOK::default();
+        }
+        SHELL_TRAY_HWND_GLOBAL.store(0, Ordering::Relaxed);
+        if !self.fg_hook.0.is_null() {
+            unsafe {
+                let _ = UnhookWinEvent(self.fg_hook);
+            }
+            self.fg_hook = HWINEVENTHOOK::default();
+        }
+        ISLAND_HWND_GLOBAL.store(0, Ordering::Relaxed);
         if !self.hwnd.0.is_null() {
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -550,6 +735,73 @@ impl IslandInner {
         Some(col)
     }
 
+    fn reassert_topmost(&mut self, reason: &str) {
+        if self.in_topmost_reassert || !self.visible {
+            return;
+        }
+        self.in_topmost_reassert = true;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+        self.in_topmost_reassert = false;
+        self.needs_topmost_reassert = false;
+        self.last_topmost_at = Instant::now();
+        diag_log(&format!("reassert_topmost reason={reason}"));
+    }
+
+    /// Return the first visible window above `self.hwnd` in Z-order whose screen rectangle
+    /// overlaps our Island/Notch bounds (ignoring our own Start Menu / Settings / Color Picker popups).
+    fn first_occluding_upper_window(&self) -> Option<(HWND, String)> {
+        let il = self.win_x;
+        let it = self.win_y;
+        let ir = self.win_x + self.win_w as i32;
+        let ib = self.win_y + self.win_h as i32;
+        if ir <= il || ib <= it {
+            return None;
+        }
+        let mut cur = unsafe { GetWindow(self.hwnd, GW_HWNDPREV).unwrap_or_default() };
+        let mut guard = 0;
+        let mut cls_buf = [0u16; 96];
+        while !cur.0.is_null() && guard < 48 {
+            guard += 1;
+            if unsafe { IsWindowVisible(cur).as_bool() } {
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(cur, &mut r).is_ok() }
+                    && r.right > il
+                    && r.left < ir
+                    && r.bottom > it
+                    && r.top < ib
+                {
+                    let len = unsafe { GetClassNameW(cur, &mut cls_buf) };
+                    let cls = if len > 0 {
+                        String::from_utf16_lossy(&cls_buf[..len as usize])
+                    } else {
+                        String::new()
+                    };
+                    if !matches!(
+                        cls.as_str(),
+                        "NotchMonardStartMenuClass"
+                            | "NotchMonardSettingsClass"
+                            | "NotchMonard_ColorPickerOverlay"
+                            | "NotchMonard_GamerOverlay"
+                    ) {
+                        return Some((cur, cls));
+                    }
+                }
+            }
+            cur = unsafe { GetWindow(cur, GW_HWNDPREV).unwrap_or_default() };
+        }
+        None
+    }
+
     fn set_expanded(&mut self, expand: bool, pin: bool) {
         if self.expanded != expand || self.pinned_open != pin {
             self.expanded = expand;
@@ -571,8 +823,10 @@ impl IslandInner {
         let (
             cfg,
             fullscreen,
+            maximized,
             state_expanded,
             has_notice,
+            has_app_notif,
             timer_running,
             active_agent_recent,
             media_playing,
@@ -588,11 +842,17 @@ impl IslandInner {
                     .agents
                     .iter()
                     .any(|a| a.updated_at.elapsed().as_secs() < 30);
+                let is_app_notif = s
+                    .active_notice
+                    .as_ref()
+                    .is_some_and(|n| n.kind == NoticeKind::Notification);
                 (
                     s.config.clone(),
                     s.fullscreen_detected,
+                    s.maximized_detected,
                     s.island_expanded,
                     s.active_notice.is_some(),
+                    is_app_notif,
                     s.timer.running,
                     agent_recent,
                     s.media.is_playing,
@@ -621,15 +881,49 @@ impl IslandInner {
             self.local_dirty = true;
         }
 
-        // Visibility gate: disabled or hidden in fullscreen
-        if !cfg.island_enabled || (cfg.hide_in_fullscreen && fullscreen) {
+        // Visibility gate: hide window completely only when the Island module is disabled.
+        // Fullscreen/maximized hiding instead overrides into the tiny black stealth capsule.
+        if !cfg.island_enabled {
             if self.visible {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.visible = false;
+                diag_log("SW_HIDE island_enabled=false");
             }
             return;
+        }
+
+        // Pure event-driven Z-order guard (Scenario A):
+        // Zero idle Z-order polling. `first_occluding_upper_window()` only runs during the brief
+        // post-switch window (`fg_watch_until`) triggered by `EVENT_SYSTEM_FOREGROUND` or
+        // `WM_WINDOWPOSCHANGED`, plus `tray_win_event_proc` handles `Shell_TrayWnd` reorders at 0ms.
+        if let Some(until) = self.fg_watch_until {
+            if Instant::now() >= until {
+                self.fg_watch_until = None;
+            }
+        }
+
+        if self.visible {
+            if self.needs_topmost_reassert {
+                self.reassert_topmost("needs_reassert");
+            } else if self.fg_watch_until.is_some() {
+                if let Some((upper, cls)) = self.first_occluding_upper_window() {
+                    let uid = upper.0 as isize;
+                    let cooling = uid == self.last_unmovable_upper.0
+                        && self.last_unmovable_upper.1.elapsed() < Duration::from_millis(250);
+                    if !cooling {
+                        diag_log(&format!("occluded_by 0x{:x} cls='{}'", uid, cls));
+                        self.reassert_topmost("occluded");
+                        if self
+                            .first_occluding_upper_window()
+                            .is_some_and(|(u, _)| u.0 as isize == uid)
+                        {
+                            self.last_unmovable_upper = (uid, Instant::now());
+                        }
+                    }
+                }
+            }
         }
 
         // Keep QR code cache synced when viewing Send to Phone
@@ -652,14 +946,15 @@ impl IslandInner {
         let dpi_scale = mon.scale();
         let has_live_pill =
             has_notice || timer_running || active_agent_recent || (media_has_session && media_playing);
-        let stealth_hidden =
-            cfg.hidden_until_hover && !self.expanded && self.openness.value < 0.06 && !has_live_pill;
+        let stealth_mode =
+            should_stealth_collapse(&cfg, fullscreen, maximized, self.expanded, has_live_pill);
+        let stealth_hidden = stealth_mode && self.openness.value < 0.06;
 
         // Cursor hover detection in screen coordinates (reliable even with transparent shadow margins)
         let (cx, cy) = cursor_pos();
         let in_trigger = if stealth_hidden {
-            let trig_w = (120.0 * dpi_scale).round() as i32;
-            let trig_h = (22.0 * dpi_scale).round() as i32;
+            let trig_w = (96.0 * dpi_scale).round() as i32;
+            let trig_h = (12.0 * dpi_scale).round() as i32;
             let trig_left = aligned_win_x(mon, cfg.island_alignment, trig_w, 0.0, dpi_scale);
             cx >= trig_left && cx <= trig_left + trig_w && cy >= mon.top && cy <= mon.top + trig_h
         } else {
@@ -690,7 +985,22 @@ impl IslandInner {
         if !self.expanded {
             if in_trigger {
                 self.hover_open_timer += dt;
-                if self.hover_open_timer * 1000.0 >= cfg.open_delay_ms as f32 {
+                // Give users plenty of time (~650ms) to click Open / X on an active app notification
+                // card before hovering auto-expands into the Notifications tab.
+                let eff_delay_ms = if has_app_notif {
+                    cfg.open_delay_ms.max(650)
+                } else {
+                    cfg.open_delay_ms
+                };
+                if self.hover_open_timer * 1000.0 >= eff_delay_ms as f32 {
+                    if let Ok(mut s) = self.state.lock() {
+                        if s.active_notice
+                            .as_ref()
+                            .is_some_and(|n| n.kind == NoticeKind::Notification)
+                        {
+                            s.active_tab = IslandTab::Notifications;
+                        }
+                    }
                     self.set_expanded(true, false);
                 }
             } else {
@@ -713,17 +1023,33 @@ impl IslandInner {
         let (target_w_log, target_h_log) = self.compute_target_logical_size(
             &cfg,
             has_notice,
+            has_app_notif,
             timer_running,
             active_agent_recent,
             media_has_session && media_playing,
             active_tab,
-            stealth_hidden,
+            stealth_mode,
         );
         let max_w_px = (mon.width() as f32 - 80.0 * dpi_scale).max(480.0 * dpi_scale);
         let max_h_px = (mon.height() as f32 - 140.0 * dpi_scale).max(240.0 * dpi_scale);
         let target_w = (target_w_log * dpi_scale).min(max_w_px);
-        let target_h = (target_h_log * dpi_scale).min(max_h_px);
+        let mut target_h = (target_h_log * dpi_scale).min(max_h_px);
+        if !self.expanded
+            && !stealth_hidden
+            && !has_app_notif
+            && cfg.taskbar_enabled
+            && cfg.taskbar_position == TaskbarPosition::Top
+        {
+            // Keep collapsed/utility Notch extending cleanly ~6px below the Top Bar
+            // inside the (bar_h + 10px) AppBar zone.
+            let max_top_h = cfg.taskbar_horizontal_height.clamp(35, 100) as f32 + 6.0;
+            target_h = target_h.min(max_top_h);
+        }
 
+        if has_notice {
+            // Keep pulsing notification glow animating smoothly
+            self.local_dirty = true;
+        }
         if !self.springs_initialized {
             self.cur_w.snap(target_w);
             self.cur_h.snap(target_h);
@@ -898,6 +1224,7 @@ impl IslandInner {
         &self,
         cfg: &AppConfig,
         has_notice: bool,
+        has_app_notif: bool,
         timer_running: bool,
         active_agent_recent: bool,
         media_playing: bool,
@@ -925,35 +1252,37 @@ impl IslandInner {
         } else {
             let top_docked = cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
             let size_scale = (cfg.size_percent as f32 / 100.0).clamp(0.75, 1.40);
-            let (bw, bh) = if has_notice {
+            let (bw, bh) = if has_app_notif {
+                (368.0, 96.0)
+            } else if has_notice {
                 if top_docked {
-                    (336.0, 34.0)
+                    (336.0, 40.0)
                 } else {
                     (292.0, 42.0)
                 }
             } else if timer_running {
                 if media_playing {
-                    (256.0, 34.0)
+                    (256.0, if top_docked { 40.0 } else { 34.0 })
                 } else {
-                    (192.0, 34.0)
+                    (192.0, if top_docked { 39.0 } else { 34.0 })
                 }
             } else if active_agent_recent {
-                (248.0, 34.0)
+                (248.0, if top_docked { 40.0 } else { 34.0 })
             } else if media_playing {
-                (274.0, 36.0)
+                (274.0, if top_docked { 40.0 } else { 36.0 })
             } else {
                 match cfg.resting_mode {
-                    RestingMode::Nothing => (154.0, 30.0),
-                    RestingMode::Pet => (196.0, 34.0),
-                    RestingMode::Clock => (194.0, 32.0),
-                    RestingMode::Metrics => (212.0, 32.0),
-                    RestingMode::MusicMini => (208.0, 32.0),
+                    RestingMode::Nothing => (154.0, 32.0),
+                    RestingMode::Pet => (196.0, if top_docked { 39.0 } else { 34.0 }),
+                    RestingMode::Clock => (194.0, if top_docked { 38.0 } else { 32.0 }),
+                    RestingMode::Metrics => (212.0, if top_docked { 38.0 } else { 32.0 }),
+                    RestingMode::MusicMini => (208.0, if top_docked { 38.0 } else { 32.0 }),
                 }
             };
             let final_w = (bw + notch_extra_w) * size_scale;
-            let final_h = if top_docked {
-                // Keep collapsed pill inside the Top Bar safe-zone (<= 34 logical px)
-                (bh * size_scale).min(34.0)
+            let final_h = if top_docked && !has_app_notif {
+                let hh = cfg.taskbar_horizontal_height.clamp(35, 100) as f32;
+                (bh * size_scale).max(hh + 4.0).min(hh + 6.0)
             } else {
                 bh * size_scale
             };
@@ -973,9 +1302,7 @@ impl IslandInner {
                 return;
             };
 
-            if !state_guard.config.island_enabled
-                || (state_guard.config.hide_in_fullscreen && state_guard.fullscreen_detected)
-            {
+            if !state_guard.config.island_enabled {
                 drop(state_guard);
                 if self.visible {
                     unsafe {
@@ -1017,10 +1344,13 @@ impl IslandInner {
                 .iter()
                 .any(|a| a.updated_at.elapsed().as_secs() < 30)
             || (snap.media.has_session && snap.media.is_playing);
-        let stealth_hidden = cfg.hidden_until_hover
-            && !self.expanded
-            && self.openness.value < 0.06
-            && !has_live_pill;
+        let stealth_hidden = should_stealth_collapse(
+            cfg,
+            snap.fullscreen_detected,
+            snap.maximized_detected,
+            self.expanded,
+            has_live_pill,
+        ) && self.openness.value < 0.06;
 
         let orbit_t = if cfg.orbit_buttons {
             ((self.openness.value - 0.30) / 0.70).clamp(0.0, 1.0)
@@ -1187,20 +1517,13 @@ impl IslandInner {
                 }
                 self.visible = true;
                 self.needs_topmost_reassert = true;
+                diag_log("SW_SHOWNOACTIVATE island");
             }
-            if self.needs_topmost_reassert || geom_changed {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                }
-                self.needs_topmost_reassert = false;
+            if self.needs_topmost_reassert
+                || geom_changed
+                || self.last_topmost_at.elapsed() >= Duration::from_millis(2000)
+            {
+                self.reassert_topmost(if geom_changed { "geom_changed" } else { "render" });
             }
         }
     }
@@ -1359,13 +1682,16 @@ impl IslandInner {
             return;
         }
 
-        let (reverse_scroll, active_tab) = match self.state.lock() {
-            Ok(s) => (s.config.reverse_scroll, s.active_tab),
+        let (reverse_scroll, tab_scroll_delay_ms, active_tab) = match self.state.lock() {
+            Ok(s) => (
+                s.config.reverse_scroll,
+                s.config.tab_scroll_delay_ms,
+                s.active_tab,
+            ),
             Err(_) => return,
         };
 
         let dir: i32 = if delta > 0 { 1 } else { -1 };
-        let step_dir = if reverse_scroll { -dir } else { dir };
 
         // If hovering over Master Volume or Mixer slider, adjust volume cleanly
         if let Some((hx, hy)) = self.hover_pos {
@@ -1399,11 +1725,27 @@ impl IslandInner {
             }
         }
 
-        // Cycle tabs on mouse wheel when expanded (or expand + cycle)
+        // Cycle tabs on mouse wheel when expanded (or expand + cycle) with configurable hold delay per section
         if !self.expanded {
             self.set_expanded(true, false);
         } else {
-            let next_tab = if step_dir > 0 {
+            let hold_ms = tab_scroll_delay_ms.clamp(50, 180) as u64;
+            if self
+                .last_tab_scroll_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(hold_ms))
+            {
+                return;
+            }
+            self.scroll_accum += delta as i32;
+            if self.scroll_accum.abs() < 120 {
+                return;
+            }
+            let step = if self.scroll_accum > 0 { 1 } else { -1 };
+            let eff_dir = if reverse_scroll { -step } else { step };
+            self.scroll_accum = 0;
+            self.last_tab_scroll_at = Some(Instant::now());
+
+            let next_tab = if eff_dir > 0 {
                 active_tab.prev()
             } else {
                 active_tab.next()
@@ -1626,6 +1968,48 @@ impl IslandInner {
             }
             HitAction::LockScreen => {
                 quick_tools::lock_workstation();
+            }
+            HitAction::OpenNotificationApp(app) => {
+                let target_hwnd = self.state.lock().ok().and_then(|mut s| {
+                    s.active_notice = None;
+                    s.dirty_island = true;
+                    let needle = app.trim().to_ascii_lowercase();
+                    if needle.is_empty() {
+                        return None;
+                    }
+                    s.running_apps
+                        .iter()
+                        .find(|a| {
+                            let stem = std::path::Path::new(&a.exe_path)
+                                .file_stem()
+                                .and_then(|st| st.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let t = a.title.to_ascii_lowercase();
+                            (!stem.is_empty() && (stem.contains(&needle) || needle.contains(&stem)))
+                                || (!t.is_empty() && (t.contains(&needle) || needle.contains(&t)))
+                        })
+                        .map(|a| a.hwnd)
+                });
+                if let Some(hwnd_val) = target_hwnd {
+                    let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+                    unsafe {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                        };
+                        let _ = ShowWindow(
+                            hwnd,
+                            if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW },
+                        );
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                } else {
+                    let app_clone = app.clone();
+                    let _ = std::thread::spawn(move || {
+                        launch_app_by_name(&app_clone);
+                    });
+                }
+                self.set_expanded(false, false);
             }
             HitAction::DismissNotification(id) => {
                 notifications::dismiss_by_id(&self.state, id);
@@ -2048,6 +2432,29 @@ unsafe extern "system" fn island_wnd_proc(
                     inner.local_dirty = true;
                     return LRESULT(0);
                 }
+                WM_APP_FG_SWITCH => {
+                    inner.fg_watch_until = Some(Instant::now() + Duration::from_millis(600));
+                    inner.needs_topmost_reassert = true;
+                    inner.reassert_topmost("fg_hook");
+                    return LRESULT(0);
+                }
+                WM_WINDOWPOSCHANGED => {
+                    if !inner.in_topmost_reassert && inner.visible && lparam.0 != 0 {
+                        let wp = &*(lparam.0 as *const WINDOWPOS);
+                        if (wp.flags.0 & SWP_NOZORDER.0) == 0
+                            && (wp.flags.0 & SWP_HIDEWINDOW.0) == 0
+                            && wp.hwndInsertAfter != HWND_TOPMOST
+                        {
+                            diag_log(&format!(
+                                "WM_WINDOWPOSCHANGED insertAfter=0x{:x} flags=0x{:x}",
+                                wp.hwndInsertAfter.0 as isize, wp.flags.0
+                            ));
+                            inner.fg_watch_until = Some(Instant::now() + Duration::from_millis(400));
+                            inner.needs_topmost_reassert = true;
+                            inner.reassert_topmost("wpos_changed");
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2062,7 +2469,87 @@ unsafe extern "system" fn island_wnd_proc(
 // ============================================================================
 
 #[inline]
-pub(super) fn aligned_win_x(
+pub(super) fn launch_app_by_name(app_name: &str) {
+    let needle = app_name.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return;
+    }
+
+    // 1. Search Start Menu shortcuts (.lnk / .exe) recursively
+    let mut roots = Vec::new();
+    if let Ok(p) = std::env::var("APPDATA") {
+        roots.push(
+            std::path::PathBuf::from(p)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Ok(p) = std::env::var("ProgramData") {
+        roots.push(
+            std::path::PathBuf::from(p)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+
+    fn find_shortcut(dir: &std::path::Path, needle: &str, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(hit) = find_shortcut(&path, needle, depth + 1) {
+                    return Some(hit);
+                }
+            } else {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !stem.is_empty() && (stem.contains(needle) || needle.contains(&stem)) {
+                    return Some(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    for root in roots {
+        if let Some(path) = find_shortcut(&root, &needle, 0) {
+            crate::win32::taskbar_ctrl::launch_exe(&path);
+            return;
+        }
+    }
+
+    // 2. UWP / Microsoft Store fallback (e.g. Armoury Crate, Settings, Mail, etc.)
+    use std::os::windows::process::CommandExt;
+    let escaped = needle.replace('\'', "''");
+    let ps_cmd = format!(
+        "(Get-StartApps | Where-Object {{ $_.Name.ToLower().Contains('{escaped}') }} | Select-Object -First 1 -ExpandProperty AppID)"
+    );
+    if let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        let app_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !app_id.is_empty() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("shell:AppsFolder\\{app_id}"))
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+    }
+}
+
+fn aligned_win_x(
     mon: MonitorRect,
     alignment: IslandAlignment,
     win_w: i32,

@@ -242,6 +242,13 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         cfg.reverse_scroll,
         BoolField::ReverseScroll,
     );
+    b.slider_row(
+        "Tab scroll hold",
+        "Hold delay per section when scrolling tabs with touchpad or wheel (50–180 ms)",
+        ((cfg.tab_scroll_delay_ms as f32 - 50.0) / 130.0).clamp(0.0, 1.0),
+        &format!("{} ms", cfg.tab_scroll_delay_ms),
+        SliderId::TabScrollDelayMs,
+    );
 
     let speeds: Vec<_> = AnimationSpeed::ALL
         .iter()
@@ -250,10 +257,16 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     b.segmented_row("Animation speed", "Spring stiffness when expanding and collapsing", &speeds);
 
     b.switch_row(
-        "Hide in fullscreen apps",
-        "Automatically hide the island during fullscreen games or videos",
+        "Hide in fullscreen / maximized (Detached taskbar)",
+        "When taskbar is detached (Left/Right/Bottom/Floating), collapse Notch into the mini black pill over fullscreen or maximized apps",
         cfg.hide_in_fullscreen,
         BoolField::HideInFullscreen,
+    );
+    b.switch_row(
+        "Hide in fullscreen / maximized (Attached top bar)",
+        "When taskbar is attached at Top, also collapse Notch into the mini black pill over fullscreen or maximized apps",
+        cfg.hide_in_fullscreen_attached,
+        BoolField::HideInFullscreenAttached,
     );
 
     b.spacer(8.0);
@@ -348,6 +361,24 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
         "Detached Orientation",
         "Layout used when Taskbar is floating freely in Detached mode",
         &orient,
+    );
+
+    let hh = cfg.taskbar_horizontal_height.clamp(35, 100);
+    b.slider_row(
+        "Horizontal dock height",
+        "Custom bar height for Top, Bottom, and Detached Horizontal modes (35–100 px)",
+        (hh - 35) as f32 / 65.0,
+        &format!("{} px", hh),
+        SliderId::TaskbarHorizHeight,
+    );
+
+    let vw = cfg.taskbar_vertical_width.clamp(36, 100);
+    b.slider_row(
+        "Vertical dock width",
+        "Custom bar width for Left, Right, and Detached Vertical modes (36–100 px)",
+        (vw - 36) as f32 / 64.0,
+        &format!("{} px", vw),
+        SliderId::TaskbarVertWidth,
     );
 
     b.info_banner(
@@ -545,10 +576,16 @@ pub(super) fn build_gaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     let cfg = &snap.cfg;
     b.group_title("FULLSCREEN & GAMER OVERLAY");
     b.switch_row(
-        "Hide island in fullscreen",
-        "Automatically conceal the island when a fullscreen game takes focus",
+        "Hide in fullscreen / maximized (Detached taskbar)",
+        "Collapse Notch into the mini black pill over fullscreen or maximized apps when taskbar is detached",
         cfg.hide_in_fullscreen,
         BoolField::HideInFullscreen,
+    );
+    b.switch_row(
+        "Hide in fullscreen / maximized (Attached top bar)",
+        "Collapse Notch into the mini black pill over fullscreen or maximized apps when taskbar is attached at Top",
+        cfg.hide_in_fullscreen_attached,
+        BoolField::HideInFullscreenAttached,
     );
     b.switch_row(
         "Gamer Overlay strip",
@@ -618,6 +655,10 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
     // Port display & quick stepper
     let s = b.s;
     let h = 58.0 * s;
+    if !b.is_visible(h) {
+        b.y += h;
+        return;
+    }
     let r = b.flat_row(h);
     b.draw_row_labels(r, "OBS WebSocket Port", "Default OBS v5 port is 4455", 200.0 * s);
     let btn_sz = 32.0 * s;
@@ -757,41 +798,43 @@ pub(super) fn build_utilities(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
 pub(super) fn build_about(b: &mut UiBuilder<'_, '_>) {
     let s = b.s;
     let hero_h = 114.0 * s;
-    let r = b.row_card_bg(hero_h);
-    let logo_sz = 62.0 * s;
-    b.c.fill_vertical_gradient_rounded_rect(
-        r.x + 18.0 * s,
-        r.y + 24.0 * s,
-        logo_sz,
-        logo_sz,
-        14.0 * s,
-        Rgba::from_hex(0x2563EB),
-        Rgba::from_hex(0x7C3AED),
-    );
-    b.c.draw_text("N", r.x + 18.0 * s, r.y + 24.0 * s, logo_sz, logo_sz, b.font, 30.0 * s, true, Rgba::WHITE, TextAlign::Center);
-    b.c.draw_text(
-        concat!("Win11Notch v", env!("CARGO_PKG_VERSION")),
-        r.x + 96.0 * s,
-        r.y + 22.0 * s,
-        r.w - 114.0 * s,
-        28.0 * s,
-        b.font,
-        20.0 * s,
-        true,
-        b.pal.text_primary,
-        TextAlign::Left,
-    );
-    b.c.draw_text_wrapped(
-        "Fast, ultra-low-RAM native Windows 11 Dynamic Island / Notch + Detachable & Top-Bar-Dockable Taskbar + Desktop Utility Suite.",
-        r.x + 96.0 * s,
-        r.y + 54.0 * s,
-        r.w - 114.0 * s,
-        48.0 * s,
-        b.font,
-        13.5 * s,
-        false,
-        b.pal.text_secondary,
-    );
+    if b.is_visible(hero_h + 14.0 * s) {
+        let r = b.row_card_bg(hero_h);
+        let logo_sz = 62.0 * s;
+        b.c.fill_vertical_gradient_rounded_rect(
+            r.x + 18.0 * s,
+            r.y + 24.0 * s,
+            logo_sz,
+            logo_sz,
+            14.0 * s,
+            Rgba::from_hex(0x2563EB),
+            Rgba::from_hex(0x7C3AED),
+        );
+        b.c.draw_text("N", r.x + 18.0 * s, r.y + 24.0 * s, logo_sz, logo_sz, b.font, 30.0 * s, true, Rgba::WHITE, TextAlign::Center);
+        b.c.draw_text(
+            concat!("Win11Notch v", env!("CARGO_PKG_VERSION")),
+            r.x + 96.0 * s,
+            r.y + 22.0 * s,
+            r.w - 114.0 * s,
+            28.0 * s,
+            b.font,
+            20.0 * s,
+            true,
+            b.pal.text_primary,
+            TextAlign::Left,
+        );
+        b.c.draw_text_wrapped(
+            "Fast, ultra-low-RAM native Windows 11 Dynamic Island / Notch + Detachable & Top-Bar-Dockable Taskbar + Desktop Utility Suite.",
+            r.x + 96.0 * s,
+            r.y + 54.0 * s,
+            r.w - 114.0 * s,
+            48.0 * s,
+            b.font,
+            13.5 * s,
+            false,
+            b.pal.text_secondary,
+        );
+    }
     b.y += hero_h + 14.0 * s;
 
     b.group_title("ARCHITECTURE");

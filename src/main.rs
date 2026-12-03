@@ -23,22 +23,24 @@ use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    WPARAM,
+    BOOL, CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, WPARAM,
 };
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, ProcessPowerThrottling, ResetEvent,
+    SetEvent, SetProcessInformation, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
-    TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_CONTEXTMENU, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::config::{AppConfig, TaskbarPosition};
@@ -106,16 +108,24 @@ impl Drop for TimerResolutionGuard {
 struct CliOptions {
     open_settings: bool,
     smoke_test_ms: Option<u64>,
+    quit_running: bool,
+    restore_taskbar_only: bool,
 }
 
 impl CliOptions {
     fn parse() -> Self {
         let mut open_settings = false;
         let mut smoke_test_ms = None;
+        let mut quit_running = false;
+        let mut restore_taskbar_only = false;
         let mut args = std::env::args().skip(1).peekable();
         while let Some(arg) = args.next() {
             if arg == "--settings" {
                 open_settings = true;
+            } else if arg == "--quit" {
+                quit_running = true;
+            } else if arg == "--restore-taskbar" {
+                restore_taskbar_only = true;
             } else if arg == "--smoke-test" {
                 let ms = args
                     .peek()
@@ -134,8 +144,43 @@ impl CliOptions {
         Self {
             open_settings,
             smoke_test_ms,
+            quit_running,
+            restore_taskbar_only,
         }
     }
+}
+
+fn signal_running_instance_to_quit() {
+    unsafe {
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\NotchMonardQuitEvent")) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+        }
+    }
+    // Wait up to 2.5s for the live instance to restore the native Windows taskbar and release its mutex.
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        if let Some(guard) = SingleInstanceGuard::acquire(false) {
+            drop(guard);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Ensure native Windows taskbar is never left hidden even if the process was already gone.
+    force_restore_windows_taskbar();
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    // 0 = CTRL_C, 1 = CTRL_BREAK, 2 = CTRL_CLOSE, 5 = CTRL_LOGOFF, 6 = CTRL_SHUTDOWN
+    if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\NotchMonardQuitEvent")) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+        }
+        force_restore_windows_taskbar();
+        return BOOL(1);
+    }
+    BOOL(0)
 }
 
 struct SingleInstanceGuard {
@@ -578,12 +623,26 @@ fn run_app() -> windows::core::Result<()> {
     install_panic_hook();
 
     let cli = CliOptions::parse();
+    if cli.restore_taskbar_only {
+        win32::dpi::init_dpi_awareness();
+        force_restore_windows_taskbar();
+        return Ok(());
+    }
+    if cli.quit_running {
+        win32::dpi::init_dpi_awareness();
+        signal_running_instance_to_quit();
+        return Ok(());
+    }
     let smoke_mode = cli.smoke_test_ms.is_some();
 
     let _single_instance = match SingleInstanceGuard::acquire(smoke_mode) {
         Some(guard) => guard,
         None => return Ok(()),
     };
+
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+    }
 
     let _timer_res_guard = TimerResolutionGuard::new(1);
 
@@ -615,6 +674,35 @@ fn run_app() -> windows::core::Result<()> {
     // Create hidden host message window owning TrayIcon, HotkeyGuard, and WindowsTaskbarGuard.
     let host = HostWindow::create()?;
     let host_hwnd = host.hwnd();
+
+    // Named quit event allows installers, build scripts, or `--quit` across desktops in this
+    // user session to trigger graceful WM_CLOSE so Windows taskbar/work area are always restored.
+    let quit_event = if !smoke_mode {
+        unsafe {
+            CreateEventW(None, true, false, w!("Local\\NotchMonardQuitEvent"))
+                .ok()
+                .map(|ev| {
+                    let _ = ResetEvent(ev);
+                    let raw_hwnd = host_hwnd.0 as usize;
+                    let raw_ev = ev.0 as usize;
+                    let _ = std::thread::Builder::new()
+                        .name("quit_waiter".to_string())
+                        .spawn(move || {
+                            let h_ev = HANDLE(raw_ev as *mut std::ffi::c_void);
+                            let _ = WaitForSingleObject(h_ev, INFINITE);
+                            let _ = PostMessageW(
+                                HWND(raw_hwnd as *mut std::ffi::c_void),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        });
+                    ev
+                })
+        }
+    } else {
+        None
+    };
 
     let _tray_icon = TrayIcon::new(host_hwnd, WM_TRAY_ICON).ok();
     let _hotkey_guard = HotkeyGuard::register(host_hwnd);
@@ -828,6 +916,11 @@ fn run_app() -> windows::core::Result<()> {
     drop(_hotkey_guard);
     drop(_tray_icon);
     drop(host);
+    if let Some(ev) = quit_event {
+        unsafe {
+            let _ = CloseHandle(ev);
+        }
+    }
 
     Ok(())
 }

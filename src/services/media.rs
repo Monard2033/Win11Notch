@@ -287,6 +287,25 @@ fn clean_app_name(aumid: &str) -> String {
     if aumid.is_empty() {
         return String::new();
     }
+    let lower = aumid.to_ascii_lowercase();
+    for (needle, label) in [
+        ("brave", "Brave"),
+        ("chrome", "Chrome"),
+        ("msedge", "Edge"),
+        ("firefox", "Firefox"),
+        ("opera", "Opera"),
+        ("vivaldi", "Vivaldi"),
+        ("spotify", "Spotify"),
+        ("telegram", "Telegram"),
+        ("discord", "Discord"),
+        ("vlc", "VLC"),
+        ("foobar", "foobar2000"),
+    ] {
+        if lower.contains(needle) {
+            return label.to_string();
+        }
+    }
+
     let candidate = aumid.rsplit('!').next().unwrap_or(aumid);
     let candidate = candidate.rsplit(['\\', '/']).next().unwrap_or(candidate);
     let stripped = candidate
@@ -295,7 +314,17 @@ fn clean_app_name(aumid: &str) -> String {
         .unwrap_or(candidate);
     // For UWP package names like `SpotifyAB.SpotifyMusic_zpdnekdrzrea0`, take segment before `_`
     let base = stripped.split('_').next().unwrap_or(stripped);
-    let nice = base.rsplit('.').next().unwrap_or(base);
+    let last = base.rsplit('.').next().unwrap_or(base);
+    // Avoid Chromium/Electron random profile/app hash suffixes like `ECFMEJRX25YRFWQFGHZX4BELFY`
+    let nice = if last.len() >= 14
+        && last
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        base.split('.').next().unwrap_or(last)
+    } else {
+        last
+    };
     if nice.is_empty() {
         aumid.to_string()
     } else {

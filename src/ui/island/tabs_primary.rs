@@ -874,8 +874,30 @@ pub(super) fn render_tab_notifications(
 
     for (slot, item) in state.notifications.iter().skip(start).take(4).enumerate() {
         let ry = list_y + slot as f32 * (row_h + row_gap);
-        canvas.fill_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, card_bg);
+        let row_click_w = (w - 26.0 * scale).max(20.0);
+        let row_hov = is_hovered(hover_pos, x, ry, row_click_w, row_h);
+        canvas.fill_rounded_rect(
+            x,
+            ry,
+            w,
+            row_h,
+            9.0 * scale,
+            9.0 * scale,
+            if row_hov {
+                Rgba::WHITE.with_alpha(0.085)
+            } else {
+                card_bg
+            },
+        );
         canvas.stroke_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, hairline, card_border);
+        push_hit(
+            hits,
+            x,
+            ry,
+            row_click_w,
+            row_h,
+            HitAction::OpenNotificationApp(item.app.clone()),
+        );
 
         let kind_col = notice_kind_color(item.kind, palette);
         canvas.fill_circle(x + 11.0 * scale, ry + row_h * 0.5, 3.2 * scale, kind_col);

@@ -8,8 +8,8 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -29,10 +29,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SendNotifyMessageW,
     SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, GCLP_HICON,
-    GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, HWND_BROADCAST, ICONINFO, ICON_BIG, ICON_SMALL,
-    ICON_SMALL2, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_GETICON, WM_SETTINGCHANGE,
+    GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, ICON_BIG,
+    ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_GETICON, WM_SETTINGCHANGE,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
@@ -131,7 +132,7 @@ fn get_work_area() -> Option<RECT> {
     Some(rc)
 }
 
-fn set_work_area(rc: &mut RECT) {
+fn set_work_area(rc: &mut RECT, broadcast: bool) {
     unsafe {
         if SystemParametersInfoW(
             SPI_SETWORKAREA,
@@ -140,6 +141,7 @@ fn set_work_area(rc: &mut RECT) {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .is_ok()
+            && broadcast
         {
             let _ = SendNotifyMessageW(
                 HWND_BROADCAST,
@@ -171,7 +173,7 @@ fn hide_windows_taskbar_and_reclaim_work_area() -> (Option<RECT>, Option<RECT>) 
 
         // Reclaim the strip on whichever edge Shell_TrayWnd occupied, without
         // clobbering any other AppBar reservation (e.g. our own Top bar).
-        if has_tray_rect {
+        if has_tray_rect && tray_rect.right > tray_rect.left && tray_rect.bottom > tray_rect.top {
             let tray_h = tray_rect.bottom - tray_rect.top;
             let tray_w = tray_rect.right - tray_rect.left;
             if tray_rect.top >= mon.bottom - (tray_h + 16) && new_rc.bottom < mon.bottom - 4 {
@@ -187,41 +189,103 @@ fn hide_windows_taskbar_and_reclaim_work_area() -> (Option<RECT>, Option<RECT>) 
                 new_rc.left = mon.left;
                 changed = true;
             }
-        } else if new_rc.bottom < mon.bottom - 4 {
-            new_rc.bottom = mon.bottom;
-            changed = true;
+        }
+        if !changed {
+            if new_rc.top > mon.top + 4 {
+                new_rc.top = mon.top;
+                changed = true;
+            }
+            if new_rc.bottom < mon.bottom - 4 {
+                new_rc.bottom = mon.bottom;
+                changed = true;
+            }
+            if new_rc.left > mon.left + 4 {
+                new_rc.left = mon.left;
+                changed = true;
+            }
+            if new_rc.right < mon.right - 4 {
+                new_rc.right = mon.right;
+                changed = true;
+            }
         }
 
         if changed {
-            set_work_area(&mut new_rc);
+            set_work_area(&mut new_rc, false);
+            clamp_maximized_windows_to_work(new_rc, &mon, true);
             (original, Some(new_rc))
         } else {
+            clamp_maximized_windows_to_work(new_rc, &mon, true);
             (original, None)
         }
     }
 }
 
-fn restore_windows_taskbar_and_state(original: Option<RECT>, reclaimed: Option<RECT>) {
+/// While the native Windows taskbar is hidden/replaced without our own AppBar reservation,
+/// ensure no stale Shell_TrayWnd work-area gap remains and snap already-maximized windows.
+pub fn reclaim_work_area_if_replaced(monitor: &MonitorRect) {
+    let Some(mut rc_work) = get_work_area() else {
+        return;
+    };
+    let mut changed = false;
+    if rc_work.top > monitor.top + 4 {
+        rc_work.top = monitor.top;
+        changed = true;
+    }
+    if rc_work.bottom < monitor.bottom - 4 {
+        rc_work.bottom = monitor.bottom;
+        changed = true;
+    }
+    if rc_work.left > monitor.left + 4 {
+        rc_work.left = monitor.left;
+        changed = true;
+    }
+    if rc_work.right < monitor.right - 4 {
+        rc_work.right = monitor.right;
+        changed = true;
+    }
+    if changed {
+        set_work_area(&mut rc_work, false);
+        clamp_maximized_windows_to_work(rc_work, monitor, true);
+    }
+}
+
+fn restore_windows_taskbar_and_state(original: Option<RECT>, _reclaimed: Option<RECT>) {
     apply_windows_taskbar_visibility(true);
 
-    // Restore only the edges we reclaimed, keeping any other reservation intact.
-    if let (Some(orig), Some(rec)) = (original, reclaimed) {
-        if let Some(mut cur) = get_work_area() {
-            if rec.left != orig.left {
-                cur.left = orig.left;
+    let mon = primary_monitor();
+    let mut target_work = if let Some(orig) = original {
+        orig
+    } else {
+        // Compute native Windows work area from primary monitor minus restored Shell_TrayWnd edge.
+        let mut work = RECT {
+            left: mon.left,
+            top: mon.top,
+            right: mon.right,
+            bottom: mon.bottom,
+        };
+        unsafe {
+            if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                let mut tray = RECT::default();
+                if !primary.0.is_null() && GetWindowRect(primary, &mut tray).is_ok() {
+                    let th = (tray.bottom - tray.top).max(0);
+                    let tw = (tray.right - tray.left).max(0);
+                    if th > 0 && th < mon.height() / 3 && tray.bottom >= mon.bottom - 8 {
+                        work.bottom = tray.top.min(mon.bottom);
+                    } else if th > 0 && th < mon.height() / 3 && tray.top <= mon.top + 8 {
+                        work.top = tray.bottom.max(mon.top);
+                    } else if tw > 0 && tw < mon.width() / 3 && tray.left <= mon.left + 8 {
+                        work.left = tray.right.max(mon.left);
+                    } else if tw > 0 && tw < mon.width() / 3 && tray.right >= mon.right - 8 {
+                        work.right = tray.left.min(mon.right);
+                    }
+                }
             }
-            if rec.top != orig.top {
-                cur.top = orig.top;
-            }
-            if rec.right != orig.right {
-                cur.right = orig.right;
-            }
-            if rec.bottom != orig.bottom {
-                cur.bottom = orig.bottom;
-            }
-            set_work_area(&mut cur);
         }
-    }
+        work
+    };
+
+    set_work_area(&mut target_work, true);
+    clamp_maximized_windows_to_work(target_work, &mon, true);
 
     unsafe {
         let tray_settings = to_wide("TraySettings");
@@ -242,6 +306,15 @@ fn set_tray_window_state(hwnd: HWND, visible: bool) {
         if visible {
             let _ = EnableWindow(hwnd, true);
             let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         } else if IsWindowVisible(hwnd).as_bool() || IsWindowEnabled(hwnd).as_bool() {
             let _ = EnableWindow(hwnd, false);
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -279,79 +352,10 @@ struct ClampContext {
     own_pid: u32,
     work: RECT,
     monitor: RECT,
+    fit_exact: bool,
 }
 
-/// Make sure `SPI_GETWORKAREA` honors our docked edge (and reclaims the native
-/// taskbar's strip when it is hidden), then push already-maximized windows that
-/// overlap the reserved edge back inside the work area without stealing focus.
-pub fn enforce_work_area_and_clamp_maximized(
-    edge: TaskbarPosition,
-    thickness: i32,
-    monitor: &MonitorRect,
-    windows_tray_hidden: bool,
-) {
-    let Some(mut rc_work) = get_work_area() else {
-        return;
-    };
-    let thickness = thickness.max(0);
-    let mut changed = false;
-
-    match edge {
-        TaskbarPosition::Top => {
-            if rc_work.top < monitor.top + thickness {
-                rc_work.top = monitor.top + thickness;
-                changed = true;
-            }
-        }
-        TaskbarPosition::Bottom => {
-            if rc_work.bottom > monitor.bottom - thickness {
-                rc_work.bottom = monitor.bottom - thickness;
-                changed = true;
-            }
-        }
-        TaskbarPosition::Left => {
-            if rc_work.left < monitor.left + thickness {
-                rc_work.left = monitor.left + thickness;
-                changed = true;
-            }
-        }
-        TaskbarPosition::Right => {
-            if rc_work.right > monitor.right - thickness {
-                rc_work.right = monitor.right - thickness;
-                changed = true;
-            }
-        }
-        TaskbarPosition::Detached => {}
-    }
-
-    // With the native taskbar hidden, reclaim any stale strip on the other edges.
-    if windows_tray_hidden {
-        if edge != TaskbarPosition::Bottom && rc_work.bottom < monitor.bottom - 4 {
-            rc_work.bottom = monitor.bottom;
-            changed = true;
-        }
-        if edge != TaskbarPosition::Top && rc_work.top > monitor.top + 4 {
-            rc_work.top = monitor.top;
-            changed = true;
-        }
-        if edge != TaskbarPosition::Left && rc_work.left > monitor.left + 4 {
-            rc_work.left = monitor.left;
-            changed = true;
-        }
-        if edge != TaskbarPosition::Right && rc_work.right < monitor.right - 4 {
-            rc_work.right = monitor.right;
-            changed = true;
-        }
-    }
-
-    if changed {
-        set_work_area(&mut rc_work);
-    }
-
-    if edge == TaskbarPosition::Detached {
-        return;
-    }
-
+fn clamp_maximized_windows_to_work(work: RECT, monitor: &MonitorRect, fit_exact: bool) {
     unsafe extern "system" fn clamp_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &*(lparam.0 as *const ClampContext);
 
@@ -407,7 +411,12 @@ pub fn enforce_work_area_and_clamp_maximized(
             || frame.left < w.left - 1
             || frame.bottom > w.bottom + 1
             || frame.right > w.right + 1;
-        if !overlaps {
+        let has_stale_gap = ctx.fit_exact
+            && ((frame.top - w.top).abs() > 2
+                || (frame.bottom - w.bottom).abs() > 2
+                || (frame.left - w.left).abs() > 2
+                || (frame.right - w.right).abs() > 2);
+        if !overlaps && !has_stale_gap {
             return BOOL(1);
         }
 
@@ -434,17 +443,97 @@ pub fn enforce_work_area_and_clamp_maximized(
 
     let ctx = ClampContext {
         own_pid: unsafe { GetCurrentProcessId() },
-        work: get_work_area().unwrap_or(rc_work),
+        work,
         monitor: RECT {
             left: monitor.left,
             top: monitor.top,
             right: monitor.right,
             bottom: monitor.bottom,
         },
+        fit_exact,
     };
     unsafe {
         let _ = EnumWindows(Some(clamp_proc), LPARAM(&ctx as *const ClampContext as isize));
     }
+}
+
+/// Make sure `SPI_GETWORKAREA` honors our docked edge (and reclaims the native
+/// taskbar's strip when it is hidden), then push or expand already-maximized windows
+/// to match the exact reserved work area without stealing focus.
+pub fn enforce_work_area_and_clamp_maximized(
+    edge: TaskbarPosition,
+    thickness: i32,
+    monitor: &MonitorRect,
+    windows_tray_hidden: bool,
+) {
+    let Some(mut rc_work) = get_work_area() else {
+        return;
+    };
+    let thickness = thickness.max(0);
+    let mut changed = false;
+
+    match edge {
+        TaskbarPosition::Top => {
+            let target = monitor.top + thickness;
+            if rc_work.top < target || (windows_tray_hidden && rc_work.top != target) {
+                rc_work.top = target;
+                changed = true;
+            }
+        }
+        TaskbarPosition::Bottom => {
+            let target = monitor.bottom - thickness;
+            if rc_work.bottom > target || (windows_tray_hidden && rc_work.bottom != target) {
+                rc_work.bottom = target;
+                changed = true;
+            }
+        }
+        TaskbarPosition::Left => {
+            let target = monitor.left + thickness;
+            if rc_work.left < target || (windows_tray_hidden && rc_work.left != target) {
+                rc_work.left = target;
+                changed = true;
+            }
+        }
+        TaskbarPosition::Right => {
+            let target = monitor.right - thickness;
+            if rc_work.right > target || (windows_tray_hidden && rc_work.right != target) {
+                rc_work.right = target;
+                changed = true;
+            }
+        }
+        TaskbarPosition::Detached => {}
+    }
+
+    // With the native taskbar hidden, reclaim any stale strip on the other edges.
+    if windows_tray_hidden {
+        if edge != TaskbarPosition::Bottom && rc_work.bottom < monitor.bottom - 4 {
+            rc_work.bottom = monitor.bottom;
+            changed = true;
+        }
+        if edge != TaskbarPosition::Top && rc_work.top > monitor.top + 4 {
+            rc_work.top = monitor.top;
+            changed = true;
+        }
+        if edge != TaskbarPosition::Left && rc_work.left > monitor.left + 4 {
+            rc_work.left = monitor.left;
+            changed = true;
+        }
+        if edge != TaskbarPosition::Right && rc_work.right < monitor.right - 4 {
+            rc_work.right = monitor.right;
+            changed = true;
+        }
+    }
+
+    if changed {
+        set_work_area(&mut rc_work, !windows_tray_hidden);
+    }
+
+    if edge == TaskbarPosition::Detached {
+        return;
+    }
+
+    let final_work = get_work_area().unwrap_or(rc_work);
+    clamp_maximized_windows_to_work(final_work, monitor, windows_tray_hidden);
 }
 
 /// Optional Windows AppBar space-reservation guard (`SHAppBarMessage`) for reserving
@@ -453,6 +542,7 @@ pub struct AppBarGuard {
     hwnd: HWND,
     callback_msg: u32,
     registered: bool,
+    direct_workarea: bool,
 }
 
 impl AppBarGuard {
@@ -461,20 +551,24 @@ impl AppBarGuard {
             hwnd,
             callback_msg,
             registered: false,
+            direct_workarea: false,
         }
     }
 
     pub fn is_registered(&self) -> bool {
-        self.registered
+        self.registered || self.direct_workarea
     }
 
     /// Reserve work area on the specified docked edge, or release if `TaskbarPosition::Detached`.
-    /// Returns the final accepted screen `RECT` if reserved.
+    /// When `replace_windows_taskbar` is active and hidden `Shell_TrayWnd` still occupies that
+    /// edge in Explorer's AppBar registry, avoids stacking `ABM_SETPOS` below it and delegates
+    /// exact edge reservation to `SPI_SETWORKAREA`.
     pub fn reserve(
         &mut self,
         edge: TaskbarPosition,
         thickness: i32,
         monitor: &MonitorRect,
+        replace_windows_taskbar: bool,
     ) -> Option<RECT> {
         if self.hwnd.0.is_null() {
             return None;
@@ -489,6 +583,22 @@ impl AppBarGuard {
                 return None;
             }
         };
+
+        // When Replace Windows Taskbar is enabled, manage work-area directly via SPI_SETWORKAREA
+        // instead of registering/removing an Explorer AppBar (which causes Explorer to re-show
+        // Shell_TrayWnd and fight over the hidden native taskbar's slot).
+        if replace_windows_taskbar {
+            if self.registered {
+                self.remove();
+            }
+            self.direct_workarea = true;
+            return Some(RECT {
+                left: monitor.left,
+                top: monitor.top,
+                right: monitor.right,
+                bottom: monitor.bottom,
+            });
+        }
 
         let thickness = thickness.max(1);
         unsafe {
@@ -508,6 +618,9 @@ impl AppBarGuard {
 
             if !self.registered {
                 if SHAppBarMessage(ABM_NEW, &mut abd) == 0 {
+                    if replace_windows_taskbar {
+                        self.direct_workarea = true;
+                    }
                     return None;
                 }
                 self.registered = true;
@@ -524,6 +637,30 @@ impl AppBarGuard {
 
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
 
+            // Hidden Shell_TrayWnd keeps its AppBar entry inside explorer.exe; if Explorer
+            // pushed our Top/Bottom/Left/Right strip inward, do NOT commit ABM_SETPOS on top
+            // of that dead zone — manage SPI_SETWORKAREA directly instead.
+            let displaced_by_hidden_tray = replace_windows_taskbar
+                && match edge {
+                    TaskbarPosition::Top => abd.rc.top > monitor.top + 4,
+                    TaskbarPosition::Bottom => abd.rc.bottom < monitor.bottom - 4,
+                    TaskbarPosition::Left => abd.rc.left > monitor.left + 4,
+                    TaskbarPosition::Right => abd.rc.right < monitor.right - 4,
+                    TaskbarPosition::Detached => false,
+                };
+
+            if displaced_by_hidden_tray {
+                self.remove();
+                self.direct_workarea = true;
+                return Some(RECT {
+                    left: monitor.left,
+                    top: monitor.top,
+                    right: monitor.right,
+                    bottom: monitor.bottom,
+                });
+            }
+
+            self.direct_workarea = false;
             // Re-enforce requested thickness after ABM_QUERYPOS adjusts around existing appbars
             match u_edge {
                 ABE_TOP => abd.rc.bottom = abd.rc.top + thickness,
@@ -540,6 +677,7 @@ impl AppBarGuard {
 
     /// Release any reserved AppBar space cleanly.
     pub fn remove(&mut self) {
+        self.direct_workarea = false;
         if !self.registered || self.hwnd.0.is_null() {
             self.registered = false;
             return;
@@ -795,16 +933,46 @@ fn extract_window_icon_rgba(hwnd: HWND, exe_path: &str) -> Option<(u32, u32, Vec
     }
 }
 
-/// Convert an `HICON` into a crisp 32x32 straight-alpha RGBA8 buffer via `GetIconInfo` + `GetDIBits`.
-unsafe fn hicon_to_rgba32(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
-    const ICON_SIZE: i32 = 32;
-
+/// Convert an `HICON` into an uncropped straight-alpha RGBA8 buffer using its native bitmap dimensions.
+pub unsafe fn hicon_to_rgba32(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mut info = ICONINFO::default();
     if GetIconInfo(hicon, &mut info).is_err() {
         return None;
     }
 
     let result = (|| -> Option<(u32, u32, Vec<u8>)> {
+        let is_mono = info.hbmColor.0.is_null();
+        let (src_w, src_h, mask_full_h) = if !is_mono {
+            let mut bm = BITMAP::default();
+            if GetObjectW(
+                HGDIOBJ(info.hbmColor.0),
+                size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut BITMAP as *mut c_void),
+            ) == 0
+            {
+                return None;
+            }
+            (bm.bmWidth, bm.bmHeight.abs(), 0i32)
+        } else if !info.hbmMask.0.is_null() {
+            let mut mask_bm = BITMAP::default();
+            if GetObjectW(
+                HGDIOBJ(info.hbmMask.0),
+                size_of::<BITMAP>() as i32,
+                Some(&mut mask_bm as *mut BITMAP as *mut c_void),
+            ) == 0
+            {
+                return None;
+            }
+            let mh = mask_bm.bmHeight.abs();
+            (mask_bm.bmWidth, (mh / 2).max(1), mh)
+        } else {
+            return None;
+        };
+
+        if src_w <= 0 || src_h <= 0 || src_w > 1024 || src_h > 1024 {
+            return None;
+        }
+
         let screen_dc = GetDC(HWND::default());
         let mem_dc = CreateCompatibleDC(screen_dc);
         ReleaseDC(HWND::default(), screen_dc);
@@ -812,64 +980,139 @@ unsafe fn hicon_to_rgba32(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
             return None;
         }
 
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: ICON_SIZE,
-            biHeight: -ICON_SIZE, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-
-        let pixel_bytes = (ICON_SIZE * ICON_SIZE * 4) as usize;
+        let pixel_count = (src_w as usize) * (src_h as usize);
+        let pixel_bytes = pixel_count * 4;
         let mut color_bgra = vec![0u8; pixel_bytes];
 
-        let got_color = if !info.hbmColor.0.is_null() {
-            GetDIBits(
+        if !is_mono {
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: src_w,
+                biHeight: -src_h, // top-down at full native dimensions
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+
+            let got_color = GetDIBits(
                 mem_dc,
                 info.hbmColor,
                 0,
-                ICON_SIZE as u32,
+                src_h as u32,
                 Some(color_bgra.as_mut_ptr() as *mut c_void),
                 &mut bmi,
                 DIB_RGB_COLORS,
-            ) != 0
+            ) != 0;
+
+            if !got_color {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+
+            // Check whether the color bitmap actually carries an alpha channel.
+            let has_alpha = color_bgra.chunks_exact(4).any(|px| px[3] != 0);
+
+            if !has_alpha {
+                let mut applied_mask = false;
+                if !info.hbmMask.0.is_null() {
+                    let mut mask_bm = BITMAP::default();
+                    if GetObjectW(
+                        HGDIOBJ(info.hbmMask.0),
+                        size_of::<BITMAP>() as i32,
+                        Some(&mut mask_bm as *mut BITMAP as *mut c_void),
+                    ) != 0
+                        && mask_bm.bmWidth == src_w
+                        && mask_bm.bmHeight.abs() >= src_h
+                    {
+                        let mh = mask_bm.bmHeight.abs();
+                        let mut mask_bmi = BITMAPINFO::default();
+                        mask_bmi.bmiHeader = BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: src_w,
+                            biHeight: -mh,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        };
+                        let mut mask_bgra = vec![0u8; (src_w as usize) * (mh as usize) * 4];
+                        if GetDIBits(
+                            mem_dc,
+                            info.hbmMask,
+                            0,
+                            mh as u32,
+                            Some(mask_bgra.as_mut_ptr() as *mut c_void),
+                            &mut mask_bmi,
+                            DIB_RGB_COLORS,
+                        ) != 0
+                        {
+                            for (c, m) in color_bgra
+                                .chunks_exact_mut(4)
+                                .zip(mask_bgra[..pixel_bytes].chunks_exact(4))
+                            {
+                                // In Win32 icon masks, black (0) = opaque, white (255) = transparent
+                                c[3] = if m[0] == 0 { 255 } else { 0 };
+                            }
+                            applied_mask = true;
+                        }
+                    }
+                }
+                if !applied_mask {
+                    for c in color_bgra.chunks_exact_mut(4) {
+                        c[3] = 255;
+                    }
+                }
+            }
         } else {
-            false
-        };
-
-        if !got_color {
-            let _ = DeleteDC(mem_dc);
-            return None;
-        }
-
-        // Check whether the color bitmap actually carries an alpha channel.
-        let has_alpha = color_bgra.chunks_exact(4).any(|px| px[3] != 0);
-
-        if !has_alpha && !info.hbmMask.0.is_null() {
-            let mut mask_bgra = vec![0u8; pixel_bytes];
+            let mut mask_bmi = BITMAPINFO::default();
+            mask_bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: src_w,
+                biHeight: -mask_full_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut full_bgra = vec![0u8; (src_w as usize) * (mask_full_h as usize) * 4];
             let got_mask = GetDIBits(
                 mem_dc,
                 info.hbmMask,
                 0,
-                ICON_SIZE as u32,
-                Some(mask_bgra.as_mut_ptr() as *mut c_void),
-                &mut bmi,
+                mask_full_h as u32,
+                Some(full_bgra.as_mut_ptr() as *mut c_void),
+                &mut mask_bmi,
                 DIB_RGB_COLORS,
             ) != 0;
-            if got_mask {
-                for (c, m) in color_bgra
-                    .chunks_exact_mut(4)
-                    .zip(mask_bgra.chunks_exact(4))
-                {
-                    // In Win32 icon masks, black (0) = opaque, white (255) = transparent
-                    c[3] = if m[0] == 0 { 255 } else { 0 };
-                }
+            if !got_mask {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let xor_offset = if mask_full_h >= src_h * 2 {
+                pixel_bytes
             } else {
-                for c in color_bgra.chunks_exact_mut(4) {
-                    c[3] = 255;
+                0
+            };
+            for i in 0..pixel_count {
+                let off = i * 4;
+                let and_black = full_bgra[off] == 0;
+                let xr = full_bgra[xor_offset + off + 2];
+                let xg = full_bgra[xor_offset + off + 1];
+                let xb = full_bgra[xor_offset + off];
+                if and_black {
+                    color_bgra[off] = xb;
+                    color_bgra[off + 1] = xg;
+                    color_bgra[off + 2] = xr;
+                    color_bgra[off + 3] = 255;
+                } else if xr != 0 || xg != 0 || xb != 0 {
+                    color_bgra[off] = 255;
+                    color_bgra[off + 1] = 255;
+                    color_bgra[off + 2] = 255;
+                    color_bgra[off + 3] = 210;
+                } else {
+                    color_bgra[off..off + 4].fill(0);
                 }
             }
         }
@@ -885,7 +1128,17 @@ unsafe fn hicon_to_rgba32(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
             dst[3] = src[3];
         }
 
-        Some((ICON_SIZE as u32, ICON_SIZE as u32, rgba))
+        let w = src_w as u32;
+        let h = src_h as u32;
+        if w > 96 || h > 96 {
+            let max_dim = w.max(h) as f32;
+            let scale = 64.0 / max_dim;
+            let dw = ((w as f32 * scale).round() as u32).max(1);
+            let dh = ((h as f32 * scale).round() as u32).max(1);
+            return Some((dw, dh, downsample_rgba_bilinear(&rgba, w, h, dw, dh)));
+        }
+
+        Some((w, h, rgba))
     })();
 
     if !info.hbmColor.0.is_null() {
@@ -896,6 +1149,51 @@ unsafe fn hicon_to_rgba32(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     }
 
     result
+}
+
+fn downsample_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for dy in 0..dh {
+        let sy_f = ((dy as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy_f.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy_f - y0 as f32;
+        for dx in 0..dw {
+            let sx_f =
+                ((dx as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx_f.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx_f - x0 as f32;
+
+            let p00 = ((y0 * sw + x0) * 4) as usize;
+            let p10 = ((y0 * sw + x1) * 4) as usize;
+            let p01 = ((y1 * sw + x0) * 4) as usize;
+            let p11 = ((y1 * sw + x1) * 4) as usize;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let a = src[p00 + 3] as f32 * w00
+                + src[p10 + 3] as f32 * w10
+                + src[p01 + 3] as f32 * w01
+                + src[p11 + 3] as f32 * w11;
+
+            let out = ((dy * dw + dx) * 4) as usize;
+            if a > 0.5 {
+                for ch in 0..3 {
+                    let premul = (src[p00 + ch] as f32 * src[p00 + 3] as f32) * w00
+                        + (src[p10 + ch] as f32 * src[p10 + 3] as f32) * w10
+                        + (src[p01 + ch] as f32 * src[p01 + 3] as f32) * w01
+                        + (src[p11 + ch] as f32 * src[p11 + 3] as f32) * w11;
+                    dst[out + ch] = (premul / a).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            dst[out + 3] = a.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    dst
 }
 
 /// Focus a window (restoring if minimized), or minimize it if it is already the active foreground window.

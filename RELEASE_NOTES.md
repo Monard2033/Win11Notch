@@ -1,20 +1,29 @@
-## Win11Notch v0.2.2
+## Win11Notch v0.3.0
 
-Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
+Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
 > **Zero external dependencies:** No Rust toolchain, no .NET, no Electron, no WebView2, and statically linked CRT (`+crt-static`) — works out of the box on any Windows 10/11 x64 PC.
 
 ---
 
-### What's New in v0.2.2
+### What's New in v0.3.0
 
-- **Clean Top Bar Spacing:** Restored `1px` top spacing for the `Split` Top Bar and replaced the visible bottom separator line with an invisible `5px` AppBar safe-zone so maximized apps stay cleanly separated with zero visual clutter.
+- **Official Windows Installer (`Win11Notch-0.3.0-Setup.exe`):** Inno Setup 6.7 installer targeting `C:\Program Files\Win11Notch\`, bundling all custom SIL-OFL font files (`Geist`, `Inter`, `Manrope`, `Noto Sans`, `Nunito`, `Roboto`), icons, documentation (`README.md`, `LICENSE`, `PRIVACY.md`, `SECURITY.md`), optional autostart, and graceful upgrade/uninstall hooks.
+- **Unified 240Hz Scrollable Settings UI:** Scroll seamlessly through all 11 Settings sections with bold cross-section dividers, draggable scrollbar, bidirectional sidebar highlighting, animated section gliding, viewport culling, and `D2D1_PRESENT_OPTIONS_IMMEDIATELY` + 4ms smooth scrolling for 240Hz displays.
+- **Event-Driven Top Bar Z-Order Guard & Clean TOP Replacement:** Switched Island topmost recovery to pure Win32 `SetWinEventHook` events (0% idle CPU, immune to Explorer/taskbar reorder races) and eliminated work-area bounce/double-stacking when replacing a top-docked native Windows taskbar, reserving `bar_h + 10px` cleanly for Top Bar + protruding Notch.
+- **Crisp Unclipped Taskbar App Icons:** Unified `HICON` decoding using true `GetObjectW` bitmap dimensions (with mask/monochrome support and bilinear downsampling above 96px), removed rounded-corner icon clipping, aligned square app slots, and switched D2D bitmap cache keys to content hashing.
+- **Custom Dock Sizing (`35–100 px`) & Stacked Top Clock:** Added **Horizontal dock height** (`35–100 px`, default `50 px`) and **Vertical dock width** (`36–100 px`, default `60 px`) sliders in **Settings → Taskbar**, plus 2-row Time/Date pill (`+30%` larger typography) and width-fitted Metrics/Media pills.
+- **Fullscreen / Maximized Stealth Pill Override (Detached vs Attached):** Split into separate **Detached taskbar** and **Attached top bar** toggles; when enabled over fullscreen or maximized apps (including maximized Settings), the Island collapses into the unobtrusive mini black top capsule (`88×5 px`) instead of blocking tabs or disappearing completely.
+- **Graceful Taskbar & Work-Area Recovery (`--quit` / `--restore-taskbar`):** Named session quit event (`Local\NotchMonardQuitEvent`) and console control handler guarantee native Windows taskbar + work area restoration on clean exits, upgrades, uninstalls, and build restarts.
+- **SignPath Code Signing & Opt-In `uiAccess` Manifest:** Added `PRIVACY.md`, `SECURITY.md`, Code Signing Policy in `README.md`, and `--features uiaccess` / `WIN11NOTCH_UIACCESS=1` manifest support.
+
+### Previous Highlights (v0.2.2)
+
+- **Clean Top Bar Spacing:** Restored `1px` top spacing for the `Split` Top Bar and invisible AppBar safe-zone separation.
 
 ### Previous Highlights (v0.2.1)
 
-- **Taskbar `Island` vs `Notch` Styles:** Implemented distinct **Island** (floating rounded pill with edge gap) and **Notch** (edge-hugging concave Bezier silhouette) rendering across Top, Bottom, Left, and Right docked bars.
-- **Smarter Defaults & Clean UI:** Default configuration enables **Run at startup**, **System** Settings theme, **Both** Taskbar mode (`Top` + `Split` + `Island`), **Hide over maximized** off, and removes cluttering Taskbar CPU/Media pills.
-- **Custom Only Lock & `Win11Notch` Branding:** **Replace Windows Taskbar** displays a muted locked-ON state in **Custom Only** mode with clear guidance, and Settings header dynamically reflects **Win11Notch** + version.
+- **Taskbar `Island` vs `Notch` Styles:** Implemented distinct **Island** and **Notch** rendering across Top, Bottom, Left, and Right docked bars, Custom Only lock state, and `Win11Notch` branding.
 
 ### Previous Highlights (v0.2.0)
 
@@ -44,6 +53,6 @@ Fast, ultra-low-RAM (~20–25 MB) native **Windows 11 Dynamic Island / MacBook N
 
 ### Installation
 
-1. Download **`Win11Notch-v0.2.2-win64.zip`** (recommended — includes bundled `assets\fonts\` for Geist, Inter, Manrope, Noto Sans, Nunito, and Roboto).
-2. Extract anywhere and run **`Win11Notch.exe`**.
+1. **Recommended (Full Installer):** Download **`Win11Notch-0.3.0-Setup.exe`** and run it to install into **`C:\Program Files\Win11Notch\`** (includes `Win11Notch.exe`, all bundled `assets\fonts\*.ttf`, and docs).
+2. **Portable ZIP:** Or download **`Win11Notch-v0.3.0-win64.zip`**, extract anywhere, and run **`Win11Notch.exe`**.
 3. *(Optional)* Use `--settings` to open Settings immediately, or press `Alt + Shift + S` anytime.

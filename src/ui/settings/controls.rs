@@ -177,6 +177,155 @@ pub(super) fn draw_sidebar(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn draw_section_banner(
+    c: &Canvas<'_>,
+    x: f32,
+    y: &mut f32,
+    w: f32,
+    view_h: f32,
+    s: f32,
+    font: &str,
+    pal: &SettingsPalette,
+    sec: SettingsSection,
+    index: usize,
+    total: usize,
+    is_active: bool,
+) {
+    let header_h = 46.0 * s;
+    let pre_gap = if index > 0 { 48.0 * s } else { 0.0 };
+    let total_h = pre_gap + header_h + 16.0 * s;
+    if *y + total_h < -28.0 || *y > view_h + 28.0 {
+        *y += total_h;
+        return;
+    }
+    if index > 0 {
+        *y += 26.0 * s;
+        // Bold Cross-Section divider bar with accented left anchor
+        let div_h = (2.5 * s).max(2.0);
+        c.fill_rounded_rect(
+            x,
+            *y,
+            w,
+            div_h,
+            div_h * 0.5,
+            div_h * 0.5,
+            pal.border_control,
+        );
+        let accent_w = (68.0 * s).min(w * 0.25);
+        c.fill_rounded_rect(
+            x,
+            *y,
+            accent_w,
+            div_h,
+            div_h * 0.5,
+            div_h * 0.5,
+            if is_active {
+                pal.slider_fill
+            } else {
+                pal.border_control_hover
+            },
+        );
+        *y += 22.0 * s;
+    }
+
+    // Section header badge + bold Title + Subtitle + subtle section counter pill
+    let badge_sz = 38.0 * s;
+    c.fill_rounded_rect(
+        x,
+        *y + (header_h - badge_sz) * 0.5,
+        badge_sz,
+        badge_sz,
+        9.0 * s,
+        9.0 * s,
+        pal.sidebar_badge_bg,
+    );
+    c.stroke_rounded_rect(
+        x,
+        *y + (header_h - badge_sz) * 0.5,
+        badge_sz,
+        badge_sz,
+        9.0 * s,
+        9.0 * s,
+        1.0,
+        pal.sidebar_badge_border,
+    );
+    draw_icon(
+        c,
+        sec.icon(),
+        x + badge_sz * 0.5,
+        *y + header_h * 0.5,
+        17.5 * s,
+        pal.text_primary,
+        1.5,
+    );
+
+    let counter_w = 54.0 * s;
+    let counter_h = 22.0 * s;
+    let counter_x = x + w - counter_w;
+    let counter_y = *y + 4.0 * s;
+    c.fill_rounded_rect(
+        counter_x,
+        counter_y,
+        counter_w,
+        counter_h,
+        6.0 * s,
+        6.0 * s,
+        pal.kbd_bg,
+    );
+    c.stroke_rounded_rect(
+        counter_x,
+        counter_y,
+        counter_w,
+        counter_h,
+        6.0 * s,
+        6.0 * s,
+        1.0,
+        pal.kbd_border,
+    );
+    c.draw_text(
+        &format!("{:02}/{:02}", index + 1, total),
+        counter_x,
+        counter_y,
+        counter_w,
+        counter_h,
+        font,
+        11.0 * s,
+        true,
+        pal.kbd_fg,
+        TextAlign::Center,
+    );
+
+    let text_x = x + badge_sz + 14.0 * s;
+    let text_w = (w - badge_sz - counter_w - 24.0 * s).max(120.0);
+    c.draw_text(
+        sec.label(),
+        text_x,
+        *y - 2.0 * s,
+        text_w,
+        30.0 * s,
+        font,
+        24.0 * s,
+        true,
+        pal.text_primary,
+        TextAlign::Left,
+    );
+    c.draw_text(
+        sec.subtitle(),
+        text_x,
+        *y + 27.0 * s,
+        text_w,
+        20.0 * s,
+        font,
+        13.5 * s,
+        false,
+        pal.text_secondary,
+        TextAlign::Left,
+    );
+
+    *y += header_h + 16.0 * s;
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_live_preview_banner(
     c: &Canvas<'_>,
     rect: RectF,
@@ -408,9 +557,13 @@ fn draw_mini_taskbar_preview(
     font: &str,
 ) {
     let is_notch = cfg.taskbar_style == IslandShape::Notch;
+    let ht = ((cfg.taskbar_horizontal_height.clamp(35, 100) - 35) as f32) / 65.0;
+    let vt = ((cfg.taskbar_vertical_width.clamp(36, 100) - 36) as f32) / 64.0;
+    let mini_h = 20.0 + ht * 22.0;
+    let mini_w = 18.0 + vt * 22.0;
     match cfg.taskbar_position {
         TaskbarPosition::Top => {
-            let h = 22.0;
+            let h = mini_h;
             if cfg.taskbar_layout == TaskbarLayout::Split {
                 let y = frame.y + 4.0;
                 let lw = (frame.w - 196.0) * 0.5 - 12.0;
@@ -449,24 +602,25 @@ fn draw_mini_taskbar_preview(
         }
         TaskbarPosition::Bottom => {
             let bw = (frame.w * 0.56).min(300.0);
+            let bh = mini_h + 2.0;
             let bx = frame.x + (frame.w - bw) * 0.5;
-            let by = if is_notch { frame.y + frame.h - 24.0 } else { frame.y + frame.h - 32.0 };
+            let by = if is_notch { frame.y + frame.h - bh } else { frame.y + frame.h - bh - 8.0 };
             if is_notch {
-                c.fill_notch_path(bx, by, bw, 24.0, 8.0, 10.0, NotchEdge::Bottom, p.bg, Some((1.0, p.border)));
+                c.fill_notch_path(bx, by, bw, bh, 8.0, 10.0, NotchEdge::Bottom, p.bg, Some((1.0, p.border)));
             } else {
-                c.fill_rounded_rect(bx, by, bw, 24.0, 10.0, 10.0, p.bg);
-                c.stroke_rounded_rect(bx, by, bw, 24.0, 10.0, 10.0, 1.0, p.border);
+                c.fill_rounded_rect(bx, by, bw, bh, 10.0, 10.0, p.bg);
+                c.stroke_rounded_rect(bx, by, bw, bh, 10.0, 10.0, 1.0, p.border);
             }
-            let cy = by + 12.0;
+            let cy = by + bh * 0.5;
             draw_icon(c, IconId::DragGrip, bx + 16.0, cy, 9.0, p.text_muted, 1.2);
             draw_icon(c, IconId::StartGrid, bx + 30.0, cy, 9.5, p.text_primary, 1.2);
             for i in 0..4 {
                 c.fill_circle(bx + 50.0 + i as f32 * 14.0, cy, 3.2, if i == 0 { Rgba::WHITE } else { p.text_muted });
             }
-            c.draw_text("12:00", bx + bw - 48.0, by, 38.0, 24.0, font, 9.0, false, p.text_secondary, TextAlign::Right);
+            c.draw_text("12:00", bx + bw - 48.0, by, 38.0, bh, font, 9.0, false, p.text_secondary, TextAlign::Right);
         }
         TaskbarPosition::Left | TaskbarPosition::Right => {
-            let bw = 24.0;
+            let bw = mini_w;
             let bh = 116.0;
             let bx = if cfg.taskbar_position == TaskbarPosition::Left {
                 frame.x + if is_notch { 0.0 } else { 8.0 }
@@ -484,21 +638,22 @@ fn draw_mini_taskbar_preview(
             if cfg.taskbar_detached_vertical {
                 let bx = frame.x + 48.0;
                 let by = frame.y + 42.0;
-                c.fill_rounded_rect(bx, by, 26.0, 96.0, 10.0, 10.0, p.bg);
-                c.stroke_rounded_rect(bx, by, 26.0, 96.0, 10.0, 10.0, 1.2, Rgba::from_hex_alpha(0xFFFFFF, 0.28));
+                c.fill_rounded_rect(bx, by, mini_w, 96.0, 10.0, 10.0, p.bg);
+                c.stroke_rounded_rect(bx, by, mini_w, 96.0, 10.0, 10.0, 1.2, Rgba::from_hex_alpha(0xFFFFFF, 0.28));
             } else {
+                let bh = mini_h + 2.0;
                 let bx = frame.x + 36.0;
-                let by = frame.y + 94.0;
-                c.fill_rounded_rect(bx, by, 210.0, 26.0, 11.0, 11.0, p.bg);
-                c.stroke_rounded_rect(bx, by, 210.0, 26.0, 11.0, 11.0, 1.2, Rgba::from_hex_alpha(0xFFFFFF, 0.28));
-                let cy = by + 13.0;
+                let by = frame.y + (frame.h - bh - 12.0).max(52.0);
+                c.fill_rounded_rect(bx, by, 210.0, bh, 11.0, 11.0, p.bg);
+                c.stroke_rounded_rect(bx, by, 210.0, bh, 11.0, 11.0, 1.2, Rgba::from_hex_alpha(0xFFFFFF, 0.28));
+                let cy = by + bh * 0.5;
                 draw_icon(c, IconId::DragGrip, bx + 16.0, cy, 9.0, p.text_muted, 1.2);
                 draw_icon(c, IconId::Dock, bx + 30.0, cy, 9.5, p.text_secondary, 1.2);
                 draw_icon(c, IconId::StartGrid, bx + 44.0, cy, 9.5, p.text_primary, 1.2);
                 for i in 0..3 {
                     c.fill_circle(bx + 62.0 + i as f32 * 13.0, cy, 3.2, if i == 0 { Rgba::WHITE } else { p.text_muted });
                 }
-                c.draw_text("12:00", bx + 158.0, by, 40.0, 26.0, font, 9.0, false, p.text_primary, TextAlign::Right);
+                c.draw_text("12:00", bx + 158.0, by, 40.0, bh, font, 9.0, false, p.text_primary, TextAlign::Right);
             }
         }
     }
@@ -565,6 +720,7 @@ pub(super) struct UiBuilder<'a, 'b> {
     pub(super) x: f32,
     pub(super) w: f32,
     pub(super) y: f32,
+    pub(super) view_h: f32,
     pub(super) hover: Option<(f32, f32)>,
     pub(super) targets: &'a mut Vec<ClickTarget>,
     pub(super) toggles: &'a mut HashMap<BoolField, Spring1>,
@@ -573,21 +729,28 @@ pub(super) struct UiBuilder<'a, 'b> {
 }
 
 impl<'a, 'b> UiBuilder<'a, 'b> {
+    #[inline]
+    pub(super) fn is_visible(&self, row_h: f32) -> bool {
+        self.y + row_h >= -28.0 && self.y <= self.view_h + 28.0
+    }
+
     pub(super) fn group_title(&mut self, title: &str) {
         let s = self.s;
         self.y += 6.0 * s;
-        self.c.draw_text(
-            title,
-            self.x + 2.0 * s,
-            self.y,
-            self.w,
-            18.0 * s,
-            self.font,
-            12.0 * s,
-            true,
-            self.pal.text_muted,
-            TextAlign::Left,
-        );
+        if self.is_visible(24.0 * s) {
+            self.c.draw_text(
+                title,
+                self.x + 2.0 * s,
+                self.y,
+                self.w,
+                18.0 * s,
+                self.font,
+                12.0 * s,
+                true,
+                self.pal.text_muted,
+                TextAlign::Left,
+            );
+        }
         self.y += 24.0 * s;
     }
 
@@ -634,6 +797,17 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     ) {
         let s = self.s;
         let h = if subtitle.is_empty() { 54.0 * s } else { 68.0 * s };
+        let target = if value { 1.0 } else { 0.0 };
+        let spring = self.toggles.entry(field).or_insert(Spring1 { pos: target, vel: 0.0 });
+        if spring.step(target, self.dt) {
+            *self.animating = true;
+        }
+        let t = spring.pos;
+        if !self.is_visible(h) {
+            self.y += h;
+            return;
+        }
+
         let r = self.flat_row(h);
         self.draw_row_labels(r, title, subtitle, 78.0 * s);
 
@@ -642,12 +816,6 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         let sw = RectF::new(r.x + r.w - sw_w - 4.0 * s, r.y + (h - sw_h) * 0.5, sw_w, sw_h);
         let hov = !locked && self.is_hovered(sw);
 
-        let target = if value { 1.0 } else { 0.0 };
-        let spring = self.toggles.entry(field).or_insert(Spring1 { pos: target, vel: 0.0 });
-        if spring.step(target, self.dt) {
-            *self.animating = true;
-        }
-        let t = spring.pos;
         let tc = t.clamp(0.0, 1.0);
 
         let off = if hov {
@@ -715,6 +883,10 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     ) {
         let s = self.s;
         let h = if subtitle.is_empty() { 54.0 * s } else { 68.0 * s };
+        if !self.is_visible(h) {
+            self.y += h;
+            return;
+        }
         let r = self.flat_row(h);
         self.draw_row_labels(r, title, subtitle, 260.0 * s);
 
@@ -780,6 +952,10 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         let single_line = items.len() <= 5 && items.iter().all(|(l, _, _, _)| l.len() <= 18);
         if single_line {
             let h = if subtitle.is_empty() { 56.0 * s } else { 68.0 * s };
+            if !self.is_visible(h) {
+                self.y += h;
+                return;
+            }
             let r = self.flat_row(h);
             let max_share = if items.len() >= 5 { 0.68 } else { 0.62 };
             let seg_w = (items.len() as f32 * 102.0 * s).min(r.w * max_share);
@@ -821,6 +997,10 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             let row_step = 42.0 * s;
             let pill_h = 34.0 * s;
             let h = header_h + rows as f32 * row_step + 12.0 * s;
+            if !self.is_visible(h) {
+                self.y += h;
+                return;
+            }
             let r = self.flat_row(h);
             self.c.draw_text(
                 title,
@@ -966,6 +1146,10 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     ) {
         let s = self.s;
         let h = if subtitle.is_empty() { 54.0 * s } else { 68.0 * s };
+        if !self.is_visible(h) {
+            self.y += h;
+            return;
+        }
         let r = self.flat_row(h);
         let btn_w = (btn_label.len() as f32 * 8.6 * s + 30.0 * s).clamp(110.0 * s, 240.0 * s);
         self.draw_row_labels(r, title, subtitle, btn_w + 20.0 * s);
@@ -1048,6 +1232,10 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     pub(super) fn info_banner(&mut self, title: &str, body: &str, accent: Rgba) {
         let s = self.s;
         let h = 76.0 * s;
+        if !self.is_visible(h + 12.0 * s) {
+            self.y += h + 12.0 * s;
+            return;
+        }
         let r = RectF::new(self.x, self.y, self.w, h);
         self.c.fill_rounded_rect(
             r.x,
@@ -1088,6 +1276,10 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     pub(super) fn key_value_row(&mut self, key: &str, val: &str) {
         let s = self.s;
         let h = 50.0 * s;
+        if !self.is_visible(h) {
+            self.y += h;
+            return;
+        }
         let r = self.flat_row(h);
         self.c.draw_text(
             key,

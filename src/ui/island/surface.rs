@@ -116,7 +116,7 @@ pub(super) fn draw_stealth_trigger(
         bar_h,
         r,
         r,
-        Rgba::from_hex_alpha(0x0C0C10, 0.78),
+        Rgba::from_hex_alpha(0x060608, 0.92),
     );
     canvas.stroke_rounded_rect(
         bx,
@@ -126,7 +126,7 @@ pub(super) fn draw_stealth_trigger(
         r,
         r,
         (1.0 * scale).max(0.75),
-        Rgba::WHITE.with_alpha(0.32),
+        Rgba::WHITE.with_alpha(0.24),
     );
     hits.push(HitRegion {
         x,
@@ -163,18 +163,42 @@ pub(super) fn render_island_surface(
     let corner_r = lerp_f32(collapsed_r, expanded_r, o.min(1.04));
     let shoulder_r = lerp_f32(6.0 * scale, 16.0 * scale, o.min(1.05));
     let hairline = (0.75 * scale).max(0.5);
-    let (border_w, border_col) = if let Some(ref notice) = state.active_notice {
+    let notice_pulse = state.active_notice.as_ref().map(|notice| {
         let col = notice
             .accent_color
             .unwrap_or_else(|| notice_kind_color(notice.kind, &palette));
-        (2.0 * scale, col.with_alpha(0.95))
+        let rem = notice
+            .expires_at
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs_f32();
+        let phase = (rem * 4.2).sin() * 0.5 + 0.5;
+        (col, phase)
+    });
+    let (border_w, border_col) = if let Some((col, phase)) = notice_pulse {
+        (2.0 * scale, col.with_alpha(0.40 + 0.60 * phase))
     } else {
         (hairline, Rgba::WHITE.with_alpha(0.09))
     };
 
-    // Outer rounded shadow + NotchPixel artwork-tinted radial glow (strictly inscribed — zero square-corner artifacts)
+    // Outer rounded shadow + pulsing notification aura + NotchPixel artwork-tinted radial glow
     match cfg.shape {
         IslandShape::Notch => {
+            if let Some((col, phase)) = notice_pulse {
+                for (spread, alpha) in [(10.0, 0.05), (6.0, 0.11), (3.0, 0.20)] {
+                    let sp = spread * scale;
+                    canvas.fill_notch_path(
+                        x - sp,
+                        y,
+                        w + sp * 2.0,
+                        h + sp,
+                        shoulder_r,
+                        corner_r + sp,
+                        NotchEdge::Top,
+                        col.with_alpha(alpha * phase),
+                        None,
+                    );
+                }
+            }
             canvas.fill_notch_path(
                 x - 2.0 * scale,
                 y,
@@ -223,6 +247,20 @@ pub(super) fn render_island_surface(
             );
         }
         IslandShape::Island => {
+            if let Some((col, phase)) = notice_pulse {
+                for (spread, alpha) in [(10.0, 0.05), (6.0, 0.11), (3.0, 0.20)] {
+                    let sp = spread * scale;
+                    canvas.fill_rounded_rect(
+                        x - sp,
+                        y - sp * 0.4,
+                        w + sp * 2.0,
+                        h + sp * 1.4,
+                        corner_r + sp,
+                        corner_r + sp,
+                        col.with_alpha(alpha * phase),
+                    );
+                }
+            }
             canvas.fill_rounded_rect(
                 x - 2.0 * scale,
                 y + 2.0 * scale,
@@ -310,6 +348,7 @@ pub(super) fn render_island_surface(
             &palette,
             font,
             view.pulse_phase,
+            hover_pos,
             hits.as_deref_mut(),
         );
     } else {
@@ -562,6 +601,7 @@ fn render_collapsed_content(
     palette: &SurfacePalette,
     font: &str,
     pulse_phase: f32,
+    hover_pos: Option<(f32, f32)>,
     mut hits: Option<&mut Vec<HitRegion>>,
 ) {
     // Priority 1: Live transient notice / Volume / Brightness HUD
@@ -579,6 +619,7 @@ fn render_collapsed_content(
             compact_single_line,
             palette,
             font,
+            hover_pos,
             hits,
         );
         return;
@@ -877,11 +918,148 @@ fn render_collapsed_notice(
     compact_single_line: bool,
     palette: &SurfacePalette,
     font: &str,
+    hover_pos: Option<(f32, f32)>,
     mut hits: Option<&mut Vec<HitRegion>>,
 ) {
     let accent = notice
         .accent_color
         .unwrap_or_else(|| notice_kind_color(notice.kind, palette));
+
+    // Rich popped-down Notification Card when height >= 64px (App Notifications)
+    if h >= 64.0 * scale && notice.value.is_none() {
+        let app_label = notice.app_name.as_deref().unwrap_or("Notification");
+        let badge_sz = 20.0 * scale;
+        canvas.fill_rounded_rect(
+            x,
+            y + 2.0 * scale,
+            badge_sz,
+            badge_sz,
+            6.0 * scale,
+            6.0 * scale,
+            accent.with_alpha(0.22),
+        );
+        icons::draw_icon(
+            canvas,
+            notice_kind_icon(notice.kind),
+            x + badge_sz * 0.5,
+            y + 2.0 * scale + badge_sz * 0.5,
+            11.5 * scale,
+            accent,
+            1.5 * scale,
+        );
+        canvas.draw_text(
+            app_label,
+            x + badge_sz + 8.0 * scale,
+            y + 2.0 * scale,
+            (w - badge_sz - 38.0 * scale).max(40.0),
+            badge_sz,
+            font,
+            11.0 * scale,
+            true,
+            palette.text_secondary,
+            TextAlign::Left,
+        );
+        // Close button top-right
+        let close_x = x + w - 20.0 * scale;
+        let close_hov = is_hovered(hover_pos, close_x - 2.0 * scale, y, 24.0 * scale, 26.0 * scale);
+        if close_hov {
+            canvas.fill_rounded_rect(
+                close_x,
+                y + 2.0 * scale,
+                20.0 * scale,
+                20.0 * scale,
+                6.0 * scale,
+                6.0 * scale,
+                Rgba::WHITE.with_alpha(0.14),
+            );
+        }
+        icons::draw_icon(
+            canvas,
+            IconId::Close,
+            close_x + 10.0 * scale,
+            y + 2.0 * scale + badge_sz * 0.5,
+            10.0 * scale,
+            if close_hov {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            },
+            1.5 * scale,
+        );
+        canvas.draw_text(
+            &notice.title,
+            x,
+            y + 24.0 * scale,
+            w,
+            18.0 * scale,
+            font,
+            12.0 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        if !notice.subtitle.is_empty() {
+            canvas.draw_text(
+                &notice.subtitle,
+                x,
+                y + 42.0 * scale,
+                w,
+                16.0 * scale,
+                font,
+                10.8 * scale,
+                false,
+                palette.text_secondary,
+                TextAlign::Left,
+            );
+        }
+        // Bottom "Open" pill
+        let open_w = 56.0 * scale;
+        let open_h = 20.0 * scale;
+        let open_y = y + h - open_h - 2.0 * scale;
+        let open_hov = is_hovered(hover_pos, x, open_y, open_w, open_h);
+        canvas.fill_rounded_rect(
+            x,
+            open_y,
+            open_w,
+            open_h,
+            8.0 * scale,
+            8.0 * scale,
+            Rgba::WHITE.with_alpha(if open_hov { 0.24 } else { 0.12 }),
+        );
+        canvas.draw_text(
+            "Open",
+            x,
+            open_y,
+            open_w,
+            open_h,
+            font,
+            10.0 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Center,
+        );
+
+        if let Some(ref mut list) = hits {
+            if let Some(ref app) = notice.app_name {
+                list.push(HitRegion {
+                    x,
+                    y,
+                    w: (w - 24.0 * scale).max(20.0),
+                    h,
+                    action: HitAction::OpenNotificationApp(app.clone()),
+                });
+            }
+            list.push(HitRegion {
+                x: close_x - 2.0 * scale,
+                y,
+                w: 24.0 * scale,
+                h: 26.0 * scale,
+                action: HitAction::DismissNotice,
+            });
+        }
+        return;
+    }
+
     let badge_sz = if compact_single_line { 18.0 * scale } else { 20.0 * scale };
     let badge_y = y + (h - badge_sz) * 0.5;
     canvas.fill_rounded_rect(
@@ -1055,6 +1233,17 @@ fn render_collapsed_notice(
     }
 
     if let Some(ref mut list) = hits {
+        if notice.kind == crate::state::NoticeKind::Notification {
+            if let Some(ref app) = notice.app_name {
+                list.push(HitRegion {
+                    x,
+                    y,
+                    w: (w - 18.0 * scale).max(20.0),
+                    h,
+                    action: HitAction::OpenNotificationApp(app.clone()),
+                });
+            }
+        }
         list.push(HitRegion {
             x: x + w - 18.0 * scale,
             y,

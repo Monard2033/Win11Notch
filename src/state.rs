@@ -269,6 +269,7 @@ pub struct ActiveNotice {
     pub value: Option<f32>,
     pub kind: NoticeKind,
     pub accent_color: Option<Rgba>,
+    pub app_name: Option<String>,
     pub expires_at: Instant,
 }
 
@@ -727,6 +728,7 @@ impl SharedState {
             value,
             kind,
             accent_color,
+            app_name: None,
             expires_at: Instant::now() + Duration::from_secs(duration_secs),
         });
         self.dirty_island = true;
@@ -794,11 +796,14 @@ impl SharedState {
 
         if self.config.mirror_notifications {
             let sub = if body_str.is_empty() {
-                app_str
+                app_str.clone()
             } else {
                 body_str
             };
             self.push_notice_with_color(title_str, sub, None, kind, accent_color);
+            if let Some(ref mut notice) = self.active_notice {
+                notice.app_name = Some(app_str);
+            }
         }
         self.dirty_island = true;
     }

@@ -12,11 +12,15 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, IsZoomed, GWL_STYLE, MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CYSCREEN,
-    WS_CAPTION, WS_POPUP,
+    WS_CAPTION, WS_THICKFRAME,
 };
 
 use super::from_wide_null;
@@ -189,11 +193,12 @@ pub fn detect_foreground_state() -> (bool, bool) {
             return (false, false);
         }
 
-        // Ignore NotchMonard's own windows.
+        // Ignore NotchMonard's own floating overlays (Island, Taskbar, Start Menu),
+        // while allowing a maximized Settings window (`IsZoomed`) to count as maximized.
         let mut fg_pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut fg_pid));
         if fg_pid == GetCurrentProcessId() {
-            return (false, false);
+            return (false, IsZoomed(fg).as_bool());
         }
 
         // Exclude Windows shell desktop/taskbar classes.
@@ -210,6 +215,12 @@ pub fn detect_foreground_state() -> (bool, bool) {
                     | "NotifyIconOverflowWindow"
                     | "TaskListThumbnailWnd"
                     | "Windows.UI.Core.CoreWindow"
+                    | "XamlExplorerHostIslandWindow"
+                    | "MultitaskingViewFrame"
+                    | "TaskSwitcherWnd"
+                    | "ForegroundStaging"
+                    | "SearchHost"
+                    | "Windows.UI.Input.InputSite.WindowClass"
             ) {
                 return (false, false);
             }
@@ -242,10 +253,21 @@ pub fn detect_foreground_state() -> (bool, bool) {
 
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
         let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-        let is_popup_borderless = (style & WS_POPUP.0) != 0 && !has_caption;
+        let has_thickframe = (style & WS_THICKFRAME.0) == WS_THICKFRAME.0;
 
-        // Avoid misclassifying a normal maximized window as fullscreen when the Windows taskbar is hidden.
-        let is_fullscreen = covers_monitor && (!has_caption || !is_maximized || is_popup_borderless);
+        // Check Windows Shell's official user notification state (only true for real D3D/busy fullscreen).
+        let quns_fullscreen = SHQueryUserNotificationState()
+            .map(|st| {
+                st == QUNS_RUNNING_D3D_FULL_SCREEN
+                    || st == QUNS_BUSY
+                    || st == QUNS_PRESENTATION_MODE
+            })
+            .unwrap_or(false);
+
+        // A maximized desktop window (`IsZoomed(fg)`) like Antigravity/Electron/Brave is NEVER
+        // treated as exclusive fullscreen unless Shell explicitly reports D3D/presentation fullscreen.
+        let is_fullscreen = covers_monitor
+            && (quns_fullscreen || (!is_maximized && (!has_caption || !has_thickframe)));
 
         (is_fullscreen, is_maximized && !is_fullscreen)
     }

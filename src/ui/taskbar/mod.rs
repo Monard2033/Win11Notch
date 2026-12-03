@@ -3,8 +3,6 @@ mod render;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::mem::size_of;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +12,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,14 +21,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{ExtractIconExW, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetIconInfo, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWLP_USERDATA, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
-    IDC_SIZEALL, MA_NOACTIVATE, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP, WM_CAPTURECHANGED,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, FindWindowW,
+    GetWindowLongPtrW, IsWindowVisible, LoadCursorW, RegisterClassExW, SetCursor,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HICON, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{AppConfig, PinnedApp, TaskbarLayout, TaskbarPosition};
@@ -44,13 +37,14 @@ use crate::win32::d2d::{D2dEngine, LayeredSurface};
 use crate::win32::dpi;
 use crate::win32::taskbar_ctrl::{
     close_window, enforce_windows_taskbar_hidden, enforce_work_area_and_clamp_maximized,
-    enumerate_running_apps, focus_or_toggle_window, launch_exe, open_windows_action_center,
-    open_windows_start_menu, AppBarGuard,
+    enumerate_running_apps, focus_or_toggle_window, hicon_to_rgba32, launch_exe,
+    open_windows_action_center, open_windows_start_menu, reclaim_work_area_if_replaced,
+    AppBarGuard,
 };
 use crate::win32::{set_capture_exclusion, to_wide};
 
 use geometry::{
-    compute_window_geometry, detect_edge_snap, taskbar_res_scale, work_area_drifted,
+    compute_window_geometry, detect_edge_snap, horiz_bar_h, vert_bar_w, work_area_drifted,
 };
 use render::{
     capture_window_thumbnail_rgba, draw_floating_badge, draw_horizontal_dock, draw_tooltip_near,
@@ -60,13 +54,8 @@ use render::{
 pub(super) const WM_APPBAR_CALLBACK: u32 = WM_APP + 101;
 pub(super) const SNAP_THRESHOLD_PX: i32 = 24;
 pub(super) const DETACH_DRAG_PX: i32 = 20;
-pub(super) const TOP_BAR_H: f32 = 35.0;
-pub(super) const BOTTOM_BAR_H: f32 = 35.0;
 pub(super) const PREVIEW_DEBOUNCE_MS: u64 = 180;
 pub(super) const SPLIT_GAP_W: f32 = 241.0; // gap between wings around the notch; was 264 (~50% less free space)
-pub(super) const APP_SLOT_PAD: f32 = 2.0; // padding between icon and button edge (0 = icon fills the button)
-pub(super) const APP_SLOT_GAP: f32 = 2.0; // space between neighbouring app buttons
-pub(super) const SIDE_BAR_W: f32 = 68.0;
 pub(super) const TOOLTIP_MARGIN_V: f32 = 152.0;
 pub(super) const TOOLTIP_MARGIN_H: f32 = 230.0;
 
@@ -373,9 +362,15 @@ impl TaskbarWindow {
             )
         };
 
+        let top_attached = cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
+        let hide_fs = if top_attached {
+            cfg.hide_in_fullscreen_attached
+        } else {
+            cfg.hide_in_fullscreen
+        };
         let should_show = cfg.taskbar_enabled
             && !(cfg.taskbar_hide_over_maximized && maximized && !is_dragging && !mouse_inside)
-            && !(cfg.hide_in_fullscreen && fullscreen && !is_dragging);
+            && !(hide_fs && fullscreen && !is_dragging);
 
         // 4. Hide window & release AppBar immediately if taskbar should not be shown
         if !should_show {
@@ -479,9 +474,17 @@ impl TaskbarWindow {
         if !currently_visible {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let island_hwnd =
+                    FindWindowW(w!("NotchMonard_IslandWindow"), PCWSTR::null()).unwrap_or_default();
+                let insert_after =
+                    if !island_hwnd.0.is_null() && IsWindowVisible(island_hwnd).as_bool() {
+                        island_hwnd
+                    } else {
+                        HWND_TOPMOST
+                    };
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND_TOPMOST,
+                    insert_after,
                     0,
                     0,
                     0,
@@ -501,27 +504,21 @@ impl TaskbarWindow {
 
             if reserve_active {
                 let mon = dpi::primary_monitor();
-                let s = taskbar_res_scale();
+                let hh = horiz_bar_h(&cfg).ceil() as i32;
+                let vw = vert_bar_w(&cfg).ceil() as i32;
                 let thickness = match cfg.taskbar_position {
                     TaskbarPosition::Top => {
-                        let base = TOP_BAR_H.ceil() as i32
+                        let base = hh
                             + if cfg.taskbar_layout == TaskbarLayout::Split {
                                 1
                             } else {
                                 0
                             };
-                        // Safe-zone: reserve +5px padding below the 35px Taskbar / resting Notch
-                        // so browser tabs and window controls stay cleanly separated.
-                        if cfg.island_enabled && !cfg.hidden_until_hover {
-                            base.max(40) + 5
-                        } else {
-                            base + 5
-                        }
+                        // Reserve Top Bar height + 10px open zone below it so the Notch protrudes cleanly.
+                        base + 10
                     }
-                    TaskbarPosition::Bottom => BOTTOM_BAR_H.ceil() as i32,
-                    TaskbarPosition::Left | TaskbarPosition::Right => {
-                        (SIDE_BAR_W * s).ceil() as i32
-                    }
+                    TaskbarPosition::Bottom => hh,
+                    TaskbarPosition::Left | TaskbarPosition::Right => vw,
                     TaskbarPosition::Detached => 0,
                 };
                 let spec = (
@@ -541,13 +538,24 @@ impl TaskbarWindow {
                         .map(|t| t.elapsed() < Duration::from_millis(1500))
                         .unwrap_or(false);
                     drifted = !cooling
-                        && work_area_drifted(cfg.taskbar_position, thickness, mon.left, mon.top);
+                        && work_area_drifted(
+                            cfg.taskbar_position,
+                            thickness,
+                            mon.left,
+                            mon.top,
+                            cfg.taskbar_replace_windows,
+                        );
                 }
                 let need_reserve = drifted
                     || inner.last_appbar_spec != Some(spec)
                     || !inner.appbar.is_registered();
                 if need_reserve {
-                    let _ = inner.appbar.reserve(cfg.taskbar_position, thickness, &mon);
+                    let _ = inner.appbar.reserve(
+                        cfg.taskbar_position,
+                        thickness,
+                        &mon,
+                        cfg.taskbar_replace_windows,
+                    );
                     inner.last_appbar_reserve_at = Some(Instant::now());
                     inner.last_appbar_spec = Some(spec);
                     enforce_work_area_and_clamp_maximized(
@@ -560,22 +568,47 @@ impl TaskbarWindow {
                         enforce_windows_taskbar_hidden();
                         inner.last_enforce = Instant::now();
                     }
+                    // Ensure Top Taskbar stays strictly underneath the Island/Notch after AppBar reserve
+                    if cfg.taskbar_position == TaskbarPosition::Top {
+                        unsafe {
+                            if let Ok(island_hwnd) =
+                                FindWindowW(w!("NotchMonard_IslandWindow"), PCWSTR::null())
+                            {
+                                if !island_hwnd.0.is_null()
+                                    && IsWindowVisible(island_hwnd).as_bool()
+                                {
+                                    let _ = SetWindowPos(
+                                        island_hwnd,
+                                        HWND_TOPMOST,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     inner.local_dirty = true;
                 } else if cfg.taskbar_replace_windows
-                    && inner.last_enforce.elapsed() >= Duration::from_millis(2000)
+                    && inner.last_enforce.elapsed() >= Duration::from_millis(150)
                 {
                     enforce_windows_taskbar_hidden();
                     inner.last_enforce = Instant::now();
                 }
             } else {
-                if inner.appbar.is_registered() {
+                let was_reserved = inner.appbar.is_registered();
+                if was_reserved {
                     inner.appbar.remove();
                     inner.last_appbar_spec = None;
                 }
                 if cfg.taskbar_replace_windows
-                    && inner.last_enforce.elapsed() >= Duration::from_millis(2000)
+                    && (was_reserved || inner.last_enforce.elapsed() >= Duration::from_millis(150))
                 {
+                    let mon = dpi::primary_monitor();
                     enforce_windows_taskbar_hidden();
+                    reclaim_work_area_if_replaced(&mon);
                     inner.last_enforce = Instant::now();
                 }
             }
@@ -719,7 +752,7 @@ impl TaskbarInner {
         let is_dragging = self.drag.is_some();
 
         let (win_x, win_y, win_w, win_h, bar_rect, is_vertical) =
-            compute_window_geometry(&cfg, &apps, media_has_session, is_dragging, TOP_BAR_H);
+            compute_window_geometry(&cfg, &apps, media_has_session, is_dragging, horiz_bar_h(&cfg));
 
         if self.surface.resize(win_w, win_h).is_err() {
             return;
@@ -918,7 +951,7 @@ impl TaskbarInner {
     fn handle_lbutton_down(&mut self, x: f32, y: f32) {
         let target = self.hit_test(x, y).map(|r| r.target.clone());
         match target {
-            Some(HitTarget::DragHandle) | Some(HitTarget::Background) => {
+            Some(HitTarget::DragHandle) => {
                 let cur = dpi::cursor_pos();
                 let pos = self
                     .state
@@ -976,14 +1009,14 @@ impl TaskbarInner {
                     s.config.taskbar_position = TaskbarPosition::Detached;
                     // Keep the grabbed point (e.g. DragGrip) under the cursor, clamped within the detached pill
                     let approx_w = if s.config.taskbar_detached_vertical {
-                        (SIDE_BAR_W * taskbar_res_scale()).round() as i32
+                        vert_bar_w(&s.config).round() as i32
                     } else {
-                        self.bar_w_px.clamp(320, 640)
+                        self.bar_w_px.clamp(320, 960)
                     };
                     let approx_h = if s.config.taskbar_detached_vertical {
-                        self.bar_h_px.clamp(240, 480)
+                        self.bar_h_px.clamp(240, 640)
                     } else {
-                        BOTTOM_BAR_H.round() as i32
+                        horiz_bar_h(&s.config).round() as i32
                     };
                     let anchored_x = drag.grab_offset.0.clamp(14, (approx_w - 14).max(14));
                     let anchored_y = drag.grab_offset.1.clamp(12, (approx_h - 12).max(12));
@@ -1392,65 +1425,6 @@ fn extract_exe_icon_rgba(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-unsafe fn hicon_to_rgba32(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
-    const SZ: i32 = 32;
-    let mut info = ICONINFO::default();
-    if GetIconInfo(hicon, &mut info).is_err() {
-        return None;
-    }
-    let out = (|| {
-        let screen_dc = GetDC(HWND::default());
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        ReleaseDC(HWND::default(), screen_dc);
-        if mem_dc.0.is_null() {
-            return None;
-        }
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SZ,
-            biHeight: -SZ,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-        let bytes = (SZ * SZ * 4) as usize;
-        let mut bgra = vec![0u8; bytes];
-        let ok = !info.hbmColor.0.is_null()
-            && GetDIBits(
-                mem_dc,
-                info.hbmColor,
-                0,
-                SZ as u32,
-                Some(bgra.as_mut_ptr() as *mut c_void),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            ) != 0;
-        let _ = DeleteDC(mem_dc);
-        if !ok {
-            return None;
-        }
-        let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
-        let mut rgba = vec![0u8; bytes];
-        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = if has_alpha { src[3] } else { 255 };
-        }
-        Some((SZ as u32, SZ as u32, rgba))
-    })();
-
-    if !info.hbmColor.0.is_null() {
-        let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
-    }
-    if !info.hbmMask.0.is_null() {
-        let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
-    }
-    out
-}
-
 fn register_taskbar_class() -> windows::core::Result<()> {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     if REGISTERED.get().is_some() {
@@ -1559,36 +1533,18 @@ unsafe extern "system" fn taskbar_wndproc(
                         .map(|t| t.elapsed() < Duration::from_millis(700))
                         .unwrap_or(false);
                     if !in_cooldown {
-                        if let Some((pos, _, _, thickness, mon_left, mon_top)) =
+                        if let Some((pos, _, replace_win_tray, thickness, mon_left, mon_top)) =
                             inner.last_appbar_spec
                         {
-                            let mut rc_work = RECT::default();
-                            let ok = SystemParametersInfoW(
-                                SPI_GETWORKAREA,
-                                0,
-                                Some(&mut rc_work as *mut RECT as *mut c_void),
-                                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                            )
-                            .is_ok();
-                            if ok {
-                                let mon = dpi::primary_monitor();
-                                let drifted = match pos {
-                                    TaskbarPosition::Top => rc_work.top < mon_top + thickness - 2,
-                                    TaskbarPosition::Bottom => {
-                                        rc_work.bottom > mon.bottom - thickness + 2
-                                    }
-                                    TaskbarPosition::Left => {
-                                        rc_work.left < mon_left + thickness - 2
-                                    }
-                                    TaskbarPosition::Right => {
-                                        rc_work.right > mon.right - thickness + 2
-                                    }
-                                    TaskbarPosition::Detached => false,
-                                };
-                                if drifted {
-                                    inner.last_appbar_spec = None;
-                                    inner.local_dirty = true;
-                                }
+                            if work_area_drifted(
+                                pos,
+                                thickness,
+                                mon_left,
+                                mon_top,
+                                replace_win_tray,
+                            ) {
+                                inner.last_appbar_spec = None;
+                                inner.local_dirty = true;
                             }
                         }
                     }
