@@ -30,17 +30,20 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, ProcessPowerThrottling, ResetEvent,
-    SetEvent, SetProcessInformation, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+    CreateEventW, CreateMutexW, CreateWaitableTimerExW, GetCurrentProcess, OpenEventW,
+    ProcessPowerThrottling, ResetEvent, SetEvent, SetProcessInformation, SetWaitableTimerEx,
+    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, EVENT_MODIFY_STATE, INFINITE,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_POWER_THROTTLING_STATE, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    GetWindowLongPtrW, KillTimer, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    GWLP_USERDATA, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW,
 };
 
 use crate::config::{AppConfig, TaskbarPosition};
@@ -615,7 +618,7 @@ fn spawn_foreground_monitor(state: AppState) {
                     s.dirty_overlay = true;
                 }
             }
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(200));
         });
 }
 
@@ -732,27 +735,62 @@ fn run_app() -> windows::core::Result<()> {
         );
     }
 
-    // Drive smooth UI updates via a dynamic Win32 timer.
+    // Drive smooth UI updates via a high-resolution waitable timer (true 30/60/120/240Hz cadence)
+    // with automatic fallback to Win32 SetTimer if unavailable.
+    let hi_timer: Option<HANDLE> = unsafe {
+        CreateWaitableTimerExW(
+            None,
+            None,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+        .ok()
+    };
     let mut current_timer_ms = initial_timer_ms;
-    unsafe {
-        let _ = SetTimer(host_hwnd, TIMER_TICK_ID, current_timer_ms, None);
+    if hi_timer.is_none() {
+        unsafe {
+            let _ = SetTimer(host_hwnd, TIMER_TICK_ID, current_timer_ms, None);
+        }
     }
 
     let app_start = Instant::now();
     let mut last_tick = Instant::now();
+    let mut next_tick_at = Instant::now();
+    let mut monitor_hz = win32::dpi::monitor_refresh_hz_at(0, 0);
+    let mut last_hz_check = Instant::now();
     let mut last_hide_from_capture = initial_hide_from_capture;
     let mut tick_count: u64 = 0;
     let mut pending_events: Vec<HostEvent> = Vec::with_capacity(8);
 
     let mut msg = MSG::default();
+    let mut should_break = false;
     loop {
-        let gm = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 };
-        if gm <= 0 {
-            break;
-        }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        if hi_timer.is_some() {
+            unsafe {
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        should_break = true;
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if should_break {
+                break;
+            }
+            if Instant::now() >= next_tick_at {
+                host.queue.borrow_mut().push(HostEvent::Tick);
+            }
+        } else {
+            let gm = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 };
+            if gm <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         host.drain_events(&mut pending_events);
@@ -796,9 +834,15 @@ fn run_app() -> windows::core::Result<()> {
                     last_tick = now;
                     tick_count = tick_count.saturating_add(1);
 
+                    if last_hz_check.elapsed() >= Duration::from_secs(2) {
+                        let (cx, cy) = win32::dpi::cursor_pos();
+                        monitor_hz = win32::dpi::monitor_refresh_hz_at(cx, cy);
+                        last_hz_check = now;
+                    }
+
                     // 1. Read lifecycle & dynamic config flags once per tick
                     let (
-                        mut desired_timer_ms,
+                        motion_mode,
                         replace_win_taskbar,
                         hide_from_capture,
                         open_settings_req,
@@ -815,7 +859,7 @@ fn run_app() -> windows::core::Result<()> {
                                 s.request_color_picker = false;
                             }
                             (
-                                s.config.motion_mode.frame_interval_ms(),
+                                s.config.motion_mode,
                                 s.config.taskbar_replace_windows,
                                 s.config.hide_from_capture,
                                 open,
@@ -823,22 +867,18 @@ fn run_app() -> windows::core::Result<()> {
                                 s.request_quit,
                             )
                         }
-                        Err(_) => (current_timer_ms, false, last_hide_from_capture, false, false, true),
+                        Err(_) => (
+                            crate::config::MotionMode::Fluid,
+                            false,
+                            last_hide_from_capture,
+                            false,
+                            false,
+                            true,
+                        ),
                     };
 
                     if color_picker_req {
                         color_picker.start();
-                    }
-                    if color_picker.is_active() {
-                        desired_timer_ms = desired_timer_ms.min(10);
-                    }
-
-                    // 3. Adapt Win32 timer frequency dynamically when motion_mode changes
-                    if desired_timer_ms != current_timer_ms {
-                        current_timer_ms = desired_timer_ms;
-                        unsafe {
-                            let _ = SetTimer(host_hwnd, TIMER_TICK_ID, current_timer_ms, None);
-                        }
                     }
 
                     // 4. Sync native Windows taskbar visibility guard (never hide in smoke mode)
@@ -879,6 +919,37 @@ fn run_app() -> windows::core::Result<()> {
                     overlay.tick();
                     settings.tick();
 
+                    // 3. Adapt frame cadence: full 30/60/120/240fps while animating, low-overhead polling at idle
+                    let is_animating =
+                        island.is_animating() || taskbar.is_animating() || color_picker.is_active();
+                    let interval_us = if is_animating {
+                        let base = motion_mode.active_interval_us(monitor_hz);
+                        if color_picker.is_active() {
+                            base.min(8_333)
+                        } else {
+                            base
+                        }
+                    } else {
+                        motion_mode.idle_interval_us()
+                    };
+                    let step = Duration::from_micros(interval_us as u64);
+                    let after_tick = Instant::now();
+                    next_tick_at = if after_tick.saturating_duration_since(next_tick_at) > step {
+                        after_tick + step
+                    } else {
+                        next_tick_at + step
+                    };
+
+                    if hi_timer.is_none() {
+                        let desired_timer_ms = (interval_us / 1000).max(10);
+                        if desired_timer_ms != current_timer_ms {
+                            current_timer_ms = desired_timer_ms;
+                            unsafe {
+                                let _ = SetTimer(host_hwnd, TIMER_TICK_ID, current_timer_ms, None);
+                            }
+                        }
+                    }
+
                     // 8. Automated live smoke-test completion & RAM telemetry capture
                     if let Some(target_ms) = cli.smoke_test_ms {
                         let elapsed_ms = app_start.elapsed().as_millis();
@@ -894,6 +965,31 @@ fn run_app() -> windows::core::Result<()> {
                     }
                 }
             }
+        }
+
+        if let Some(timer_h) = hi_timer {
+            let now = Instant::now();
+            let rem_us = next_tick_at
+                .saturating_duration_since(now)
+                .as_micros()
+                .max(200) as i64;
+            let due_100ns = -(rem_us * 10);
+            unsafe {
+                let _ = SetWaitableTimerEx(timer_h, &due_100ns, 0, None, None, None, 0);
+                let handles = [timer_h];
+                let _ = MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        }
+    }
+
+    if let Some(timer_h) = hi_timer {
+        unsafe {
+            let _ = CloseHandle(timer_h);
         }
     }
 

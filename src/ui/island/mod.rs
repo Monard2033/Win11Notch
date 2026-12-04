@@ -26,31 +26,32 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClassNameW, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
     PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDPREV, HWND_TOPMOST,
-    IDC_ARROW, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDPREV, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{
-    AnimationSpeed, AppConfig, IslandAlignment, IslandShape, RestingMode, SurfaceStyle,
+    canonical_app_key, AnimationSpeed, AppConfig, ClipboardViewMode, IslandAlignment, IslandShape,
+    MusicBackgroundStyle, MusicProgressStyle, RestingMode, SurfaceStyle, TaskbarLayout,
     TaskbarPosition,
 };
 use crate::services::{
     ai_agents, clipboard, downloads, files_shelf, notifications, pet, quick_tools, scratchpad,
-    system_monitor,
+    system_monitor, wpn_activate,
 };
 use crate::state::{
     ActiveNotice, AgentSession, AppState, AudioCommand, AudioState, ClipboardItem, DownloadItem,
-    IslandTab, MediaCommand, MediaState, NoticeKind, NotificationItem, PetState,
-    ScratchpadState, SharedState, ShelfFile, SystemStats, TimerMode, TimerState,
+    IslandTab, MediaCommand, MediaState, NoticeKind, NotificationActivation, NotificationItem,
+    PetState, ScratchpadState, SharedState, ShelfFile, SystemStats, TimerMode, TimerState,
 };
 use crate::theme::{Rgba, SpringVal, SurfacePalette};
 use crate::ui::icons::IconId;
-use crate::win32::d2d::{extract_dominant_color, D2dEngine, LayeredSurface};
+use crate::win32::d2d::{extract_album_palette, extract_dominant_color, D2dEngine, LayeredSurface};
 use crate::win32::dpi::{cursor_pos, primary_monitor, MonitorRect};
 use crate::win32::hotkeys::cycle_taskbar_position;
 use crate::win32::set_capture_exclusion;
@@ -172,6 +173,41 @@ pub(super) enum SysSubTab {
     Ports,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClipboardFilter {
+    All,
+    Text,
+    Images,
+    Files,
+}
+
+impl ClipboardFilter {
+    pub(super) const ALL: &'static [ClipboardFilter] = &[
+        ClipboardFilter::All,
+        ClipboardFilter::Text,
+        ClipboardFilter::Images,
+        ClipboardFilter::Files,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ClipboardFilter::All => "All",
+            ClipboardFilter::Text => "Text",
+            ClipboardFilter::Images => "Images",
+            ClipboardFilter::Files => "Files",
+        }
+    }
+
+    pub(super) fn matches(self, item: &ClipboardItem) -> bool {
+        match self {
+            ClipboardFilter::All => true,
+            ClipboardFilter::Text => item.image_png.is_none() && !item.is_file_list,
+            ClipboardFilter::Images => item.image_png.is_some(),
+            ClipboardFilter::Files => item.is_file_list,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum DragTarget {
     MediaSeek { x: f32, w: f32 },
@@ -196,6 +232,8 @@ pub(super) enum HitAction {
     MasterVolumeBar,
     VerticalMasterVolumeBar,
     ToggleMasterMute,
+    ToggleLyrics,
+    ToggleMusicBackground,
     SetPowerPlan(u8),
     // Controls
     ToggleKeepAwake,
@@ -206,7 +244,11 @@ pub(super) enum HitAction {
     EmptyRecycleBin,
     LockScreen,
     // Notifications
-    OpenNotificationApp(String),
+    OpenNotification {
+        app: String,
+        title: String,
+        activation: Option<NotificationActivation>,
+    },
     DismissNotification(u64),
     ClearAllNotifications,
     NotifPage(i32),
@@ -222,6 +264,8 @@ pub(super) enum HitAction {
     TogglePinClipboard(usize),
     ClearClipboard,
     ClipPage(i32),
+    SetClipboardFilter(ClipboardFilter),
+    ToggleClipboardViewMode,
     // Timer
     TimerSetMode(TimerMode),
     TimerToggle,
@@ -281,8 +325,11 @@ impl Spring1 {
     }
 
     fn step(&mut self, target: f32, dt: f32) -> bool {
+        self.step_with(target, dt, 600.0, 36.0)
+    }
+
+    fn step_with(&mut self, target: f32, dt: f32, k: f32, c: f32) -> bool {
         let dt = dt.clamp(0.001, 0.033);
-        let (k, c) = (600.0_f32, 36.0_f32);
         for _ in 0..2 {
             let a = (target - self.pos) * k - self.vel * c;
             self.vel += a * dt * 0.5;
@@ -303,13 +350,18 @@ pub(super) struct LocalUiView<'a> {
     pub(super) qr_matrix: Option<&'a [Vec<bool>]>,
     pub(super) notif_offset: usize,
     pub(super) clip_offset: usize,
+    pub(super) clip_filter: ClipboardFilter,
     pub(super) mixer_offset: usize,
     pub(super) pulse_phase: f32,
     pub(super) dominant_glow: Option<Rgba>,
+    pub(super) album_palette: Option<[Rgba; 4]>,
+    pub(super) show_lyrics: bool,
+    pub(super) lyric_scroll_pos: f32,
     pub(super) tab_t: f32,
     pub(super) tab_pill_x: f32,
     pub(super) openness: f32,
     pub(super) orbit_tooltip_t: f32,
+    pub(super) stealth_mode: bool,
 }
 
 pub(super) struct RenderSnapshot {
@@ -360,6 +412,19 @@ impl RenderSnapshot {
     }
 }
 
+const STEALTH_SWITCH_OPENNESS: f32 = 0.08;
+
+#[inline]
+pub(super) fn is_force_stealth(cfg: &AppConfig, fullscreen: bool, maximized: bool) -> bool {
+    let top_attached = cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
+    let hide_policy = if top_attached {
+        cfg.hide_in_fullscreen_attached
+    } else {
+        cfg.hide_in_fullscreen
+    };
+    hide_policy && (fullscreen || maximized)
+}
+
 #[inline]
 fn should_stealth_collapse(
     cfg: &AppConfig,
@@ -371,14 +436,7 @@ fn should_stealth_collapse(
     if expanded {
         return false;
     }
-    let top_attached = cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
-    let hide_policy = if top_attached {
-        cfg.hide_in_fullscreen_attached
-    } else {
-        cfg.hide_in_fullscreen
-    };
-    let force_stealth = hide_policy && (fullscreen || maximized);
-    force_stealth || (cfg.hidden_until_hover && !has_live_pill)
+    is_force_stealth(cfg, fullscreen, maximized) || (cfg.hidden_until_hover && !has_live_pill)
 }
 
 struct IslandInner {
@@ -407,9 +465,10 @@ struct IslandInner {
     cached_mon: MonitorRect,
     mon_cached_at: Instant,
 
-    // Cached dominant album-art color per track/thumbnail
+    // Cached dominant album-art color & 4-quadrant palette per track/thumbnail
     cached_art_key: Option<(String, String, usize, u64)>,
     cached_art_color: Option<Rgba>,
+    cached_art_palette: Option<[Rgba; 4]>,
 
     // Visibility & interaction timers
     visible: bool,
@@ -430,9 +489,11 @@ struct IslandInner {
     // Local UI state for tabs
     sys_sub_tab: SysSubTab,
     show_qr: bool,
+    show_lyrics: bool,
     qr_cache: Option<(String, Vec<Vec<bool>>)>,
     notif_offset: usize,
     clip_offset: usize,
+    clip_filter: ClipboardFilter,
     mixer_offset: usize,
     scroll_accum: i32,
     last_tab_scroll_at: Option<Instant>,
@@ -450,11 +511,13 @@ struct IslandInner {
     pulse_phase: f32,
     pulse_accum: f32,
 
-    // Snapshot cache & smooth tab transition state
+    // Snapshot cache & smooth tab / lyrics transition state
     snap_cache: Option<Rc<RenderSnapshot>>,
     tab_t: f32,
     last_tab: Option<IslandTab>,
     tab_pill_x: Spring1,
+    lyric_scroll: Spring1,
+    lyric_track_key: String,
 
     // Animation frame timing (throttled to 1s via OutputDebugStringW)
     last_frame_at: Option<Instant>,
@@ -534,6 +597,7 @@ impl IslandWindow {
             mon_cached_at: Instant::now(),
             cached_art_key: None,
             cached_art_color: None,
+            cached_art_palette: None,
             visible: false,
             expanded: false,
             pinned_open: false,
@@ -548,9 +612,11 @@ impl IslandWindow {
             hit_regions: Vec::with_capacity(64),
             sys_sub_tab: SysSubTab::Overview,
             show_qr: false,
+            show_lyrics: false,
             qr_cache: None,
             notif_offset: 0,
             clip_offset: 0,
+            clip_filter: ClipboardFilter::All,
             mixer_offset: 0,
             scroll_accum: 0,
             last_tab_scroll_at: None,
@@ -569,6 +635,8 @@ impl IslandWindow {
             tab_t: 1.0,
             last_tab: None,
             tab_pill_x: Spring1::new(0.0),
+            lyric_scroll: Spring1::new(0.0),
+            lyric_track_key: String::new(),
             last_frame_at: None,
             perf_last_log: Instant::now(),
             perf_frames: 0,
@@ -644,6 +712,20 @@ impl IslandWindow {
         }
     }
 
+    /// Return `true` while any Island spring, tab transition, or tooltip animation is actively running.
+    pub fn is_animating(&self) -> bool {
+        if let Ok(inner) = self.inner.try_borrow() {
+            return !inner.openness.is_settled()
+                || !inner.cur_w.is_settled_eps(0.25, 1.5)
+                || !inner.cur_h.is_settled_eps(0.25, 1.5)
+                || inner.tab_t < 1.0
+                || inner.tab_pill_x.vel.abs() > 0.02
+                || inner.lyric_scroll.vel.abs() > 0.01
+                || (inner.orbit_tooltip_t > 0.0 && inner.orbit_tooltip_t < 1.0);
+        }
+        false
+    }
+
     /// Advance hover timers, spring physics, pet animation, and render only when needed.
     pub fn tick(&mut self, dt: f32) {
         let dt = dt.clamp(0.001, 0.1);
@@ -708,11 +790,11 @@ impl IslandInner {
         }
     }
 
-    fn dominant_color_for(&mut self, media: &MediaState) -> Option<Rgba> {
+    fn album_colors_for(&mut self, media: &MediaState) -> Option<(Rgba, [Rgba; 4])> {
         if !media.has_session {
             return None;
         }
-        let (_, _, rgba) = media.thumbnail_rgba.as_ref()?;
+        let (w, h, rgba) = media.thumbnail_rgba.as_ref()?;
         if rgba.is_empty() {
             return None;
         }
@@ -721,18 +803,22 @@ impl IslandInner {
         let mut sig = len as u64;
         for &idx in &[0usize, len / 4, len / 2, (len * 3) / 4, len.saturating_sub(4)] {
             if idx + 3 < len {
-                let w = u32::from_le_bytes([rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]);
-                sig = sig.rotate_left(13) ^ (w as u64);
+                let word = u32::from_le_bytes([rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]);
+                sig = sig.rotate_left(13) ^ (word as u64);
             }
         }
         let key = (media.title.clone(), media.artist.clone(), len, sig);
         if self.cached_art_key.as_ref() == Some(&key) {
-            return self.cached_art_color;
+            if let (Some(col), Some(pal)) = (self.cached_art_color, self.cached_art_palette) {
+                return Some((col, pal));
+            }
         }
         let col = extract_dominant_color(rgba);
+        let pal = extract_album_palette(*w, *h, rgba);
         self.cached_art_key = Some(key);
         self.cached_art_color = Some(col);
-        Some(col)
+        self.cached_art_palette = Some(pal);
+        Some((col, pal))
     }
 
     fn reassert_topmost(&mut self, reason: &str) {
@@ -811,8 +897,17 @@ impl IslandInner {
             self.hover_close_timer = 0.0;
             self.local_dirty = true;
             self.needs_topmost_reassert = true;
+            let (is_fs, is_max) = if !expand {
+                crate::win32::dpi::detect_foreground_state()
+            } else {
+                (false, false)
+            };
             if let Ok(mut s) = self.state.lock() {
                 s.island_expanded = expand;
+                if !expand {
+                    s.fullscreen_detected = is_fs;
+                    s.maximized_detected = is_max;
+                }
                 s.dirty_island = true;
             }
         }
@@ -829,23 +924,49 @@ impl IslandInner {
             has_app_notif,
             timer_running,
             active_agent_recent,
+            active_agent_urgent,
             media_playing,
             media_has_session,
             active_tab,
             send_to_phone_url,
             dirty_island,
+            lyric_sync,
         ) = match self.state.lock() {
             Ok(mut s) => {
                 // Keep notice expiry tight on the UI thread as well
                 s.expire_notice_if_needed();
-                let agent_recent = s
-                    .agents
-                    .iter()
-                    .any(|a| a.updated_at.elapsed().as_secs() < 30);
+                let mut agent_recent = false;
+                let mut agent_urgent = false;
+                if s.config.ai_agents_enabled {
+                    for a in &s.agents {
+                        if a.updated_at.elapsed().as_secs() < 30 {
+                            agent_recent = true;
+                            if a.needs_attention || a.status.eq_ignore_ascii_case("error") {
+                                agent_urgent = true;
+                            }
+                        }
+                    }
+                }
                 let is_app_notif = s
                     .active_notice
                     .as_ref()
                     .is_some_and(|n| n.kind == NoticeKind::Notification);
+                let lyr_sync = if s.config.lyrics_enabled && !s.media.lyrics.lines.is_empty() {
+                    let target_t = s.media.position_sec + crate::services::lyrics::LYRIC_LEAD_SEC;
+                    let mut non_empty_idx = 0usize;
+                    let mut active = 0usize;
+                    for (ts, txt) in &s.media.lyrics.lines {
+                        if !txt.trim().is_empty() {
+                            if *ts <= target_t {
+                                active = non_empty_idx;
+                            }
+                            non_empty_idx += 1;
+                        }
+                    }
+                    Some((s.media.lyrics.current_track_key.clone(), active))
+                } else {
+                    None
+                };
                 (
                     s.config.clone(),
                     s.fullscreen_detected,
@@ -855,11 +976,13 @@ impl IslandInner {
                     is_app_notif,
                     s.timer.running,
                     agent_recent,
+                    agent_urgent,
                     s.media.is_playing,
                     s.media.has_session,
                     s.active_tab,
                     s.send_to_phone_url.clone(),
                     s.dirty_island,
+                    lyr_sync,
                 )
             }
             Err(_) => return,
@@ -944,11 +1067,41 @@ impl IslandInner {
 
         let mon = self.monitor();
         let dpi_scale = mon.scale();
-        let has_live_pill =
-            has_notice || timer_running || active_agent_recent || (media_has_session && media_playing);
+        let force_stealth = is_force_stealth(&cfg, fullscreen, maximized);
+        let eff_has_notice = if force_stealth && !self.expanded {
+            false
+        } else {
+            has_notice
+        };
+        let eff_has_app_notif = if force_stealth && !self.expanded {
+            false
+        } else {
+            has_app_notif
+        };
+        let eff_timer_running = if force_stealth && !self.expanded {
+            false
+        } else {
+            timer_running
+        };
+        let eff_agent_recent = if force_stealth && !self.expanded {
+            false
+        } else {
+            active_agent_recent
+        };
+        let eff_agent_urgent = if force_stealth && !self.expanded {
+            false
+        } else {
+            active_agent_urgent
+        };
+        let eff_media_playing = if force_stealth && !self.expanded {
+            false
+        } else {
+            media_has_session && media_playing
+        };
+        let has_live_pill = eff_has_notice || eff_timer_running || eff_agent_recent || eff_media_playing;
         let stealth_mode =
             should_stealth_collapse(&cfg, fullscreen, maximized, self.expanded, has_live_pill);
-        let stealth_hidden = stealth_mode && self.openness.value < 0.06;
+        let stealth_hidden = stealth_mode && self.openness.value < STEALTH_SWITCH_OPENNESS;
 
         // Cursor hover detection in screen coordinates (reliable even with transparent shadow margins)
         let (cx, cy) = cursor_pos();
@@ -987,16 +1140,17 @@ impl IslandInner {
                 self.hover_open_timer += dt;
                 // Give users plenty of time (~650ms) to click Open / X on an active app notification
                 // card before hovering auto-expands into the Notifications tab.
-                let eff_delay_ms = if has_app_notif {
+                let eff_delay_ms = if eff_has_app_notif {
                     cfg.open_delay_ms.max(650)
                 } else {
                     cfg.open_delay_ms
                 };
                 if self.hover_open_timer * 1000.0 >= eff_delay_ms as f32 {
                     if let Ok(mut s) = self.state.lock() {
-                        if s.active_notice
-                            .as_ref()
-                            .is_some_and(|n| n.kind == NoticeKind::Notification)
+                        if !force_stealth
+                            && s.active_notice
+                                .as_ref()
+                                .is_some_and(|n| n.kind == NoticeKind::Notification)
                         {
                             s.active_tab = IslandTab::Notifications;
                         }
@@ -1014,7 +1168,8 @@ impl IslandInner {
             }
         } else if !self.pinned_open {
             self.hover_close_timer += dt;
-            if self.hover_close_timer >= 0.26 {
+            let close_delay_s = (cfg.hover_close_delay_ms as f32 / 1000.0).clamp(0.08, 1.0);
+            if self.hover_close_timer >= close_delay_s {
                 self.set_expanded(false, false);
             }
         }
@@ -1022,11 +1177,12 @@ impl IslandInner {
         // Compute target logical dimensions
         let (target_w_log, target_h_log) = self.compute_target_logical_size(
             &cfg,
-            has_notice,
-            has_app_notif,
-            timer_running,
-            active_agent_recent,
-            media_has_session && media_playing,
+            eff_has_notice,
+            eff_has_app_notif,
+            eff_timer_running,
+            eff_agent_recent,
+            eff_agent_urgent,
+            eff_media_playing,
             active_tab,
             stealth_mode,
         );
@@ -1035,8 +1191,8 @@ impl IslandInner {
         let target_w = (target_w_log * dpi_scale).min(max_w_px);
         let mut target_h = (target_h_log * dpi_scale).min(max_h_px);
         if !self.expanded
-            && !stealth_hidden
-            && !has_app_notif
+            && !stealth_mode
+            && !eff_has_app_notif
             && cfg.taskbar_enabled
             && cfg.taskbar_position == TaskbarPosition::Top
         {
@@ -1046,7 +1202,7 @@ impl IslandInner {
             target_h = target_h.min(max_top_h);
         }
 
-        if has_notice {
+        if eff_has_notice && !stealth_mode {
             // Keep pulsing notification glow animating smoothly
             self.local_dirty = true;
         }
@@ -1068,20 +1224,31 @@ impl IslandInner {
             cfg.animation_speed,
             cfg.reduce_motion,
         );
-        let moved_w = self.cur_w.step(dt, cfg.animation_speed, cfg.reduce_motion);
-        let moved_h = self.cur_h.step(dt, cfg.animation_speed, cfg.reduce_motion);
+        let moved_w = self
+            .cur_w
+            .step_eps(dt, cfg.animation_speed, cfg.reduce_motion, 0.25, 1.5);
+        let moved_h = self
+            .cur_h
+            .step_eps(dt, cfg.animation_speed, cfg.reduce_motion, 0.25, 1.5);
         let springs_moving = moved_o || moved_w || moved_h;
 
-        // Publish live Notch width so Split/Full Top Taskbar dynamically adapts its gap without overlapping
-        let live_gap_w = if !cfg.island_enabled {
-            0.0
-        } else {
-            self.cur_w.value
-        };
-        if let Ok(mut s) = self.state.lock() {
-            if (s.island_current_width - live_gap_w).abs() > 1.5 {
-                s.island_current_width = live_gap_w;
-                s.dirty_taskbar = true;
+        // Publish live Notch width ONLY when Split Top Taskbar actually reads it,
+        // and throttle intermediate updates during spring animation to avoid 240Hz full-bar redraws.
+        let uses_split_gap = cfg.taskbar_enabled
+            && cfg.taskbar_position == TaskbarPosition::Top
+            && cfg.taskbar_layout == TaskbarLayout::Split;
+        if uses_split_gap {
+            let live_gap_w = if !cfg.island_enabled {
+                0.0
+            } else {
+                self.cur_w.value
+            };
+            let min_delta = if springs_moving { 18.0 } else { 1.5 };
+            if let Ok(mut s) = self.state.lock() {
+                if (s.island_current_width - live_gap_w).abs() > min_delta {
+                    s.island_current_width = live_gap_w;
+                    s.dirty_taskbar = true;
+                }
             }
         }
 
@@ -1116,9 +1283,29 @@ impl IslandInner {
             self.local_dirty = true;
         }
 
+        // Smooth Spotify/NotchPixel rolling lyrics scroll spring
+        if let Some((track_key, active_idx)) = lyric_sync {
+            let target = active_idx as f32;
+            if track_key != self.lyric_track_key
+                || (target - self.lyric_scroll.pos).abs() > 3.5
+                || cfg.reduce_motion
+                || !self.expanded
+                || active_tab != IslandTab::Music
+            {
+                self.lyric_track_key = track_key;
+                self.lyric_scroll.pos = target;
+                self.lyric_scroll.vel = 0.0;
+            } else if self.lyric_scroll.step_with(target, dt, 240.0, 31.0) {
+                self.local_dirty = true;
+            }
+        } else if !self.lyric_track_key.is_empty() {
+            self.lyric_track_key.clear();
+            self.lyric_scroll = Spring1::new(0.0);
+        }
+
         // Resting Pet low-CPU animation (~16 Hz only when pet is actually visible)
         let pet_visible =
-            self.openness.value < 0.08 && !has_live_pill && !stealth_hidden && cfg.resting_mode == RestingMode::Pet;
+            self.openness.value < 0.08 && !has_live_pill && !stealth_mode && cfg.resting_mode == RestingMode::Pet;
         if pet_visible {
             self.pet_accum += dt;
             if self.pet_accum >= 0.06 {
@@ -1131,11 +1318,20 @@ impl IslandInner {
             }
         }
 
-        // Subtle pulse for live AI Agent beacon or running Timer dot (~10 Hz)
-        if active_agent_recent || timer_running {
-            self.pulse_phase = (self.pulse_phase + dt * 3.8) % std::f32::consts::TAU;
+        // Subtle pulse for live AI Agent beacon, running Timer dot, or animated Music scrubber
+        let music_anim_scrubber = self.expanded
+            && active_tab == IslandTab::Music
+            && media_playing
+            && !cfg.reduce_motion
+            && matches!(
+                cfg.music_progress_style,
+                MusicProgressStyle::Wave | MusicProgressStyle::Pixels | MusicProgressStyle::Comet
+            );
+        if (!stealth_mode && (eff_agent_recent || eff_timer_running)) || music_anim_scrubber {
+            self.pulse_phase = (self.pulse_phase + dt * 4.2) % (std::f32::consts::TAU * 8.0);
             self.pulse_accum += dt;
-            if self.pulse_accum >= 0.10 {
+            let step_thresh = if music_anim_scrubber { 0.033 } else { 0.10 };
+            if self.pulse_accum >= step_thresh {
                 self.pulse_accum = 0.0;
                 self.local_dirty = true;
             }
@@ -1144,7 +1340,7 @@ impl IslandInner {
         // Minute-change check when resting clock is visible (0% idle CPU between minutes)
         if self.openness.value < 0.08
             && !has_live_pill
-            && !stealth_hidden
+            && !stealth_mode
             && cfg.resting_mode == RestingMode::Clock
         {
             let now_label = Local::now().format("%H:%M").to_string();
@@ -1227,6 +1423,7 @@ impl IslandInner {
         has_app_notif: bool,
         timer_running: bool,
         active_agent_recent: bool,
+        active_agent_urgent: bool,
         media_playing: bool,
         active_tab: IslandTab,
         stealth_hidden: bool,
@@ -1266,10 +1463,13 @@ impl IslandInner {
                 } else {
                     (192.0, if top_docked { 39.0 } else { 34.0 })
                 }
-            } else if active_agent_recent {
+            } else if active_agent_urgent {
                 (248.0, if top_docked { 40.0 } else { 34.0 })
             } else if media_playing {
-                (274.0, if top_docked { 40.0 } else { 36.0 })
+                let mw = if cfg.show_song_title_closed { 304.0 } else { 142.0 };
+                (mw, if top_docked { 40.0 } else { 36.0 })
+            } else if active_agent_recent {
+                (248.0, if top_docked { 40.0 } else { 34.0 })
             } else {
                 match cfg.resting_mode {
                     RestingMode::Nothing => (154.0, 32.0),
@@ -1292,8 +1492,8 @@ impl IslandInner {
 
     fn render_now(&mut self) {
         let animating = !self.openness.is_settled()
-            || !self.cur_w.is_settled()
-            || !self.cur_h.is_settled();
+            || !self.cur_w.is_settled_eps(0.25, 1.5)
+            || !self.cur_h.is_settled_eps(0.25, 1.5);
         let is_animating_perf =
             animating || self.tab_t < 1.0 || (self.orbit_tooltip_t > 0.0 && self.orbit_tooltip_t < 1.0);
 
@@ -1331,26 +1531,36 @@ impl IslandInner {
         let mon = self.monitor();
         let dpi_scale = mon.scale();
         let cfg = &snap.config;
+        let art_colors = self.album_colors_for(&snap.media);
         let dominant_glow = if self.openness.value >= 0.20 {
-            self.dominant_color_for(&snap.media)
+            art_colors.map(|(c, _)| c)
+        } else {
+            None
+        };
+        let album_palette = if cfg.music_background == MusicBackgroundStyle::AlbumColours {
+            art_colors.map(|(_, p)| p)
         } else {
             None
         };
 
-        let has_live_pill = snap.active_notice.is_some()
-            || snap.timer.running
-            || snap
-                .agents
-                .iter()
-                .any(|a| a.updated_at.elapsed().as_secs() < 30)
-            || (snap.media.has_session && snap.media.is_playing);
-        let stealth_hidden = should_stealth_collapse(
+        let force_stealth = is_force_stealth(cfg, snap.fullscreen_detected, snap.maximized_detected);
+        let has_live_pill = !(force_stealth && !self.expanded)
+            && (snap.active_notice.is_some()
+                || snap.timer.running
+                || (cfg.ai_agents_enabled
+                    && snap
+                        .agents
+                        .iter()
+                        .any(|a| a.updated_at.elapsed().as_secs() < 30))
+                || (snap.media.has_session && snap.media.is_playing));
+        let stealth_mode = should_stealth_collapse(
             cfg,
             snap.fullscreen_detected,
             snap.maximized_detected,
             self.expanded,
             has_live_pill,
-        ) && self.openness.value < 0.06;
+        );
+        let stealth_hidden = stealth_mode && self.openness.value < STEALTH_SWITCH_OPENNESS;
 
         let orbit_t = if cfg.orbit_buttons {
             ((self.openness.value - 0.30) / 0.70).clamp(0.0, 1.0)
@@ -1415,13 +1625,18 @@ impl IslandInner {
             qr_matrix: self.qr_cache.as_ref().map(|(_, m)| m.as_slice()),
             notif_offset: self.notif_offset,
             clip_offset: self.clip_offset,
+            clip_filter: self.clip_filter,
             mixer_offset: self.mixer_offset,
             pulse_phase: self.pulse_phase,
             dominant_glow,
+            album_palette,
+            show_lyrics: self.show_lyrics,
+            lyric_scroll_pos: self.lyric_scroll.pos,
             tab_t: self.tab_t,
             tab_pill_x: self.tab_pill_x.pos,
             openness,
             orbit_tooltip_t: self.orbit_tooltip_t,
+            stealth_mode,
         };
 
         let frame_now = if is_animating_perf {
@@ -1520,7 +1735,6 @@ impl IslandInner {
                 diag_log("SW_SHOWNOACTIVATE island");
             }
             if self.needs_topmost_reassert
-                || geom_changed
                 || self.last_topmost_at.elapsed() >= Duration::from_millis(2000)
             {
                 self.reassert_topmost(if geom_changed { "geom_changed" } else { "render" });
@@ -1725,6 +1939,47 @@ impl IslandInner {
             }
         }
 
+        // Scroll clipboard cards/tiles directly with wheel when cursor is over the clipboard body
+        if self.expanded && active_tab == IslandTab::Clipboard {
+            let dpi_scale = self.cached_mon.scale();
+            let over_clip_body = self
+                .hover_pos
+                .is_some_and(|(_, hy)| hy >= self.body_local_y + 66.0 * dpi_scale);
+            if over_clip_body {
+                let (filtered_len, view_mode) = self
+                    .state
+                    .lock()
+                    .map(|s| {
+                        let n = s
+                            .clipboard
+                            .iter()
+                            .filter(|c| self.clip_filter.matches(c))
+                            .count();
+                        (n, s.config.clipboard_view_mode)
+                    })
+                    .unwrap_or((0, ClipboardViewMode::Cards));
+                let per_page = match view_mode {
+                    ClipboardViewMode::Cards => 3usize,
+                    ClipboardViewMode::Compact => 6usize,
+                };
+                if filtered_len > per_page {
+                    let step_size = match view_mode {
+                        ClipboardViewMode::Cards => 1i32,
+                        ClipboardViewMode::Compact => 2i32,
+                    };
+                    let wheel_dir = if delta < 0 { 1 } else { -1 };
+                    let eff = if reverse_scroll { -wheel_dir } else { wheel_dir };
+                    let max_off = filtered_len.saturating_sub(per_page) as i32;
+                    let next = (self.clip_offset as i32 + eff * step_size).clamp(0, max_off) as usize;
+                    if next != self.clip_offset {
+                        self.clip_offset = next;
+                        self.local_dirty = true;
+                    }
+                    return;
+                }
+            }
+        }
+
         // Cycle tabs on mouse wheel when expanded (or expand + cycle) with configurable hold delay per section
         if !self.expanded {
             self.set_expanded(true, false);
@@ -1895,6 +2150,30 @@ impl IslandInner {
                     s.audio.push_command(AudioCommand::ToggleMasterMute);
                 }
             }
+            HitAction::ToggleLyrics => {
+                let mut turned_on = false;
+                if let Ok(mut s) = self.state.lock() {
+                    if !s.config.lyrics_enabled {
+                        s.config.lyrics_enabled = true;
+                        let _ = s.config.save();
+                        turned_on = true;
+                    }
+                    s.mark_all_dirty();
+                }
+                self.show_lyrics = if turned_on { true } else { !self.show_lyrics };
+                self.local_dirty = true;
+            }
+            HitAction::ToggleMusicBackground => {
+                if let Ok(mut s) = self.state.lock() {
+                    s.config.music_background = match s.config.music_background {
+                        MusicBackgroundStyle::AlbumColours => MusicBackgroundStyle::Plain,
+                        MusicBackgroundStyle::Plain => MusicBackgroundStyle::AlbumColours,
+                    };
+                    let _ = s.config.save();
+                    s.mark_all_dirty();
+                }
+                self.local_dirty = true;
+            }
             HitAction::ToggleKeepAwake => {
                 let new_val = if let Ok(mut s) = self.state.lock() {
                     let v = !s.keep_awake_active;
@@ -1969,46 +2248,22 @@ impl IslandInner {
             HitAction::LockScreen => {
                 quick_tools::lock_workstation();
             }
-            HitAction::OpenNotificationApp(app) => {
-                let target_hwnd = self.state.lock().ok().and_then(|mut s| {
-                    s.active_notice = None;
-                    s.dirty_island = true;
-                    let needle = app.trim().to_ascii_lowercase();
-                    if needle.is_empty() {
-                        return None;
-                    }
-                    s.running_apps
-                        .iter()
-                        .find(|a| {
-                            let stem = std::path::Path::new(&a.exe_path)
-                                .file_stem()
-                                .and_then(|st| st.to_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            let t = a.title.to_ascii_lowercase();
-                            (!stem.is_empty() && (stem.contains(&needle) || needle.contains(&stem)))
-                                || (!t.is_empty() && (t.contains(&needle) || needle.contains(&t)))
-                        })
-                        .map(|a| a.hwnd)
-                });
-                if let Some(hwnd_val) = target_hwnd {
-                    let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-                    unsafe {
-                        use windows::Win32::UI::WindowsAndMessaging::{
-                            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-                        };
-                        let _ = ShowWindow(
-                            hwnd,
-                            if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW },
-                        );
-                        let _ = SetForegroundWindow(hwnd);
-                    }
-                } else {
-                    let app_clone = app.clone();
-                    let _ = std::thread::spawn(move || {
-                        launch_app_by_name(&app_clone);
-                    });
-                }
+            HitAction::OpenNotification {
+                app,
+                title,
+                activation,
+            } => {
+                let running_apps = self
+                    .state
+                    .lock()
+                    .ok()
+                    .map(|mut s| {
+                        s.active_notice = None;
+                        s.dirty_island = true;
+                        s.running_apps.clone()
+                    })
+                    .unwrap_or_default();
+                wpn_activate::activate_notification(app, title, activation, running_apps);
                 self.set_expanded(false, false);
             }
             HitAction::DismissNotification(id) => {
@@ -2091,9 +2346,11 @@ impl IslandInner {
                     .state
                     .lock()
                     .ok()
-                    .and_then(|s| s.clipboard.get(idx).cloned());
+                    .and_then(|mut s| s.promote_clipboard_item(idx));
                 if let Some(it) = item {
                     let _ = crate::services::clipboard::copy_clipboard_item(&it);
+                    self.clip_offset = 0;
+                    self.local_dirty = true;
                     notifications::push_toast(
                         &self.state,
                         "Copied",
@@ -2114,14 +2371,51 @@ impl IslandInner {
             HitAction::ClearClipboard => {
                 self.clip_offset = 0;
                 if let Ok(mut s) = self.state.lock() {
-                    s.clipboard.retain(|c| c.pinned);
+                    let filter = self.clip_filter;
+                    match filter {
+                        ClipboardFilter::All => s.clipboard.retain(|c| c.pinned),
+                        _ => s.clipboard.retain(|c| c.pinned || !filter.matches(c)),
+                    }
                     s.dirty_island = true;
                 }
+                self.local_dirty = true;
             }
             HitAction::ClipPage(delta) => {
-                let total = self.state.lock().map(|s| s.clipboard.len()).unwrap_or(0);
-                let max_off = total.saturating_sub(4);
+                let (total, view_mode) = self
+                    .state
+                    .lock()
+                    .map(|s| {
+                        let n = s
+                            .clipboard
+                            .iter()
+                            .filter(|c| self.clip_filter.matches(c))
+                            .count();
+                        (n, s.config.clipboard_view_mode)
+                    })
+                    .unwrap_or((0, ClipboardViewMode::Cards));
+                let per_page = match view_mode {
+                    ClipboardViewMode::Cards => 3usize,
+                    ClipboardViewMode::Compact => 6usize,
+                };
+                let max_off = total.saturating_sub(per_page);
                 self.clip_offset = (self.clip_offset as i32 + delta).clamp(0, max_off as i32) as usize;
+                self.local_dirty = true;
+            }
+            HitAction::SetClipboardFilter(f) => {
+                if self.clip_filter != f {
+                    self.clip_filter = f;
+                    self.clip_offset = 0;
+                    self.local_dirty = true;
+                }
+            }
+            HitAction::ToggleClipboardViewMode => {
+                self.clip_offset = 0;
+                if let Ok(mut s) = self.state.lock() {
+                    s.config.clipboard_view_mode = s.config.clipboard_view_mode.toggle();
+                    let _ = s.config.save();
+                    s.dirty_island = true;
+                }
+                self.local_dirty = true;
             }
             HitAction::TimerSetMode(mode) => {
                 if let Ok(mut s) = self.state.lock() {
@@ -2387,6 +2681,38 @@ unsafe extern "system" fn island_wnd_proc(
         let cell = &*ptr;
         if let Ok(mut inner) = cell.try_borrow_mut() {
             match msg {
+                WM_NCHITTEST => {
+                    if !inner.expanded && inner.openness.value < STEALTH_SWITCH_OPENNESS {
+                        let force_stealth = inner
+                            .state
+                            .lock()
+                            .ok()
+                            .is_some_and(|s| {
+                                is_force_stealth(
+                                    &s.config,
+                                    s.fullscreen_detected,
+                                    s.maximized_detected,
+                                )
+                            });
+                        if force_stealth {
+                            return LRESULT(HTTRANSPARENT as isize);
+                        }
+                    }
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let lx = sx as f32 - inner.win_x as f32;
+                    let ly = sy as f32 - inner.win_y as f32;
+                    let in_body = lx >= inner.body_local_x - 2.0
+                        && lx <= inner.body_local_x + inner.body_local_w + 2.0
+                        && ly >= inner.body_local_y - 2.0
+                        && ly <= inner.body_local_y + inner.body_local_h + 2.0;
+                    let in_orbit = inner.openness.value > 0.15
+                        && inner.hit_regions.iter().any(|r| r.contains(lx, ly));
+                    if in_body || in_orbit {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
                 WM_MOUSEMOVE => {
                     let x = (lparam.0 & 0xFFFF) as i16 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -2433,6 +2759,21 @@ unsafe extern "system" fn island_wnd_proc(
                     return LRESULT(0);
                 }
                 WM_APP_FG_SWITCH => {
+                    let (is_fs, is_max) = crate::win32::dpi::detect_foreground_state();
+                    let mut fg_changed = false;
+                    if let Ok(mut s) = inner.state.lock() {
+                        if s.fullscreen_detected != is_fs || s.maximized_detected != is_max {
+                            s.fullscreen_detected = is_fs;
+                            s.maximized_detected = is_max;
+                            s.dirty_island = true;
+                            s.dirty_taskbar = true;
+                            s.dirty_overlay = true;
+                            fg_changed = true;
+                        }
+                    }
+                    if fg_changed {
+                        inner.local_dirty = true;
+                    }
                     inner.fg_watch_until = Some(Instant::now() + Duration::from_millis(600));
                     inner.needs_topmost_reassert = true;
                     inner.reassert_topmost("fg_hook");
@@ -2469,8 +2810,9 @@ unsafe extern "system" fn island_wnd_proc(
 // ============================================================================
 
 #[inline]
-pub(super) fn launch_app_by_name(app_name: &str) {
+pub(crate) fn launch_app_by_name(app_name: &str) {
     let needle = app_name.trim().to_ascii_lowercase();
+    let app_key = canonical_app_key(app_name);
     if needle.is_empty() {
         return;
     }
@@ -2496,7 +2838,7 @@ pub(super) fn launch_app_by_name(app_name: &str) {
         );
     }
 
-    fn find_shortcut(dir: &std::path::Path, needle: &str, depth: usize) -> Option<String> {
+    fn find_shortcut(dir: &std::path::Path, needle: &str, app_key: &str, depth: usize) -> Option<String> {
         if depth > 4 {
             return None;
         }
@@ -2504,7 +2846,7 @@ pub(super) fn launch_app_by_name(app_name: &str) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                if let Some(hit) = find_shortcut(&path, needle, depth + 1) {
+                if let Some(hit) = find_shortcut(&path, needle, app_key, depth + 1) {
                     return Some(hit);
                 }
             } else {
@@ -2513,7 +2855,11 @@ pub(super) fn launch_app_by_name(app_name: &str) {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if !stem.is_empty() && (stem.contains(needle) || needle.contains(&stem)) {
+                if !stem.is_empty()
+                    && (stem.contains(needle)
+                        || needle.contains(&stem)
+                        || (!app_key.is_empty() && canonical_app_key(&stem) == app_key))
+                {
                     return Some(path.to_string_lossy().into_owned());
                 }
             }
@@ -2522,7 +2868,7 @@ pub(super) fn launch_app_by_name(app_name: &str) {
     }
 
     for root in roots {
-        if let Some(path) = find_shortcut(&root, &needle, 0) {
+        if let Some(path) = find_shortcut(&root, &needle, &app_key, 0) {
             crate::win32::taskbar_ctrl::launch_exe(&path);
             return;
         }
@@ -2706,4 +3052,30 @@ pub(super) fn parse_hex_rgba(hex: &str) -> Option<Rgba> {
     let g = u8::from_str_radix(&s[2..4], 16).ok()?;
     let b = u8::from_str_radix(&s[4..6], 16).ok()?;
     Some(Rgba::from_rgb_u8(r, g, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_fullscreen_stealth_policy_blocks_collapsed_states_only() {
+        let mut cfg = AppConfig::default();
+        cfg.taskbar_position = TaskbarPosition::Top;
+        cfg.taskbar_enabled = true;
+        cfg.hide_in_fullscreen_attached = true;
+        cfg.hidden_until_hover = false;
+
+        // Maximized/fullscreen when collapsed forces stealth even if live pills exist
+        assert!(is_force_stealth(&cfg, false, true));
+        assert!(should_stealth_collapse(&cfg, false, true, false, true));
+        // Once opened via hover, expanded card renders normally
+        assert!(!should_stealth_collapse(&cfg, false, true, true, true));
+
+        // Detached taskbar uses hide_in_fullscreen
+        cfg.taskbar_position = TaskbarPosition::Bottom;
+        cfg.hide_in_fullscreen = true;
+        assert!(is_force_stealth(&cfg, true, false));
+        assert!(should_stealth_collapse(&cfg, true, false, false, false));
+    }
 }

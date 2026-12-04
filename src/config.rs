@@ -115,9 +115,50 @@ impl MotionMode {
     /// Target animation tick interval in milliseconds when active.
     pub fn frame_interval_ms(self) -> u32 {
         match self {
-            MotionMode::Fluid => 15,        // ~60+ fps with 1ms timer resolution
-            MotionMode::Balanced => 24,     // ~42 fps
-            MotionMode::BatterySaver => 45, // ~22 fps
+            MotionMode::Fluid => 4,        // up to 240 fps
+            MotionMode::Balanced => 8,     // up to 120 fps
+            MotionMode::BatterySaver => 33, // 30 fps
+        }
+    }
+
+    /// Target FPS for active animations given the current monitor refresh rate (Hz).
+    /// - BatterySaver: 30 fps
+    /// - Balanced: 60 fps (<120Hz) or 120 fps (>=120Hz)
+    /// - Fluid: 60 fps (<100Hz), 120 fps (100..179Hz), or 240 fps (>=180Hz)
+    pub fn target_fps(self, monitor_hz: u32) -> u32 {
+        match self {
+            MotionMode::BatterySaver => 30,
+            MotionMode::Balanced => {
+                if monitor_hz >= 120 {
+                    120
+                } else {
+                    60
+                }
+            }
+            MotionMode::Fluid => {
+                if monitor_hz >= 180 {
+                    240
+                } else if monitor_hz >= 100 {
+                    120
+                } else {
+                    60
+                }
+            }
+        }
+    }
+
+    /// High-resolution wait interval in microseconds while animating.
+    pub fn active_interval_us(self, monitor_hz: u32) -> u32 {
+        let fps = self.target_fps(monitor_hz).max(30);
+        (1_000_000 / fps).max(3_500)
+    }
+
+    /// Low-overhead polling interval in microseconds when settled/idle (hover detection).
+    pub fn idle_interval_us(self) -> u32 {
+        match self {
+            MotionMode::BatterySaver => 33_333, // 30 Hz
+            MotionMode::Balanced => 16_667,     // 60 Hz
+            MotionMode::Fluid => 12_500,        // 80 Hz hover responsiveness at idle
         }
     }
 }
@@ -135,6 +176,88 @@ impl VisualizerStyle {
         match self {
             VisualizerStyle::Pixels => "Pixels",
             VisualizerStyle::Bars => "Bars",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MusicBackgroundStyle {
+    AlbumColours,
+    Plain,
+}
+
+impl MusicBackgroundStyle {
+    pub const ALL: &'static [MusicBackgroundStyle] = &[
+        MusicBackgroundStyle::AlbumColours,
+        MusicBackgroundStyle::Plain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MusicBackgroundStyle::AlbumColours => "Album colours",
+            MusicBackgroundStyle::Plain => "Plain",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MusicProgressStyle {
+    YouTube,
+    Wave,
+    Pixels,
+    Comet,
+    SongShape,
+    Simple,
+    Hearts,
+}
+
+impl MusicProgressStyle {
+    pub const ALL: &'static [MusicProgressStyle] = &[
+        MusicProgressStyle::YouTube,
+        MusicProgressStyle::Wave,
+        MusicProgressStyle::Pixels,
+        MusicProgressStyle::Comet,
+        MusicProgressStyle::SongShape,
+        MusicProgressStyle::Simple,
+        MusicProgressStyle::Hearts,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MusicProgressStyle::YouTube => "YouTube",
+            MusicProgressStyle::Wave => "Wave",
+            MusicProgressStyle::Pixels => "Pixels",
+            MusicProgressStyle::Comet => "Comet",
+            MusicProgressStyle::SongShape => "Song shape",
+            MusicProgressStyle::Simple => "Simple",
+            MusicProgressStyle::Hearts => "Hearts",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardViewMode {
+    Cards,
+    Compact,
+}
+
+impl ClipboardViewMode {
+    pub const ALL: &'static [ClipboardViewMode] = &[
+        ClipboardViewMode::Cards,
+        ClipboardViewMode::Compact,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipboardViewMode::Cards => "Cards",
+            ClipboardViewMode::Compact => "Compact list",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            ClipboardViewMode::Cards => ClipboardViewMode::Compact,
+            ClipboardViewMode::Compact => ClipboardViewMode::Cards,
         }
     }
 }
@@ -337,6 +460,7 @@ pub struct AppConfig {
     pub run_at_startup: bool,
     pub settings_theme: SettingsTheme,
     pub lyrics_enabled: bool,
+    pub show_song_title_closed: bool,
 
     // --- Appearance ---
     pub shape: IslandShape,
@@ -347,6 +471,8 @@ pub struct AppConfig {
     pub open_size_percent: u32,
     pub motion_mode: MotionMode,
     pub visualizer_style: VisualizerStyle,
+    pub music_background: MusicBackgroundStyle,
+    pub music_progress_style: MusicProgressStyle,
     pub font_family: FontChoice,
     pub corner_percent: u32,
     pub surface: SurfaceStyle,
@@ -357,6 +483,7 @@ pub struct AppConfig {
     pub hidden_until_hover: bool,
     pub orbit_buttons: bool,
     pub open_delay_ms: u32,
+    pub hover_close_delay_ms: u32,
     pub tab_scroll_delay_ms: u32,
     pub reverse_scroll: bool,
     pub animation_speed: AnimationSpeed,
@@ -396,6 +523,7 @@ pub struct AppConfig {
     pub send_to_phone_port: u16,
     pub clipboard_history_enabled: bool,
     pub clipboard_max_items: usize,
+    pub clipboard_view_mode: ClipboardViewMode,
     pub downloads_watch_enabled: bool,
     pub keep_awake_enabled: bool,
 
@@ -431,6 +559,7 @@ impl Default for AppConfig {
             run_at_startup: true,
             settings_theme: SettingsTheme::System,
             lyrics_enabled: false,
+            show_song_title_closed: true,
 
             // Appearance
             shape: IslandShape::Island,
@@ -441,6 +570,8 @@ impl Default for AppConfig {
             open_size_percent: 100,
             motion_mode: MotionMode::Fluid,
             visualizer_style: VisualizerStyle::Bars,
+            music_background: MusicBackgroundStyle::AlbumColours,
+            music_progress_style: MusicProgressStyle::YouTube,
             font_family: FontChoice::SegoeUI,
             corner_percent: 100,
             surface: SurfaceStyle::Glass,
@@ -451,6 +582,7 @@ impl Default for AppConfig {
             hidden_until_hover: true,
             orbit_buttons: true,
             open_delay_ms: 180,
+            hover_close_delay_ms: 180,
             tab_scroll_delay_ms: 80,
             reverse_scroll: false,
             animation_speed: AnimationSpeed::Quick,
@@ -490,6 +622,7 @@ impl Default for AppConfig {
             send_to_phone_port: 47829,
             clipboard_history_enabled: true,
             clipboard_max_items: 100,
+            clipboard_view_mode: ClipboardViewMode::Cards,
             downloads_watch_enabled: true,
             keep_awake_enabled: false,
 
@@ -526,6 +659,7 @@ impl AppConfig {
         self.open_size_percent = self.open_size_percent.clamp(80, 200);
         self.corner_percent = self.corner_percent.clamp(0, 100);
         self.open_delay_ms = self.open_delay_ms.clamp(0, 600);
+        self.hover_close_delay_ms = self.hover_close_delay_ms.clamp(80, 1000);
         self.tab_scroll_delay_ms = self.tab_scroll_delay_ms.clamp(50, 180);
         self.taskbar_horizontal_height = self.taskbar_horizontal_height.clamp(35, 100);
         self.taskbar_vertical_width = self.taskbar_vertical_width.clamp(36, 100);
@@ -544,12 +678,12 @@ impl AppConfig {
 
     /// Return `true` if notifications from `app` are excluded by the user.
     pub fn is_notification_app_excluded(&self, app: &str) -> bool {
-        let needle = app.trim().to_ascii_lowercase();
+        let needle = canonical_app_key(app);
         if needle.is_empty() {
             return false;
         }
         self.excluded_notification_apps.iter().any(|entry| {
-            let e = entry.trim().to_ascii_lowercase();
+            let e = canonical_app_key(entry);
             !e.is_empty() && (needle == e || needle.contains(&e) || e.contains(&needle))
         })
     }
@@ -629,5 +763,84 @@ impl AppConfig {
                 .map_err(|e| format!("Failed to replace config file: {e}"))?;
         }
         Ok(())
+    }
+}
+
+/// Normalize well-known app names, exe stems, and AUMID fragments to a canonical lowercase key
+/// so exclusions, icon lookups, and window activation match across variants (e.g. `ms-teams` <-> `microsoft teams`).
+pub(crate) fn canonical_app_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return lower;
+    }
+    if lower.contains("ms-teams")
+        || lower.contains("msteams")
+        || lower == "teams"
+        || lower.contains("microsoft teams")
+    {
+        return "microsoft teams".to_string();
+    }
+    if lower.contains("telegram") {
+        return "telegram".to_string();
+    }
+    if lower.contains("outlook")
+        || lower == "olk"
+        || lower.starts_with("olk.")
+        || lower.contains("microsoft.outlookforwindows")
+        || lower.contains("office.outlook")
+    {
+        return "outlook".to_string();
+    }
+    if lower.contains("viber") {
+        return "viber".to_string();
+    }
+    if lower.contains("steam") {
+        return "steam".to_string();
+    }
+    if lower.contains("whatsapp") {
+        return "whatsapp".to_string();
+    }
+    if lower.contains("discord") {
+        return "discord".to_string();
+    }
+    if lower.contains("slack") {
+        return "slack".to_string();
+    }
+    lower
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_mode_cadence_tiers() {
+        assert_eq!(MotionMode::BatterySaver.target_fps(280), 30);
+        assert_eq!(MotionMode::Balanced.target_fps(60), 60);
+        assert_eq!(MotionMode::Balanced.target_fps(280), 120);
+        assert_eq!(MotionMode::Fluid.target_fps(60), 60);
+        assert_eq!(MotionMode::Fluid.target_fps(120), 120);
+        assert_eq!(MotionMode::Fluid.target_fps(280), 240);
+        assert!(MotionMode::Fluid.active_interval_us(280) <= 4_200);
+        assert!(MotionMode::Balanced.active_interval_us(280) <= 8_400);
+        assert!(MotionMode::BatterySaver.active_interval_us(280) >= 33_000);
+    }
+
+    #[test]
+    fn canonical_app_exclusion_aliases() {
+        let mut cfg = AppConfig::default();
+        cfg.excluded_notification_apps.push("Microsoft Teams".to_string());
+        assert!(cfg.is_notification_app_excluded("ms-teams"));
+        assert!(cfg.is_notification_app_excluded("MSTeams_8wekyb3d8bbwe!MSTeams"));
+        assert!(!cfg.is_notification_app_excluded("Viber"));
+        cfg.excluded_notification_apps.push("Viber".to_string());
+        assert!(cfg.is_notification_app_excluded("Viber"));
+        assert_eq!(canonical_app_key("Outlook (new)"), "outlook");
+        assert_eq!(canonical_app_key("olk.exe"), "outlook");
+        assert_eq!(
+            canonical_app_key("Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"),
+            "outlook"
+        );
+        assert_eq!(canonical_app_key("Microsoft.Office.OUTLOOK.EXE.15"), "outlook");
     }
 }

@@ -37,8 +37,8 @@ const BI_BITFIELDS: u32 = 3;
 const MAX_CLIPBOARD_CHARS: usize = 65_536;
 const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-const THUMB_MAX_W: u32 = 96;
-const THUMB_MAX_H: u32 = 64;
+const THUMB_MAX_W: u32 = 240;
+const THUMB_MAX_H: u32 = 150;
 
 /// Sequence number recorded right after NotchMonard itself writes to the clipboard.
 static LAST_SELF_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -708,10 +708,66 @@ pub fn set_clipboard_image_png(png_bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy a `ClipboardItem` (image PNG or text) back onto the Windows clipboard.
+/// Write newline-separated paths onto the Windows clipboard as `CF_HDROP` (`DROPFILES` UTF-16).
+pub fn set_clipboard_file_list(paths_text: &str) -> Result<(), String> {
+    let paths: Vec<&str> = paths_text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return Err("Empty file list".to_string());
+    }
+    let mut wide_payload: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_payload.extend(p.encode_utf16());
+        wide_payload.push(0);
+    }
+    wide_payload.push(0); // double-null terminator
+
+    let header_bytes = 20usize; // sizeof(DROPFILES): pFiles(4) + pt(8) + fNC(4) + fWide(4)
+    let total_bytes = header_bytes + wide_payload.len() * std::mem::size_of::<u16>();
+
+    let _guard = ClipboardGuard::open()?;
+    unsafe {
+        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes)
+            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let dst = GlobalLock(hmem) as *mut u8;
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("GlobalLock failed".to_string());
+        }
+
+        std::ptr::write_bytes(dst, 0, header_bytes);
+        std::ptr::copy_nonoverlapping(20u32.to_le_bytes().as_ptr(), dst, 4); // pFiles = 20
+        std::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), dst.add(16), 4); // fWide = TRUE
+        std::ptr::copy_nonoverlapping(
+            wide_payload.as_ptr() as *const u8,
+            dst.add(header_bytes),
+            wide_payload.len() * std::mem::size_of::<u16>(),
+        );
+        let _ = GlobalUnlock(hmem);
+
+        if let Err(e) = SetClipboardData(CF_HDROP_U32, HANDLE(hmem.0)) {
+            let _ = GlobalFree(hmem);
+            return Err(format!("SetClipboardData(CF_HDROP) failed: {e}"));
+        }
+
+        let new_seq = GetClipboardSequenceNumber();
+        LAST_SELF_SEQ.store(new_seq, Ordering::Relaxed);
+    }
+
+    Ok(())
+}
+
+/// Copy a `ClipboardItem` (image PNG, file list `CF_HDROP`, or text) back onto the Windows clipboard.
 pub fn copy_clipboard_item(item: &ClipboardItem) -> Result<(), String> {
     if let Some(ref png) = item.image_png {
         set_clipboard_image_png(png)
+    } else if item.is_file_list {
+        set_clipboard_file_list(&item.text).or_else(|_| set_clipboard_text(&item.text))
     } else {
         set_clipboard_text(&item.text)
     }

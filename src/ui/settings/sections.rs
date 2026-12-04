@@ -1,6 +1,7 @@
 use crate::config::{
-    AnimationSpeed, FontChoice, IslandAlignment, IslandShape, MotionMode, PetKind, RestingMode,
-    SettingsTheme, SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
+    AnimationSpeed, ClipboardViewMode, FontChoice, IslandAlignment, IslandShape, MotionMode,
+    MusicBackgroundStyle, MusicProgressStyle, PetKind, RestingMode, SettingsTheme, SurfaceStyle,
+    TaskbarLayout, TaskbarPosition, VisualizerStyle,
 };
 use crate::services::ai_agents;
 use crate::theme::{Rgba, SurfacePalette};
@@ -163,7 +164,11 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .iter()
         .map(|&m| (m.label(), cfg.motion_mode == m, None, Action::SetMotion(m)))
         .collect();
-    b.segmented_row("Motion", "Target refresh cadence while animating", &motions);
+    b.segmented_row(
+        "Motion",
+        "Target refresh cadence while animating (Fluid 120/240fps · Balanced 60/120fps · Saver 30fps)",
+        &motions,
+    );
 
     let vis: Vec<_> = VisualizerStyle::ALL
         .iter()
@@ -196,6 +201,42 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         "Settings theme",
         "Match Windows system theme or force Dark / Light",
         &settings_themes,
+    );
+
+    b.spacer(8.0);
+    b.group_title("MUSIC CARD");
+    let music_bgs: Vec<_> = MusicBackgroundStyle::ALL
+        .iter()
+        .map(|&bg| {
+            (
+                bg.label(),
+                cfg.music_background == bg,
+                None,
+                Action::SetMusicBackground(bg),
+            )
+        })
+        .collect();
+    b.segmented_row(
+        "Background",
+        "Behind the music card: album cover's colours in soft streaks, or plain dark surface",
+        &music_bgs,
+    );
+
+    let progress_styles: Vec<_> = MusicProgressStyle::ALL
+        .iter()
+        .map(|&ps| {
+            (
+                ps.label(),
+                cfg.music_progress_style == ps,
+                None,
+                Action::SetMusicProgressStyle(ps),
+            )
+        })
+        .collect();
+    b.segmented_row(
+        "Progress bar",
+        "YouTube red bar; Wave ripples when playing; Pixels shimmer; Comet sheds sparks; Song shape bars; Simple line; Hearts fill",
+        &progress_styles,
     );
 }
 
@@ -236,6 +277,13 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         &format!("{} ms", cfg.open_delay_ms),
         SliderId::OpenDelayMs,
     );
+    b.slider_row(
+        "Close delay",
+        "Grace delay after pointer leaves the Notch before collapsing (80–600 ms)",
+        ((cfg.hover_close_delay_ms as f32 - 80.0) / 520.0).clamp(0.0, 1.0),
+        &format!("{} ms", cfg.hover_close_delay_ms),
+        SliderId::HoverCloseDelayMs,
+    );
     b.switch_row(
         "Reverse scrolling on island",
         "Invert mouse wheel tab cycling direction over the island",
@@ -271,6 +319,12 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
 
     b.spacer(8.0);
     b.group_title("NOW PLAYING & LYRICS");
+    b.switch_row(
+        "Show the song title in the closed island",
+        "While music plays (non-fullscreen), show song title and artist between cover and bars",
+        cfg.show_song_title_closed,
+        BoolField::ShowSongTitleClosed,
+    );
     b.switch_row(
         "Live Lyrics (LRCLIB)",
         "Look up synced lyrics from lrclib.net when a song is playing (no requests when off)",
@@ -503,9 +557,25 @@ pub(super) fn build_panels(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     );
     b.switch_row(
         "Clipboard History",
-        "Track recent copied text, hex colors, and pinned snippets",
+        "Track recent copied text, images, files, and #HEX color swatches",
         cfg.clipboard_history_enabled,
         BoolField::ClipboardHistoryEnabled,
+    );
+    let clip_views: Vec<_> = ClipboardViewMode::ALL
+        .iter()
+        .map(|&vm| {
+            (
+                vm.label(),
+                cfg.clipboard_view_mode == vm,
+                None,
+                Action::SetClipboardViewMode(vm),
+            )
+        })
+        .collect();
+    b.segmented_row(
+        "Clipboard view",
+        "Large preview cards with type headers or a compact 2-column grid (also switchable from the Clipboard tab)",
+        &clip_views,
     );
     b.switch_row(
         "Downloads watcher",

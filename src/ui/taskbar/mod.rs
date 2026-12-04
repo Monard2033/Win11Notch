@@ -299,6 +299,15 @@ impl TaskbarWindow {
         self.inner.borrow_mut().pending_start_menu_anchor.take()
     }
 
+    /// Return `true` while taskbar dragging or preview fade animation is actively running.
+    pub fn is_animating(&self) -> bool {
+        if let Ok(inner) = self.inner.try_borrow() {
+            return inner.drag.is_some()
+                || (inner.preview_hwnd.is_some() && inner.preview_t < 1.0);
+        }
+        false
+    }
+
     pub fn tick(&mut self) {
         // 1. Consume background-polled running windows without blocking the UI thread
         let polled_update = {

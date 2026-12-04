@@ -211,6 +211,7 @@ pub struct ClipboardItem {
     pub text: String,
     pub preview: String,
     pub timestamp: String,
+    pub updated_epoch_sec: i64,
     pub pinned: bool,
     pub color_hex: Option<String>,
     pub is_file_list: bool,
@@ -251,6 +252,14 @@ pub enum NoticeKind {
     Power,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NotificationActivation {
+    pub aumid: Option<String>,
+    pub launch_args: Option<String>,
+    pub activation_type: Option<String>,
+    pub activator_clsid: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NotificationItem {
     pub id: u64,
@@ -260,6 +269,7 @@ pub struct NotificationItem {
     pub timestamp: String,
     pub kind: NoticeKind,
     pub accent_color: Option<Rgba>,
+    pub activation: Option<NotificationActivation>,
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +280,7 @@ pub struct ActiveNotice {
     pub kind: NoticeKind,
     pub accent_color: Option<Rgba>,
     pub app_name: Option<String>,
+    pub activation: Option<NotificationActivation>,
     pub expires_at: Instant,
 }
 
@@ -641,6 +652,7 @@ impl SharedState {
             active_notice: None,
             seen_notification_apps: vec![
                 "Telegram".to_string(),
+                "Viber".to_string(),
                 "Discord".to_string(),
                 "WhatsApp".to_string(),
                 "Brave".to_string(),
@@ -729,6 +741,7 @@ impl SharedState {
             kind,
             accent_color,
             app_name: None,
+            activation: None,
             expires_at: Instant::now() + Duration::from_secs(duration_secs),
         });
         self.dirty_island = true;
@@ -753,6 +766,19 @@ impl SharedState {
         body: impl Into<String>,
         kind: NoticeKind,
         accent_color: Option<Rgba>,
+    ) {
+        self.push_notification_with_activation(app, title, body, kind, accent_color, None);
+    }
+
+    /// Record a notification with optional accent color and Windows toast activation metadata.
+    pub fn push_notification_with_activation(
+        &mut self,
+        app: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        kind: NoticeKind,
+        accent_color: Option<Rgba>,
+        activation: Option<NotificationActivation>,
     ) {
         let app_str = app.into();
         let trimmed_app = app_str.trim();
@@ -788,6 +814,7 @@ impl SharedState {
                 timestamp,
                 kind,
                 accent_color,
+                activation: activation.clone(),
             },
         );
         if self.notifications.len() > 60 {
@@ -803,6 +830,7 @@ impl SharedState {
             self.push_notice_with_color(title_str, sub, None, kind, accent_color);
             if let Some(ref mut notice) = self.active_notice {
                 notice.app_name = Some(app_str);
+                notice.activation = activation;
             }
         }
         self.dirty_island = true;
@@ -826,12 +854,19 @@ impl SharedState {
         if trimmed.is_empty() {
             return;
         }
+        let now_epoch = chrono::Utc::now().timestamp();
+        let now_label = Local::now().format("%H:%M").to_string();
         if let Some(existing_idx) = self
             .clipboard
             .iter()
             .position(|c| c.image_png.is_none() && c.text == text)
         {
+            if let Some(existing) = self.clipboard.get_mut(existing_idx) {
+                existing.updated_epoch_sec = now_epoch;
+                existing.timestamp = now_label;
+            }
             if existing_idx == 0 {
+                self.dirty_island = true;
                 return;
             }
             let item = self.clipboard.remove(existing_idx);
@@ -850,7 +885,6 @@ impl SharedState {
 
         let color_hex = detect_hex_color(trimmed);
         let id = self.next_uid();
-        let timestamp = Local::now().format("%H:%M").to_string();
 
         self.clipboard.insert(
             0,
@@ -858,7 +892,8 @@ impl SharedState {
                 id,
                 text,
                 preview,
-                timestamp,
+                timestamp: now_label,
+                updated_epoch_sec: now_epoch,
                 pinned: false,
                 color_hex,
                 is_file_list,
@@ -882,12 +917,19 @@ impl SharedState {
         if dims.0 == 0 || dims.1 == 0 || png_bytes.is_empty() {
             return;
         }
+        let now_epoch = chrono::Utc::now().timestamp();
+        let now_label = Local::now().format("%H:%M").to_string();
         if let Some(existing_idx) = self
             .clipboard
             .iter()
             .position(|c| c.image_png.as_deref() == Some(png_bytes.as_slice()))
         {
+            if let Some(existing) = self.clipboard.get_mut(existing_idx) {
+                existing.updated_epoch_sec = now_epoch;
+                existing.timestamp = now_label;
+            }
             if existing_idx == 0 {
+                self.dirty_island = true;
                 return;
             }
             let item = self.clipboard.remove(existing_idx);
@@ -897,7 +939,6 @@ impl SharedState {
         }
 
         let id = self.next_uid();
-        let timestamp = Local::now().format("%H:%M").to_string();
         let preview = format!("Image · {}×{}", dims.0, dims.1);
 
         self.clipboard.insert(
@@ -906,7 +947,8 @@ impl SharedState {
                 id,
                 text: String::new(),
                 preview,
-                timestamp,
+                timestamp: now_label,
+                updated_epoch_sec: now_epoch,
                 pinned: false,
                 color_hex: None,
                 is_file_list: false,
@@ -918,6 +960,28 @@ impl SharedState {
 
         self.trim_clipboard();
         self.dirty_island = true;
+    }
+
+    /// Promote the clipboard item at `idx` to index 0 (active / latest ready for paste)
+    /// and refresh its timestamp. Returns the promoted clone if `idx` is valid.
+    pub fn promote_clipboard_item(&mut self, idx: usize) -> Option<ClipboardItem> {
+        if idx >= self.clipboard.len() {
+            return None;
+        }
+        let mut item = if idx == 0 {
+            self.clipboard[0].clone()
+        } else {
+            self.clipboard.remove(idx)
+        };
+        item.updated_epoch_sec = chrono::Utc::now().timestamp();
+        item.timestamp = Local::now().format("%H:%M").to_string();
+        if idx == 0 {
+            self.clipboard[0] = item.clone();
+        } else {
+            self.clipboard.insert(0, item.clone());
+        }
+        self.dirty_island = true;
+        Some(item)
     }
 
     fn trim_clipboard(&mut self) {

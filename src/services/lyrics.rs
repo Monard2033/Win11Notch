@@ -11,11 +11,15 @@ use crate::state::{AppState, LyricsState};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
-const USER_AGENT: &str = "Win11Notch/0.1.5 (https://github.com/Monard2033/Win11Notch)";
+const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
+const USER_AGENT: &str = "Win11Notch/0.3.6 (https://github.com/Monard2033/Win11Notch)";
+/// Slight lookahead (80 ms) so each lyric line renders just before the vocal hits.
+pub const LYRIC_LEAD_SEC: f64 = 0.08;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LrclibResponse {
+    duration: Option<f64>,
     instrumental: Option<bool>,
     plain_lyrics: Option<String>,
     synced_lyrics: Option<String>,
@@ -54,10 +58,7 @@ fn run_loop(state: AppState) {
                 }
                 last_queried_key.clear();
                 None
-            } else if !s.media.has_session
-                || s.media.title.trim().is_empty()
-                || s.media.artist.trim().is_empty()
-            {
+            } else if !s.media.has_session || s.media.title.trim().is_empty() {
                 if !s.media.lyrics.current_track_key.is_empty()
                     || !s.media.lyrics.current_line.is_empty()
                     || s.media.lyrics.loading
@@ -159,7 +160,7 @@ fn run_loop(state: AppState) {
             }
         }
 
-        if sleep_interruptible(&state, Duration::from_millis(200)) {
+        if sleep_interruptible(&state, Duration::from_millis(60)) {
             break;
         }
     }
@@ -171,12 +172,155 @@ fn fetch_lrclib_lyrics(
     album: &str,
     duration_sec: f64,
 ) -> Option<LrclibResponse> {
-    if !album.is_empty() || duration_sec > 1.0 {
-        if let Some(resp) = query_lrclib(title, artist, Some(album), Some(duration_sec)) {
+    let candidates = build_search_candidates(title, artist);
+    for (cand_title, cand_artist) in &candidates {
+        if !cand_artist.is_empty() {
+            if !album.is_empty() || duration_sec > 1.0 {
+                if let Some(resp) =
+                    query_lrclib(cand_title, cand_artist, Some(album), Some(duration_sec))
+                {
+                    return Some(resp);
+                }
+            }
+            if let Some(resp) = query_lrclib(cand_title, cand_artist, None, None) {
+                return Some(resp);
+            }
+        }
+    }
+
+    for (cand_title, cand_artist) in &candidates {
+        let query = if cand_artist.is_empty() {
+            cand_title.clone()
+        } else {
+            format!("{cand_artist} {cand_title}")
+        };
+        if let Some(resp) = query_lrclib_search(&query, duration_sec) {
             return Some(resp);
         }
     }
-    query_lrclib(title, artist, None, None)
+    None
+}
+
+fn build_search_candidates(raw_title: &str, raw_artist: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let clean_title = strip_video_noise(raw_title);
+    let clean_artist = strip_video_noise(raw_artist);
+
+    // If YouTube/browser title is "Artist - 'Track'", try split (Track, Artist) first!
+    for sep in [" — ", " – ", " - "] {
+        if let Some((left, right)) = clean_title.split_once(sep) {
+            let parsed_artist = strip_quotes(left.trim());
+            let parsed_track = strip_quotes(right.trim());
+            if !parsed_artist.is_empty() && !parsed_track.is_empty() {
+                out.push((parsed_track, parsed_artist));
+                break;
+            }
+        }
+    }
+
+    let t = strip_quotes(&clean_title);
+    let a = strip_quotes(&clean_artist);
+    if !t.is_empty() {
+        let pair = (t, a);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+fn strip_quotes(s: &str) -> String {
+    let t = s.trim();
+    let stripped = t
+        .strip_prefix('\'')
+        .and_then(|x| x.strip_suffix('\''))
+        .or_else(|| t.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
+        .unwrap_or(t);
+    stripped.trim().to_string()
+}
+
+fn strip_video_noise(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        loop {
+            let mut removed = false;
+            if let Some(start) = s.rfind(open) {
+                if let Some(end_rel) = s[start..].find(close) {
+                    let inside = s[start + 1..start + end_rel].to_ascii_lowercase();
+                    if inside.contains("official")
+                        || inside.contains("video")
+                        || inside.contains("audio")
+                        || inside.contains("lyric")
+                        || inside.contains("visualizer")
+                        || inside.contains("music")
+                        || inside.contains("hd")
+                        || inside.contains("4k")
+                        || inside.contains("remaster")
+                        || inside.contains("explicit")
+                    {
+                        s.replace_range(start..start + end_rel + 1, " ");
+                        removed = true;
+                    }
+                }
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
+    if let Some((head, _)) = s.split_once(" | ") {
+        s = head.to_string();
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn query_lrclib_search(query: &str, duration_sec: f64) -> Option<LrclibResponse> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new("curl.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("-sS")
+        .arg("--max-time")
+        .arg("8")
+        .arg("--get")
+        .arg("-A")
+        .arg(USER_AGENT)
+        .arg("--data-urlencode")
+        .arg(format!("q={query}"))
+        .arg(LRCLIB_SEARCH_URL);
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+
+    let list: Vec<LrclibResponse> = serde_json::from_slice(&output.stdout).ok()?;
+    list.into_iter()
+        .filter(|r| {
+            r.synced_lyrics.is_some() || r.plain_lyrics.is_some() || r.instrumental.unwrap_or(false)
+        })
+        .max_by_key(|r| {
+            let mut score: i32 = 0;
+            if r.synced_lyrics.is_some() {
+                score += 1000;
+            } else if r.plain_lyrics.is_some() {
+                score += 200;
+            }
+            if duration_sec > 1.0 {
+                if let Some(d) = r.duration {
+                    let diff = (d - duration_sec).abs();
+                    if diff <= 4.0 {
+                        score += 500;
+                    } else if diff <= 15.0 {
+                        score += 250;
+                    } else if diff >= 45.0 {
+                        score -= 400;
+                    }
+                }
+            }
+            score
+        })
 }
 
 fn query_lrclib(
@@ -281,7 +425,7 @@ fn compute_current_line(
     position_sec: f64,
 ) -> String {
     if !lines.is_empty() {
-        let target = position_sec + 0.15;
+        let target = position_sec + LYRIC_LEAD_SEC;
         let mut active = "";
         for (ts, text) in lines {
             if *ts <= target {
@@ -322,9 +466,21 @@ mod tests {
         assert!((parsed[3].0 - 45.25).abs() < 0.01);
 
         assert_eq!(compute_current_line(&parsed, None, false, 1.0), "");
-        assert_eq!(compute_current_line(&parsed, None, false, 5.4), "First line");
+        assert_eq!(compute_current_line(&parsed, None, false, 5.45), "First line");
         assert_eq!(compute_current_line(&parsed, None, false, 12.5), "Chorus line");
         assert_eq!(compute_current_line(&parsed, None, false, 20.5), "");
         assert_eq!(compute_current_line(&parsed, None, false, 46.0), "Chorus line");
+    }
+
+    #[test]
+    fn cleans_youtube_titles_for_lrclib_search() {
+        let cands = build_search_candidates(
+            "The Midnight - 'Runaways' (Official Video)",
+            "TheMidnightVEVO",
+        );
+        assert_eq!(
+            cands.first(),
+            Some(&("Runaways".to_string(), "The Midnight".to_string()))
+        );
     }
 }

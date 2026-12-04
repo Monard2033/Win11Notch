@@ -51,6 +51,7 @@ pub enum IconId {
     Dock,
     Monitor,
     Sparkles,
+    Lyrics,
 }
 
 /// Draw a 100% monochrome anti-aliased vector icon centered at `(cx, cy)` within `size x size`.
@@ -911,6 +912,42 @@ pub fn draw_icon(
                 cy - 0.23 * size,
                 sw * 0.85,
                 color,
+            );
+        }
+
+        IconId::Lyrics => {
+            // Rounded speech-bubble frame with 2 lyric lines (NotchPixel style)
+            canvas.stroke_rounded_rect(
+                cx - 0.34 * size,
+                cy - 0.30 * size,
+                0.68 * size,
+                0.52 * size,
+                0.14 * size,
+                0.14 * size,
+                sw,
+                color,
+            );
+            canvas.draw_line(
+                cx - 0.18 * size,
+                cy - 0.10 * size,
+                cx + 0.18 * size,
+                cy - 0.10 * size,
+                sw,
+                color,
+            );
+            canvas.draw_line(
+                cx - 0.18 * size,
+                cy + 0.06 * size,
+                cx + 0.08 * size,
+                cy + 0.06 * size,
+                sw,
+                color,
+            );
+            canvas.stroke_polyline(
+                &[p(-0.14, 0.22), p(-0.18, 0.36), p(0.02, 0.22)],
+                sw,
+                color,
+                false,
             );
         }
     }

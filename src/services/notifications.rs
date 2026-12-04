@@ -26,8 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, ICONINFO, IsWindowVisible,
 };
 
-use crate::services::{ComGuard, should_quit};
-use crate::state::{AppState, NoticeKind};
+use crate::config::canonical_app_key;
+use crate::services::{wpn_activate, ComGuard, should_quit};
+use crate::state::{AppState, NoticeKind, NotificationActivation};
 use crate::theme::Rgba;
 
 const MAX_INBOX_ITEMS: usize = 50;
@@ -138,8 +139,15 @@ pub fn spawn(state: AppState) {
                 if winrt_allowed {
                     if let Some(items) = poll_winrt_toasts(&mut seen_winrt_ids, primed_winrt) {
                         primed_winrt = true;
-                        for (app, title, body) in items {
-                            push_captured_notification(&state, &mut color_cache, &app, &title, &body);
+                        for (app, aumid, title, body) in items {
+                            push_captured_notification(
+                                &state,
+                                &mut color_cache,
+                                &app,
+                                aumid.as_deref(),
+                                &title,
+                                &body,
+                            );
                         }
                     } else {
                         primed_winrt = true;
@@ -159,6 +167,7 @@ pub fn spawn(state: AppState) {
                                     &state,
                                     &mut color_cache,
                                     &app,
+                                    None,
                                     &title,
                                     &body,
                                 );
@@ -175,6 +184,7 @@ fn push_captured_notification(
     state: &AppState,
     color_cache: &mut HashMap<String, Option<Rgba>>,
     app: &str,
+    known_aumid: Option<&str>,
     title: &str,
     body: &str,
 ) {
@@ -182,21 +192,85 @@ fn push_captured_notification(
     if app_clean.is_empty() && title.trim().is_empty() {
         return;
     }
-    let display_app = if app_clean.is_empty() { "Windows" } else { app_clean };
-    let color = resolve_app_accent_color(state, color_cache, display_app);
+    let display_app = normalize_app_display_name(app_clean, known_aumid);
+    let clean_title = title.trim();
+    let clean_body = deduplicate_body(clean_title, body.trim());
+    let activation: Option<NotificationActivation> =
+        wpn_activate::lookup_wpn_activation(known_aumid, &display_app, clean_title, &clean_body);
+    let color = resolve_app_accent_color(state, color_cache, &display_app);
 
     if let Ok(mut s) = state.lock() {
-        s.push_notification_with_color(
+        s.push_notification_with_activation(
             display_app,
-            title.trim(),
-            body.trim(),
+            clean_title,
+            clean_body,
             NoticeKind::Notification,
             color,
+            activation,
         );
         if s.notifications.len() > MAX_INBOX_ITEMS {
             s.notifications.truncate(MAX_INBOX_ITEMS);
         }
     }
+}
+
+fn normalize_app_display_name(raw_app: &str, aumid: Option<&str>) -> String {
+    let probe = if !raw_app.is_empty() {
+        raw_app
+    } else {
+        aumid.unwrap_or("")
+    };
+    let lower = probe.to_ascii_lowercase();
+    let aumid_lower = aumid.unwrap_or("").to_ascii_lowercase();
+    if lower.contains("outlook")
+        || lower == "olk"
+        || lower.starts_with("olk.")
+        || aumid_lower.contains("outlookforwindows")
+        || aumid_lower.contains("office.outlook")
+        || aumid_lower.contains("outlook")
+    {
+        return "Outlook".to_string();
+    }
+    if lower.contains("viber") || aumid_lower.contains("viber") {
+        return "Viber".to_string();
+    }
+    if lower.contains("ms-teams")
+        || lower.contains("msteams")
+        || lower == "teams"
+        || lower.contains("microsoft teams")
+        || aumid_lower.contains("msteams")
+        || aumid_lower.contains("microsoft.teams")
+    {
+        return "Microsoft Teams".to_string();
+    }
+    if lower.contains("steam") || aumid_lower.contains("steam") {
+        return "Steam".to_string();
+    }
+    if lower.contains("telegram") || aumid_lower.contains("telegram") {
+        return "Telegram".to_string();
+    }
+    if raw_app.is_empty() {
+        "Windows".to_string()
+    } else {
+        raw_app.to_string()
+    }
+}
+
+/// Remove redundant title prefix/duplication in notification body (ported from upstream PR #4630).
+fn deduplicate_body(title: &str, body: &str) -> String {
+    if body.is_empty() || title.is_empty() {
+        return body.to_string();
+    }
+    if body.eq_ignore_ascii_case(title) {
+        return String::new();
+    }
+    for sep in [" · ", " — ", ": ", " - "] {
+        let prefix = format!("{title}{sep}");
+        if let Some(rest) = body.strip_prefix(&prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    body.to_string()
 }
 
 fn try_request_winrt_access() -> bool {
@@ -212,7 +286,7 @@ fn try_request_winrt_access() -> bool {
 fn poll_winrt_toasts(
     seen_ids: &mut HashSet<u32>,
     primed: bool,
-) -> Option<Vec<(String, String, String)>> {
+) -> Option<Vec<(String, Option<String>, String, String)>> {
     let listener = UserNotificationListener::Current().ok()?;
     let list = listener
         .GetNotificationsAsync(NotificationKinds::Toast)
@@ -236,12 +310,17 @@ fn poll_winrt_toasts(
             continue;
         }
 
-        let app_name = notif
-            .AppInfo()
-            .and_then(|info| info.DisplayInfo())
-            .and_then(|disp| disp.DisplayName())
+        let app_info = notif.AppInfo().ok();
+        let aumid = app_info
+            .as_ref()
+            .and_then(|info| info.AppUserModelId().ok())
             .map(|h| h.to_string_lossy())
-            .unwrap_or_else(|_| "App".to_string());
+            .filter(|s| !s.is_empty());
+        let app_name = app_info
+            .and_then(|info| info.DisplayInfo().ok())
+            .and_then(|disp| disp.DisplayName().ok())
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_else(|| "App".to_string());
 
         let mut lines: Vec<String> = Vec::new();
         if let Ok(visual) = notif.Notification().and_then(|n| n.Visual()) {
@@ -269,7 +348,7 @@ fn poll_winrt_toasts(
         } else {
             String::new()
         };
-        new_items.push((app_name, title, body));
+        new_items.push((app_name, aumid, title, body));
     }
 
     *seen_ids = current_ids;
@@ -405,7 +484,7 @@ fn resolve_app_accent_color(
     cache: &mut HashMap<String, Option<Rgba>>,
     app_name: &str,
 ) -> Option<Rgba> {
-    let key = app_name.trim().to_ascii_lowercase();
+    let key = canonical_app_key(app_name);
     if let Some(cached) = cache.get(&key) {
         return *cached;
     }
@@ -420,7 +499,9 @@ fn resolve_app_accent_color(
                     .and_then(|st| st.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                (!exe_stem.is_empty() && (key.contains(&exe_stem) || exe_stem.contains(&key)))
+                let stem_key = canonical_app_key(&exe_stem);
+                (!key.is_empty() && stem_key == key)
+                    || (!exe_stem.is_empty() && (key.contains(&exe_stem) || exe_stem.contains(&key)))
                     || (!t.is_empty() && (t.contains(&key) || key.contains(&t)))
             })
             .map(|a| a.exe_path.clone())
@@ -572,6 +653,8 @@ unsafe fn sample_hicon_dominant_color(hicon: windows::Win32::UI::WindowsAndMessa
 fn known_app_brand_color(lower_app: &str) -> Option<Rgba> {
     if lower_app.contains("telegram") {
         Some(Rgba::from_hex(0x2AABEE))
+    } else if lower_app.contains("viber") {
+        Some(Rgba::from_hex(0x7360F2))
     } else if lower_app.contains("discord") {
         Some(Rgba::from_hex(0x5865F2))
     } else if lower_app.contains("whatsapp") {
@@ -580,13 +663,13 @@ fn known_app_brand_color(lower_app: &str) -> Option<Rgba> {
         Some(Rgba::from_hex(0x1DB954))
     } else if lower_app.contains("slack") {
         Some(Rgba::from_hex(0xE01E5A))
-    } else if lower_app.contains("teams") {
+    } else if lower_app.contains("teams") || lower_app.contains("msteams") {
         Some(Rgba::from_hex(0x6264A7))
     } else if lower_app.contains("brave") {
         Some(Rgba::from_hex(0xFB542B))
     } else if lower_app.contains("chrome") {
         Some(Rgba::from_hex(0x4285F4))
-    } else if lower_app.contains("edge") || lower_app.contains("outlook") {
+    } else if lower_app.contains("edge") || lower_app.contains("outlook") || lower_app == "olk" {
         Some(Rgba::from_hex(0x0078D4))
     } else if lower_app.contains("code") {
         Some(Rgba::from_hex(0x007ACC))
@@ -594,5 +677,39 @@ fn known_app_brand_color(lower_app: &str) -> Option<Rgba> {
         Some(Rgba::from_hex(0x66C0F4))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_viber_teams_steam_and_dedups_body() {
+        assert_eq!(normalize_app_display_name("Viber", None), "Viber");
+        assert_eq!(
+            normalize_app_display_name("ms-teams", Some("MSTeams_8wekyb3d8bbwe!MSTeams")),
+            "Microsoft Teams"
+        );
+        assert_eq!(normalize_app_display_name("Steam Client WebHelper", None), "Steam");
+        assert_eq!(deduplicate_body("Dream team", "Dream team"), "");
+        assert_eq!(
+            deduplicate_body("Dream team", "Dream team · Gheorghe"),
+            "Gheorghe"
+        );
+        assert!(known_app_brand_color("viber").is_some());
+        assert!(known_app_brand_color("teams").is_some());
+        assert!(known_app_brand_color("steam").is_some());
+        assert_eq!(normalize_app_display_name("Outlook (new)", None), "Outlook");
+        assert_eq!(
+            normalize_app_display_name(
+                "App",
+                Some("Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"),
+            ),
+            "Outlook"
+        );
+        assert_eq!(normalize_app_display_name("olk.exe", None), "Outlook");
+        assert!(known_app_brand_color("outlook").is_some());
+        assert!(known_app_brand_color("olk").is_some());
     }
 }

@@ -15,6 +15,7 @@ pub mod quick_tools;
 pub mod scratchpad;
 pub mod system_monitor;
 pub mod timer;
+pub mod wpn_activate;
 
 /// Check whether the application has signaled shutdown.
 #[inline]

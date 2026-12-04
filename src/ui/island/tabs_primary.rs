@@ -1,13 +1,15 @@
-use crate::config::{AppConfig, VisualizerStyle};
-use crate::state::{IslandTab, TimerMode};
+use crate::config::{
+    AppConfig, ClipboardViewMode, MusicBackgroundStyle, MusicProgressStyle, VisualizerStyle,
+};
+use crate::state::{ClipboardItem, IslandTab, TimerMode};
 use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{self, IconId};
 use crate::win32::d2d::{Canvas, TextAlign};
 
 use super::tabs_secondary::{draw_icon_pill, draw_icon_text_pill, draw_small_pill, draw_volume_row};
 use super::{
-    format_bytes, format_mmss, is_hovered, notice_kind_color, parse_hex_rgba, push_hit, HitAction,
-    HitRegion, LocalUiView, RenderSnapshot,
+    format_bytes, format_mmss, is_hovered, notice_kind_color, parse_hex_rgba, push_hit,
+    ClipboardFilter, HitAction, HitRegion, LocalUiView, RenderSnapshot,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -23,13 +25,47 @@ pub(super) fn render_tab_music(
     palette: &SurfacePalette,
     font: &str,
     accent: Rgba,
-    openness: f32,
+    view: &LocalUiView<'_>,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
+    let openness = view.openness;
+    let phase = view.pulse_phase;
     let hairline = (0.75 * scale).max(0.5);
-    let art_sz = (h * 0.44).clamp(54.0 * scale, 150.0 * scale);
-    let art_y = y + 4.0 * scale;
+
+    if view.show_lyrics && cfg.lyrics_enabled && state.media.has_session {
+        render_music_lyrics_panel(
+            canvas,
+            x,
+            y,
+            w,
+            h,
+            scale,
+            cfg,
+            state,
+            palette,
+            font,
+            accent,
+            openness,
+            phase,
+            view.lyric_scroll_pos,
+            hover_pos,
+            hits,
+        );
+        return;
+    }
+
+    let has_lyrics_content = cfg.lyrics_enabled
+        && (!state.media.lyrics.lines.is_empty()
+            || state.media.lyrics.loading
+            || state.media.lyrics.plain_text.is_some()
+            || !state.media.lyrics.current_line.is_empty());
+    let art_sz = if has_lyrics_content {
+        (h * 0.35).clamp(48.0 * scale, 120.0 * scale)
+    } else {
+        (h * 0.44).clamp(54.0 * scale, 150.0 * scale)
+    };
+    let art_y = y + 3.0 * scale;
 
     draw_album_art(
         canvas,
@@ -226,8 +262,12 @@ pub(super) fn render_tab_music(
     }
 
     // Dot-matrix waveform scrubber with elapsed (0:05) on left and remaining (-1:05) on right
-    let scrub_y = art_y + art_sz + 8.0 * scale;
-    let scrub_h = 26.0 * scale;
+    let scrub_y = art_y + art_sz + (if has_lyrics_content { 4.0 } else { 8.0 }) * scale;
+    let scrub_h = if has_lyrics_content {
+        22.0 * scale
+    } else {
+        26.0 * scale
+    };
     let time_w = 36.0 * scale;
     let wave_x = x + time_w + 8.0 * scale;
     let wave_w = (w - time_w * 2.0 - 16.0 * scale).max(40.0);
@@ -266,34 +306,22 @@ pub(super) fn render_tab_music(
     );
 
     if openness >= 0.25 {
-        // Build deterministic + live-reactive dot-matrix waveform samples (dense NotchPixel style)
-        let mut wave_samples = [0.25f32; 64];
-        let mut seed: u32 = 0x9E37_79B9;
-        for b in title.bytes().chain(artist.bytes()) {
-            seed = seed.wrapping_mul(1664525).wrapping_add(b as u32 + 1013904223);
-        }
-        for (i, s) in wave_samples.iter_mut().enumerate() {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let base = 0.22 + ((seed >> 16) & 0xFF) as f32 / 255.0 * 0.68;
-            let live = if state.media.is_playing {
-                let v_idx = i % state.media.visualizer_bars.len().max(1);
-                state.media.visualizer_bars[v_idx].clamp(0.1, 1.0) * 0.35
-            } else {
-                0.0
-            };
-            *s = (base * 0.78 + live).clamp(0.14, 1.0);
-        }
-
-        let progress = state.media.progress_ratio();
-        canvas.draw_dot_waveform_scrubber(
+        draw_music_progress_bar(
+            canvas,
             wave_x,
             scrub_y + 3.0 * scale,
             wave_w,
             scrub_h - 6.0 * scale,
-            progress,
-            &wave_samples,
+            scale,
+            cfg.music_progress_style,
+            state.media.progress_ratio(),
+            state.media.is_playing,
+            phase,
+            title,
+            artist,
+            &state.media.visualizer_bars,
             accent.lerp(Rgba::WHITE, 0.35),
-            Rgba::WHITE.with_alpha(0.32),
+            Rgba::WHITE.with_alpha(0.30),
         );
     }
     push_hit(
@@ -305,39 +333,79 @@ pub(super) fn render_tab_music(
         HitAction::MediaSeekBar,
     );
 
-    // Compact centered volume slider at bottom
+    // Bottom bar: [Lyrics] on left, centered Volume slider, [Background] on right
     let vol_h = 22.0 * scale;
     let vol_y = y + h - vol_h;
 
-    // 3-tier Stage zone between scrubber and volume row
-    let stage_y = scrub_y + scrub_h + 6.0 * scale;
-    let stage_h = (vol_y - stage_y - 4.0 * scale).max(0.0);
-    let (lyric, lyric_color) = if !state.media.lyrics.current_line.is_empty() {
-        (
-            state.media.lyrics.current_line.as_str(),
-            palette.text_secondary,
-        )
-    } else if state.media.lyrics.loading {
-        ("Fetching lyrics...", palette.text_muted)
-    } else {
-        ("", palette.text_muted)
-    };
+    // Smooth Spotify/NotchPixel rolling lyrics (no container box -> more horizontal room + soft glow on active line)
+    let stage_y = scrub_y + scrub_h + 3.0 * scale;
+    let stage_h = (vol_y - stage_y - 3.0 * scale).max(0.0);
 
-    if cfg.lyrics_enabled && openness >= 0.25 && !lyric.is_empty() && stage_h >= 14.0 * scale {
-        let ls = (stage_h * 0.22).clamp(10.5 * scale, 18.0 * scale);
-        canvas.draw_text(
-            lyric,
-            x + 8.0 * scale,
-            stage_y,
-            (w - 16.0 * scale).max(20.0),
-            stage_h,
-            font,
-            ls,
-            false,
-            lyric_color,
-            TextAlign::Center,
-        );
-    } else if openness >= 0.25 && stage_h >= 36.0 * scale && state.media.has_session {
+    if cfg.lyrics_enabled && openness >= 0.25 && stage_h >= 14.0 * scale && has_lyrics_content {
+        let inner_x = x + 4.0 * scale;
+        let inner_w = (w - 8.0 * scale).max(20.0);
+
+        if state.media.lyrics.loading {
+            canvas.draw_text(
+                "Searching lyrics on LRCLIB...",
+                inner_x,
+                stage_y,
+                inner_w,
+                stage_h,
+                font,
+                11.0 * scale,
+                false,
+                palette.text_muted,
+                TextAlign::Center,
+            );
+        } else if !state.media.lyrics.lines.is_empty() {
+            draw_rolling_lyrics(
+                canvas,
+                inner_x,
+                stage_y,
+                inner_w,
+                stage_h,
+                scale,
+                font,
+                &state.media.lyrics.lines,
+                view.lyric_scroll_pos,
+                accent,
+                palette,
+                false,
+            );
+        } else if let Some(ref plain) = state.media.lyrics.plain_text {
+            let line = plain
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            canvas.draw_text(
+                line,
+                inner_x,
+                stage_y,
+                inner_w,
+                stage_h,
+                font,
+                11.5 * scale,
+                true,
+                palette.text_primary,
+                TextAlign::Center,
+            );
+        } else if !state.media.lyrics.current_line.is_empty() {
+            canvas.draw_text(
+                &state.media.lyrics.current_line,
+                inner_x,
+                stage_y,
+                inner_w,
+                stage_h,
+                font,
+                11.5 * scale,
+                true,
+                palette.text_primary,
+                TextAlign::Center,
+            );
+        }
+    } else if openness >= 0.25 && stage_h >= 24.0 * scale && state.media.has_session {
         draw_stage_visualizer(
             canvas,
             x + 8.0 * scale,
@@ -349,8 +417,8 @@ pub(super) fn render_tab_music(
             state.media.is_playing,
             accent.lerp(Rgba::WHITE, 0.25),
         );
-    } else if stage_h >= 30.0 * scale {
-        let icon_sz = (stage_h * 0.42).clamp(16.0 * scale, 32.0 * scale);
+    } else if stage_h >= 24.0 * scale {
+        let icon_sz = (stage_h * 0.46).clamp(14.0 * scale, 28.0 * scale);
         icons::draw_icon(
             canvas,
             IconId::Music,
@@ -362,7 +430,22 @@ pub(super) fn render_tab_music(
         );
     }
 
-    let vol_w = (136.0 * scale).min(w);
+    draw_icon_pill(
+        canvas,
+        x,
+        vol_y,
+        24.0 * scale,
+        vol_h,
+        IconId::Lyrics,
+        cfg.lyrics_enabled,
+        scale,
+        palette,
+        hover_pos,
+        hits,
+        HitAction::ToggleLyrics,
+    );
+
+    let vol_w = (136.0 * scale).min((w - 64.0 * scale).max(60.0));
     let vol_x = x + (w - vol_w) * 0.5;
     draw_volume_row(
         canvas,
@@ -380,6 +463,604 @@ pub(super) fn render_tab_music(
         HitAction::ToggleMasterMute,
         HitAction::MasterVolumeBar,
     );
+
+    draw_icon_pill(
+        canvas,
+        x + w - 24.0 * scale,
+        vol_y,
+        24.0 * scale,
+        vol_h,
+        IconId::Palette,
+        cfg.music_background == MusicBackgroundStyle::AlbumColours,
+        scale,
+        palette,
+        hover_pos,
+        hits,
+        HitAction::ToggleMusicBackground,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_music_lyrics_panel(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    cfg: &AppConfig,
+    state: &RenderSnapshot,
+    palette: &SurfacePalette,
+    font: &str,
+    accent: Rgba,
+    openness: f32,
+    phase: f32,
+    lyric_scroll_pos: f32,
+    hover_pos: Option<(f32, f32)>,
+    hits: &mut Option<&mut Vec<HitRegion>>,
+) {
+    // Compact top header: mini cover + title/artist + Play/Pause + Close Lyrics
+    let hdr_h = 30.0 * scale;
+    let art_sz = 26.0 * scale;
+    draw_album_art(
+        canvas,
+        x,
+        y + 2.0 * scale,
+        art_sz,
+        art_sz,
+        6.0 * scale,
+        state.media.thumbnail_rgba.as_ref(),
+        palette,
+        scale,
+    );
+    let title = if state.media.title.is_empty() {
+        "Now Playing"
+    } else {
+        state.media.title.as_str()
+    };
+    let artist = state.media.artist.as_str();
+    let info_x = x + art_sz + 8.0 * scale;
+    let right_ctrl_w = 56.0 * scale;
+    let info_w = (w - art_sz - right_ctrl_w - 14.0 * scale).max(40.0);
+    canvas.draw_text(
+        title,
+        info_x,
+        y,
+        info_w,
+        16.0 * scale,
+        font,
+        11.2 * scale,
+        true,
+        palette.text_primary,
+        TextAlign::Left,
+    );
+    if !artist.is_empty() {
+        canvas.draw_text(
+            artist,
+            info_x,
+            y + 15.0 * scale,
+            info_w,
+            14.0 * scale,
+            font,
+            9.6 * scale,
+            false,
+            palette.text_secondary,
+            TextAlign::Left,
+        );
+    }
+
+    draw_icon_pill(
+        canvas,
+        x + w - 52.0 * scale,
+        y + 3.0 * scale,
+        24.0 * scale,
+        24.0 * scale,
+        if state.media.is_playing {
+            IconId::Pause
+        } else {
+            IconId::Play
+        },
+        false,
+        scale,
+        palette,
+        hover_pos,
+        hits,
+        HitAction::MediaPlayPause,
+    );
+    draw_icon_pill(
+        canvas,
+        x + w - 24.0 * scale,
+        y + 3.0 * scale,
+        24.0 * scale,
+        24.0 * scale,
+        IconId::Close,
+        false,
+        scale,
+        palette,
+        hover_pos,
+        hits,
+        HitAction::ToggleLyrics,
+    );
+
+    // Middle smooth Spotify-style rolling lyrics view (containerless, full width)
+    let scrub_h = 22.0 * scale;
+    let scrub_y = y + h - scrub_h;
+    let lyr_y = y + hdr_h + 6.0 * scale;
+    let lyr_h = (scrub_y - lyr_y - 6.0 * scale).max(20.0);
+    let inner_x = x + 6.0 * scale;
+    let inner_w = (w - 12.0 * scale).max(20.0);
+
+    let lines = &state.media.lyrics.lines;
+    if state.media.lyrics.loading {
+        canvas.draw_text(
+            "Searching lyrics on LRCLIB...",
+            inner_x,
+            lyr_y,
+            inner_w,
+            lyr_h,
+            font,
+            11.5 * scale,
+            false,
+            palette.text_muted,
+            TextAlign::Center,
+        );
+    } else if !lines.is_empty() {
+        draw_rolling_lyrics(
+            canvas,
+            inner_x,
+            lyr_y,
+            inner_w,
+            lyr_h,
+            scale,
+            font,
+            lines,
+            lyric_scroll_pos,
+            accent,
+            palette,
+            true,
+        );
+    } else if let Some(ref plain) = state.media.lyrics.plain_text {
+        canvas.draw_text_wrapped(
+            plain,
+            inner_x,
+            lyr_y + 4.0 * scale,
+            inner_w,
+            (lyr_h - 8.0 * scale).max(12.0),
+            font,
+            10.8 * scale,
+            false,
+            palette.text_secondary,
+        );
+    } else {
+        canvas.draw_text(
+            "No synced lyrics found for this track",
+            inner_x,
+            lyr_y,
+            inner_w,
+            lyr_h,
+            font,
+            11.2 * scale,
+            false,
+            palette.text_muted,
+            TextAlign::Center,
+        );
+    }
+
+    // Bottom progress bar inside lyrics panel
+    let time_w = 34.0 * scale;
+    let wave_x = x + time_w + 6.0 * scale;
+    let wave_w = (w - time_w * 2.0 - 12.0 * scale).max(40.0);
+    let elapsed_str = format_mmss(state.media.position_sec);
+    let rem_sec = (state.media.duration_sec - state.media.position_sec).max(0.0);
+    let remain_str = if state.media.duration_sec > 0.1 {
+        format!("-{}", format_mmss(rem_sec))
+    } else {
+        "-0:00".to_string()
+    };
+    canvas.draw_text(
+        &elapsed_str,
+        x,
+        scrub_y,
+        time_w,
+        scrub_h,
+        font,
+        9.5 * scale,
+        false,
+        palette.text_muted,
+        TextAlign::Left,
+    );
+    canvas.draw_text(
+        &remain_str,
+        x + w - time_w,
+        scrub_y,
+        time_w,
+        scrub_h,
+        font,
+        9.5 * scale,
+        false,
+        palette.text_muted,
+        TextAlign::Right,
+    );
+    if openness >= 0.25 {
+        draw_music_progress_bar(
+            canvas,
+            wave_x,
+            scrub_y + 2.0 * scale,
+            wave_w,
+            scrub_h - 4.0 * scale,
+            scale,
+            cfg.music_progress_style,
+            state.media.progress_ratio(),
+            state.media.is_playing,
+            phase,
+            title,
+            artist,
+            &state.media.visualizer_bars,
+            accent.lerp(Rgba::WHITE, 0.35),
+            Rgba::WHITE.with_alpha(0.30),
+        );
+    }
+    push_hit(
+        hits,
+        wave_x,
+        scrub_y - 2.0 * scale,
+        wave_w,
+        scrub_h + 4.0 * scale,
+        HitAction::MediaSeekBar,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rolling_lyrics(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    font: &str,
+    lines: &[(f64, String)],
+    scroll_pos: f32,
+    accent: Rgba,
+    palette: &SurfacePalette,
+    expanded_panel: bool,
+) {
+    let display_lines: Vec<&str> = lines
+        .iter()
+        .map(|(_, t)| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if display_lines.is_empty() {
+        return;
+    }
+
+    let scroll = scroll_pos.clamp(0.0, (display_lines.len() - 1) as f32);
+    let pitch = if expanded_panel {
+        (h / 4.2).clamp(20.0 * scale, 30.0 * scale)
+    } else {
+        (h / 3.0).clamp(16.0 * scale, 24.0 * scale)
+    };
+    let center_y = if expanded_panel {
+        y + h * 0.36
+    } else {
+        y + h * 0.5
+    };
+    let muted_fs = if expanded_panel {
+        10.8 * scale
+    } else {
+        (pitch * 0.48).clamp(8.8 * scale, 10.6 * scale)
+    };
+    let active_fs = if expanded_panel {
+        13.6 * scale
+    } else {
+        (pitch * 0.62).clamp(11.4 * scale, 13.8 * scale)
+    };
+
+    let min_i = (scroll.floor() as isize - 2).max(0) as usize;
+    let max_i = ((scroll.ceil() as isize + if expanded_panel { 4 } else { 2 })
+        .min((display_lines.len() - 1) as isize)) as usize;
+
+    canvas.push_clip(x, y, w, h);
+
+    // Subtle soft glow behind the active center lyric position
+    let glow_tint = accent.lerp(Rgba::WHITE, 0.38);
+    canvas.fill_radial_glow(
+        x + w * 0.5,
+        center_y,
+        w * 0.42,
+        pitch * 0.85,
+        glow_tint.with_alpha(0.20),
+        Rgba::TRANSPARENT,
+    );
+
+    for idx in min_i..=max_i {
+        let rel = idx as f32 - scroll;
+        let cy = center_y + rel * pitch;
+        let row_top = cy - pitch * 0.5;
+        if row_top + pitch < y || row_top > y + h {
+            continue;
+        }
+
+        let dist = rel.abs();
+        let focus = (1.0 - dist).clamp(0.0, 1.0);
+        let focus_smooth = focus * focus * (3.0 - 2.0 * focus);
+
+        // Soft fade-out as lines approach the top or bottom boundary
+        let top_fade = ((cy - y) / (pitch * 0.72)).clamp(0.0, 1.0);
+        let bot_fade = (((y + h) - cy) / (pitch * 0.72)).clamp(0.0, 1.0);
+        let edge_fade = top_fade.min(bot_fade);
+        if edge_fade <= 0.02 {
+            continue;
+        }
+
+        let font_sz = muted_fs + (active_fs - muted_fs) * focus_smooth;
+        let base_alpha = 0.40 + (1.0 - 0.40) * focus_smooth;
+        let alpha = (base_alpha * edge_fade).clamp(0.0, 1.0);
+        let is_bold = focus_smooth > 0.45;
+        let text_col = palette
+            .text_secondary
+            .lerp(palette.text_primary, focus_smooth)
+            .with_alpha(alpha);
+
+        // Subtle luminous halo on the currently active lyric line
+        if focus_smooth > 0.35 {
+            canvas.draw_text(
+                display_lines[idx],
+                x,
+                row_top + 0.6 * scale,
+                w,
+                pitch,
+                font,
+                font_sz,
+                is_bold,
+                glow_tint.with_alpha(0.24 * focus_smooth * edge_fade),
+                TextAlign::Center,
+            );
+        }
+
+        canvas.draw_text(
+            display_lines[idx],
+            x,
+            row_top,
+            w,
+            pitch,
+            font,
+            font_sz,
+            is_bold,
+            text_col,
+            TextAlign::Center,
+        );
+    }
+
+    canvas.pop_clip();
+}
+
+#[inline]
+fn wave_envelope(t: f32) -> f32 {
+    (t * std::f32::consts::PI).sin().max(0.0).sqrt()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_music_progress_bar(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    style: MusicProgressStyle,
+    progress: f32,
+    is_playing: bool,
+    phase: f32,
+    title: &str,
+    artist: &str,
+    viz_bars: &[f32],
+    active_col: Rgba,
+    inactive_col: Rgba,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    let cy = y + h * 0.5;
+    let px = x + w * p;
+
+    match style {
+        MusicProgressStyle::YouTube => {
+            let track_h = (3.0 * scale).max(2.2);
+            let yt_red = Rgba::from_rgb_u8(255, 0, 51);
+            let yt_red_tip = Rgba::from_rgb_u8(255, 38, 92);
+            let yt_grey_track = Rgba::from_rgb_u8(152, 155, 166).with_alpha(0.36);
+            let yt_grey_dot = Rgba::from_rgb_u8(196, 200, 208);
+
+            // Full remaining/unplayed grey track across the bar
+            canvas.draw_rounded_bar(x, cy - track_h * 0.5, w, track_h, yt_grey_track);
+
+            // Played segment in crisp YouTube red with a smooth coral-pink highlight near the head
+            let played_w = (px - x).max(0.0);
+            if p > 0.002 && played_w > 0.5 {
+                let fill_w = played_w.max(track_h).min(w);
+                canvas.draw_rounded_bar(x, cy - track_h * 0.5, fill_w, track_h, yt_red);
+                if fill_w > track_h * 4.0 {
+                    let tip_span = (fill_w * 0.28).clamp(track_h * 2.0, 32.0 * scale);
+                    for step in 0..4 {
+                        let frac = 1.0 - step as f32 * 0.22;
+                        let seg_w = (tip_span * frac).max(track_h);
+                        canvas.draw_rounded_bar(
+                            x + fill_w - seg_w,
+                            cy - track_h * 0.5,
+                            seg_w,
+                            track_h,
+                            yt_red_tip.with_alpha(0.18),
+                        );
+                    }
+                }
+            }
+
+            // Grey current-position thumb dot with subtle contrast ring
+            canvas.fill_circle(px, cy, 5.1 * scale, Rgba::BLACK.with_alpha(0.42));
+            canvas.fill_circle(px, cy, 4.2 * scale, yt_grey_dot);
+        }
+        MusicProgressStyle::SongShape => {
+            let mut wave_samples = [0.25f32; 64];
+            let mut seed: u32 = 0x9E37_79B9;
+            for b in title.bytes().chain(artist.bytes()) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(b as u32 + 1013904223);
+            }
+            for (i, s) in wave_samples.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let base = 0.22 + ((seed >> 16) & 0xFF) as f32 / 255.0 * 0.68;
+                let live = if is_playing {
+                    let v_idx = i % viz_bars.len().max(1);
+                    viz_bars[v_idx].clamp(0.1, 1.0) * 0.35
+                } else {
+                    0.0
+                };
+                *s = (base * 0.78 + live).clamp(0.14, 1.0);
+            }
+            canvas.draw_dot_waveform_scrubber(x, y, w, h, p, &wave_samples, active_col, inactive_col);
+        }
+        MusicProgressStyle::Simple => {
+            let track_h = (2.6 * scale).max(2.0);
+            canvas.draw_rounded_bar(x, cy - track_h * 0.5, w, track_h, inactive_col);
+            if p > 0.005 {
+                canvas.draw_rounded_bar(x, cy - track_h * 0.5, (w * p).max(track_h), track_h, active_col);
+            }
+            canvas.fill_circle(px, cy, 4.6 * scale, Rgba::WHITE);
+        }
+        MusicProgressStyle::Wave => {
+            let track_h = (2.2 * scale).max(1.5);
+            if p < 0.995 {
+                canvas.draw_rounded_bar(
+                    px,
+                    cy - track_h * 0.5,
+                    (x + w - px).max(1.0),
+                    track_h,
+                    inactive_col,
+                );
+            }
+            let played_w = (px - x).max(0.0);
+            if played_w > 2.0 {
+                let amp = if is_playing {
+                    (h * 0.28).clamp(2.2 * scale, 5.0 * scale)
+                } else {
+                    0.0
+                };
+                let steps = ((played_w / (3.0 * scale)).ceil() as usize).clamp(4, 96);
+                let mut pts = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let sx = x + played_w * t;
+                    let envelope = wave_envelope(t);
+                    let sy = cy + ((sx - x) * 0.14 / scale.max(0.8) - phase * 1.6).sin() * amp * envelope;
+                    pts.push((sx, sy));
+                }
+                canvas.stroke_polyline(&pts, (2.2 * scale).max(1.6), active_col, false);
+            }
+            canvas.fill_circle(px, cy, 4.2 * scale, active_col.with_alpha(0.35));
+            canvas.fill_circle(px, cy, 2.8 * scale, Rgba::WHITE);
+        }
+        MusicProgressStyle::Pixels => {
+            let sq = (3.4 * scale).max(2.5);
+            let step = sq * 1.65;
+            let count = ((w / step).floor() as usize).max(6);
+            for i in 0..count {
+                let cx = x + (i as f32 + 0.5) * (w / count as f32);
+                let t = (i as f32 + 0.5) / count as f32;
+                let shimmer = if is_playing {
+                    0.55 + 0.45 * (phase * 1.8 + i as f32 * 0.65).sin()
+                } else {
+                    0.85
+                };
+                let col = if t <= p {
+                    active_col.with_alpha((0.55 + 0.45 * shimmer).clamp(0.4, 1.0))
+                } else {
+                    inactive_col.with_alpha(0.38)
+                };
+                let sz = if t <= p { sq * (0.82 + 0.25 * shimmer) } else { sq * 0.72 };
+                canvas.fill_rounded_rect(
+                    cx - sz * 0.5,
+                    cy - sz * 0.5,
+                    sz,
+                    sz,
+                    1.0 * scale,
+                    1.0 * scale,
+                    col,
+                );
+            }
+            canvas.fill_rounded_rect(
+                px - 4.0 * scale,
+                cy - 4.0 * scale,
+                8.0 * scale,
+                8.0 * scale,
+                2.0 * scale,
+                2.0 * scale,
+                Rgba::WHITE,
+            );
+        }
+        MusicProgressStyle::Comet => {
+            let track_h = (1.8 * scale).max(1.4);
+            canvas.draw_rounded_bar(x, cy - track_h * 0.5, w, track_h, inactive_col.with_alpha(0.45));
+            let played_w = (px - x).max(0.0);
+            if played_w > 2.0 {
+                // Tapered glowing comet tail
+                for seg in 0..10 {
+                    let t0 = seg as f32 / 10.0;
+                    let t1 = (seg + 1) as f32 / 10.0;
+                    let sx = x + played_w * t0;
+                    let sw = played_w * (t1 - t0) + 1.0;
+                    let sh = track_h * (0.7 + 1.15 * t1);
+                    canvas.draw_rounded_bar(
+                        sx,
+                        cy - sh * 0.5,
+                        sw,
+                        sh,
+                        active_col.with_alpha(0.25 + 0.75 * t1),
+                    );
+                }
+                if is_playing {
+                    // Trailing sparks shedding behind the comet head
+                    for s_idx in 1..=4 {
+                        let d = ((phase * 14.0 + s_idx as f32 * 5.3) % 24.0) * scale;
+                        let sx = (px - d).max(x);
+                        let sy = cy + ((phase * 3.1 + s_idx as f32 * 1.9).sin()) * 3.2 * scale;
+                        let a = (1.0 - d / (24.0 * scale)).clamp(0.0, 1.0);
+                        canvas.fill_circle(sx, sy, (1.5 * scale) * a, Rgba::WHITE.with_alpha(0.85 * a));
+                    }
+                }
+            }
+            let pulse = if is_playing { 0.8 + 0.25 * (phase * 2.0).sin() } else { 0.7 };
+            canvas.fill_circle(px, cy, 6.5 * scale * pulse, active_col.with_alpha(0.32));
+            canvas.fill_circle(px, cy, 3.6 * scale, Rgba::WHITE);
+        }
+        MusicProgressStyle::Hearts => {
+            let n = 11usize;
+            let heart_sz = (h * 0.72).clamp(8.5 * scale, 13.0 * scale);
+            let pitch = w / n as f32;
+            for i in 0..n {
+                let cx = x + (i as f32 + 0.5) * pitch;
+                let threshold = (i as f32 + 0.5) / n as f32;
+                let filled = p >= threshold;
+                let partial = !filled && p >= (i as f32 / n as f32);
+                if filled {
+                    canvas.draw_heart(cx, cy, heart_sz, active_col, None);
+                } else if partial {
+                    canvas.draw_heart(
+                        cx,
+                        cy,
+                        heart_sz,
+                        active_col.with_alpha(0.42),
+                        Some((1.1 * scale, active_col)),
+                    );
+                } else {
+                    canvas.draw_heart(
+                        cx,
+                        cy,
+                        heart_sz,
+                        inactive_col.with_alpha(0.18),
+                        Some((1.0 * scale, inactive_col)),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -896,10 +1577,16 @@ pub(super) fn render_tab_notifications(
             ry,
             row_click_w,
             row_h,
-            HitAction::OpenNotificationApp(item.app.clone()),
+            HitAction::OpenNotification {
+                app: item.app.clone(),
+                title: item.title.clone(),
+                activation: item.activation.clone(),
+            },
         );
 
-        let kind_col = notice_kind_color(item.kind, palette);
+        let kind_col = item
+            .accent_color
+            .unwrap_or_else(|| notice_kind_color(item.kind, palette));
         canvas.fill_circle(x + 11.0 * scale, ry + row_h * 0.5, 3.2 * scale, kind_col);
 
         let badge_w = 64.0 * scale;
@@ -1318,6 +2005,86 @@ pub(super) fn render_tab_files(
 
 // --- Tab 5: Clipboard History ---
 
+#[derive(Clone, Copy)]
+enum ClipKind {
+    Text,
+    Color,
+    Image,
+    File,
+}
+
+fn classify_clip_item(item: &ClipboardItem) -> ClipKind {
+    if item.image_png.is_some() {
+        ClipKind::Image
+    } else if item.is_file_list {
+        ClipKind::File
+    } else if item.color_hex.is_some() {
+        ClipKind::Color
+    } else {
+        ClipKind::Text
+    }
+}
+
+fn format_clip_relative_age(updated_epoch_sec: i64, now_epoch_sec: i64) -> String {
+    let diff = (now_epoch_sec - updated_epoch_sec).max(0);
+    if diff < 45 {
+        "Now".to_string()
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
+}
+
+fn extract_file_card_info(text: &str) -> (String, String) {
+    let paths: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(first) = paths.first().copied() else {
+        return ("File".to_string(), String::new());
+    };
+    let p = std::path::Path::new(first);
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first)
+        .to_string();
+    let footer = if paths.len() > 1 {
+        format!("{} files", paths.len())
+    } else {
+        p.parent()
+            .and_then(|par| par.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Local file")
+            .to_string()
+    };
+    (name, footer)
+}
+
+fn draw_cards_view_icon(canvas: &Canvas<'_>, cx: f32, cy: f32, sz: f32, color: Rgba) {
+    let col_w = (sz * 0.22).max(1.8);
+    let gap = (sz * 0.12).max(1.2);
+    let h = sz * 0.78;
+    let total_w = col_w * 3.0 + gap * 2.0;
+    let x0 = cx - total_w * 0.5;
+    let y0 = cy - h * 0.5;
+    for i in 0..3 {
+        canvas.fill_rounded_rect(
+            x0 + i as f32 * (col_w + gap),
+            y0,
+            col_w,
+            h,
+            col_w * 0.45,
+            col_w * 0.45,
+            color,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_clipboard(
     canvas: &Canvas<'_>,
@@ -1326,68 +2093,114 @@ pub(super) fn render_tab_clipboard(
     w: f32,
     h: f32,
     scale: f32,
+    cfg: &AppConfig,
     state: &RenderSnapshot,
     palette: &SurfacePalette,
     font: &str,
     offset: usize,
+    filter: ClipboardFilter,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
-    let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
     let hdr_h = 22.0 * scale;
-    let count = state.clipboard.len();
-    canvas.draw_text(
-        &format!("Clipboard ({count})"),
-        x,
-        y,
-        w * 0.5,
-        hdr_h,
-        font,
-        11.5 * scale,
-        true,
-        palette.text_primary,
-        TextAlign::Left,
-    );
+    let filtered: Vec<usize> = state
+        .clipboard
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| filter.matches(item))
+        .map(|(idx, _)| idx)
+        .collect();
+    let total_filtered = filtered.len();
 
-    if count > 4 {
-        draw_icon_pill(
-            canvas,
-            x + w - 110.0 * scale,
+    // Filter pills on left: All / Text / Images / Files
+    let mut fx = x;
+    let gap = 4.5 * scale;
+    for &f in ClipboardFilter::ALL {
+        let label = f.label();
+        let pill_w = match f {
+            ClipboardFilter::All => 34.0 * scale,
+            ClipboardFilter::Text => 42.0 * scale,
+            ClipboardFilter::Images => 54.0 * scale,
+            ClipboardFilter::Files => 42.0 * scale,
+        };
+        let active = filter == f;
+        let hov = is_hovered(hover_pos, fx, y, pill_w, hdr_h);
+        let bg = if active {
+            palette.accent.lerp(Rgba::WHITE, 0.12)
+        } else if hov {
+            Rgba::WHITE.with_alpha(0.13)
+        } else {
+            Rgba::WHITE.with_alpha(0.065)
+        };
+        canvas.fill_rounded_rect(fx, y, pill_w, hdr_h, hdr_h * 0.5, hdr_h * 0.5, bg);
+        canvas.draw_text(
+            label,
+            fx,
             y,
-            24.0 * scale,
+            pill_w,
             hdr_h,
-            IconId::ChevronLeft,
-            false,
-            scale,
-            palette,
-            hover_pos,
-            hits,
-            HitAction::ClipPage(-1),
+            font,
+            10.0 * scale,
+            active,
+            if active { Rgba::WHITE } else { palette.text_secondary },
+            TextAlign::Center,
         );
-        draw_icon_pill(
-            canvas,
-            x + w - 82.0 * scale,
-            y,
-            24.0 * scale,
-            hdr_h,
-            IconId::ChevronRight,
-            false,
-            scale,
-            palette,
-            hover_pos,
-            hits,
-            HitAction::ClipPage(1),
-        );
+        push_hit(hits, fx, y, pill_w, hdr_h, HitAction::SetClipboardFilter(f));
+        fx += pill_w + gap;
     }
 
-    if count > 0 {
+    // Right controls: optional Compact pagination chevrons, Clear, and Cards/Compact toggle
+    let toggle_w = 26.0 * scale;
+    let toggle_x = x + w - toggle_w;
+    let toggle_hov = is_hovered(hover_pos, toggle_x, y, toggle_w, hdr_h);
+    canvas.fill_rounded_rect(
+        toggle_x,
+        y,
+        toggle_w,
+        hdr_h,
+        7.0 * scale,
+        7.0 * scale,
+        Rgba::WHITE.with_alpha(if toggle_hov { 0.15 } else { 0.08 }),
+    );
+    canvas.stroke_rounded_rect(
+        toggle_x,
+        y,
+        toggle_w,
+        hdr_h,
+        7.0 * scale,
+        7.0 * scale,
+        (0.75 * scale).max(0.5),
+        Rgba::WHITE.with_alpha(0.14),
+    );
+    let tcx = toggle_x + toggle_w * 0.5;
+    let tcy = y + hdr_h * 0.5;
+    match cfg.clipboard_view_mode {
+        ClipboardViewMode::Cards => {
+            icons::draw_icon(
+                canvas,
+                IconId::Grid,
+                tcx,
+                tcy,
+                11.5 * scale,
+                palette.text_primary,
+                1.4 * scale,
+            );
+        }
+        ClipboardViewMode::Compact => {
+            draw_cards_view_icon(canvas, tcx, tcy, 12.0 * scale, palette.text_primary);
+        }
+    }
+    push_hit(hits, toggle_x, y, toggle_w, hdr_h, HitAction::ToggleClipboardViewMode);
+
+    let mut right_cursor = toggle_x - 6.0 * scale;
+    if total_filtered > 0 {
+        let clear_w = 46.0 * scale;
+        let clear_x = right_cursor - clear_w;
         draw_small_pill(
             canvas,
-            x + w - 52.0 * scale,
+            clear_x,
             y,
-            52.0 * scale,
+            clear_w,
             hdr_h,
             "Clear",
             false,
@@ -1398,20 +2211,61 @@ pub(super) fn render_tab_clipboard(
             hits,
             HitAction::ClearClipboard,
         );
+        right_cursor = clear_x - 6.0 * scale;
     }
 
-    let list_y = y + hdr_h + 6.0 * scale;
-    let list_h = (h - hdr_h - 6.0 * scale).max(20.0);
+    if cfg.clipboard_view_mode == ClipboardViewMode::Compact && total_filtered > 6 {
+        let btn_w = 22.0 * scale;
+        let next_x = right_cursor - btn_w;
+        let prev_x = next_x - btn_w - 4.0 * scale;
+        draw_icon_pill(
+            canvas,
+            prev_x,
+            y,
+            btn_w,
+            hdr_h,
+            IconId::ChevronLeft,
+            false,
+            scale,
+            palette,
+            hover_pos,
+            hits,
+            HitAction::ClipPage(-2),
+        );
+        draw_icon_pill(
+            canvas,
+            next_x,
+            y,
+            btn_w,
+            hdr_h,
+            IconId::ChevronRight,
+            false,
+            scale,
+            palette,
+            hover_pos,
+            hits,
+            HitAction::ClipPage(2),
+        );
+    }
 
-    if state.clipboard.is_empty() {
+    let body_y = y + hdr_h + 7.0 * scale;
+    let body_h = (h - hdr_h - 7.0 * scale).max(24.0);
+
+    if filtered.is_empty() {
+        let empty_msg = match filter {
+            ClipboardFilter::All => "Copy text, images, files, or #HEX colors to build history",
+            ClipboardFilter::Text => "No copied text items yet",
+            ClipboardFilter::Images => "No copied images yet",
+            ClipboardFilter::Files => "No copied files yet",
+        };
         canvas.draw_text(
-            "Copy text, images, or #HEX colors to build history",
+            empty_msg,
             x,
-            list_y,
+            body_y,
             w,
-            list_h,
+            body_h,
             font,
-            11.5 * scale,
+            11.0 * scale,
             false,
             palette.text_muted,
             TextAlign::Center,
@@ -1419,135 +2273,370 @@ pub(super) fn render_tab_clipboard(
         return;
     }
 
-    let row_gap = 5.0 * scale;
-    let row_h = ((list_h - row_gap * 3.0) / 4.0).max(26.0 * scale);
-    let start = offset.min(count.saturating_sub(1));
-
-    for (slot, item) in state.clipboard.iter().skip(start).take(4).enumerate() {
-        let abs_idx = start + slot;
-        let ry = list_y + slot as f32 * (row_h + row_gap);
-        let row_hov = is_hovered(hover_pos, x, ry, w - 28.0 * scale, row_h);
-        canvas.fill_rounded_rect(
+    let now_epoch = chrono::Utc::now().timestamp();
+    match cfg.clipboard_view_mode {
+        ClipboardViewMode::Cards => render_clipboard_cards(
+            canvas,
             x,
-            ry,
+            body_y,
             w,
-            row_h,
-            8.0 * scale,
-            8.0 * scale,
-            if row_hov { Rgba::WHITE.with_alpha(0.08) } else { card_bg },
-        );
-        canvas.stroke_rounded_rect(
+            body_h,
+            scale,
+            state,
+            &filtered,
+            offset,
+            now_epoch,
+            palette,
+            font,
+            hover_pos,
+            hits,
+        ),
+        ClipboardViewMode::Compact => render_clipboard_compact(
+            canvas,
             x,
-            ry,
+            body_y,
             w,
-            row_h,
-            8.0 * scale,
-            8.0 * scale,
-            hairline,
-            card_border,
-        );
+            body_h,
+            scale,
+            state,
+            &filtered,
+            offset,
+            now_epoch,
+            palette,
+            font,
+            hover_pos,
+            hits,
+        ),
+    }
+}
 
-        let mut tx = x + 10.0 * scale;
-        if let Some((iw, ih, ref rgba)) = item.image_thumb_rgba {
-            let max_th = (row_h - 8.0 * scale).max(16.0 * scale);
-            let max_tw = (max_th * 1.5).min(48.0 * scale);
-            let aspect = if ih > 0 { iw as f32 / ih as f32 } else { 1.0 };
-            let (tw, th) = if aspect >= max_tw / max_th {
-                (max_tw, (max_tw / aspect).max(10.0 * scale))
-            } else {
-                ((max_th * aspect).max(10.0 * scale), max_th)
-            };
-            let ty = ry + (row_h - th) * 0.5;
-            let r = 4.0 * scale;
-            canvas.draw_rgba_bitmap(rgba, iw, ih, tx, ty, tw, th, r);
-            canvas.stroke_rounded_rect(
-                tx,
-                ty,
-                tw,
-                th,
-                r,
-                r,
-                hairline,
-                Rgba::WHITE.with_alpha(0.18),
-            );
-            tx += tw + 8.0 * scale;
-        } else if let Some(sw_col) = item.color_hex.as_deref().and_then(parse_hex_rgba) {
-            let sw = 14.0 * scale;
-            let sy = ry + (row_h - sw) * 0.5;
-            canvas.fill_rounded_rect(tx, sy, sw, sw, 4.0 * scale, 4.0 * scale, sw_col);
-            canvas.stroke_rounded_rect(
-                tx,
-                sy,
-                sw,
-                sw,
-                4.0 * scale,
-                4.0 * scale,
-                hairline,
-                Rgba::WHITE.with_alpha(0.5),
-            );
-            tx += sw + 8.0 * scale;
-        } else if item.is_file_list {
-            icons::draw_icon(
-                canvas,
-                IconId::Folder,
-                tx + 7.0 * scale,
-                ry + row_h * 0.5,
-                11.5 * scale,
+#[allow(clippy::too_many_arguments)]
+fn render_clipboard_cards(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    state: &RenderSnapshot,
+    filtered: &[usize],
+    offset: usize,
+    now_epoch: i64,
+    palette: &SurfacePalette,
+    font: &str,
+    hover_pos: Option<(f32, f32)>,
+    hits: &mut Option<&mut Vec<HitRegion>>,
+) {
+    let hairline = (0.75 * scale).max(0.5);
+    let gap = 8.0 * scale;
+    let card_w = (w - gap * 2.0) / 3.0;
+    let card_r = 10.0 * scale;
+    let total = filtered.len();
+    let max_start = total.saturating_sub(3);
+    let start = offset.min(max_start);
+
+    for (slot, &abs_idx) in filtered.iter().skip(start).take(3).enumerate() {
+        let item = &state.clipboard[abs_idx];
+        let cx = x + slot as f32 * (card_w + gap);
+        let is_active = abs_idx == 0;
+        let hov = is_hovered(hover_pos, cx, y, card_w, h);
+        let kind = classify_clip_item(item);
+        let age_str = format_clip_relative_age(item.updated_epoch_sec, now_epoch);
+
+        let bg = if is_active {
+            palette.accent.with_alpha(if hov { 0.16 } else { 0.11 })
+        } else if hov {
+            Rgba::WHITE.with_alpha(0.095)
+        } else {
+            Rgba::WHITE.with_alpha(0.052)
+        };
+        canvas.fill_rounded_rect(cx, y, card_w, h, card_r, card_r, bg);
+
+        let hdr_h = 22.0 * scale;
+        let (hdr_tint, hdr_fg, hdr_label) = match kind {
+            ClipKind::Image => (
+                Rgba::from_rgb_u8(34, 197, 94).with_alpha(0.20),
+                Rgba::from_rgb_u8(110, 231, 183),
+                "Image",
+            ),
+            ClipKind::File => (
+                Rgba::from_rgb_u8(245, 158, 11).with_alpha(0.20),
+                Rgba::from_rgb_u8(252, 211, 77),
+                "File",
+            ),
+            ClipKind::Color => {
+                let sw = item
+                    .color_hex
+                    .as_deref()
+                    .and_then(parse_hex_rgba)
+                    .unwrap_or(palette.accent);
+                (sw.with_alpha(0.22), palette.text_primary, "Color")
+            }
+            ClipKind::Text => (
+                Rgba::WHITE.with_alpha(0.075),
                 palette.text_secondary,
-                1.5 * scale,
-            );
-            tx += 18.0 * scale;
+                "Text",
+            ),
+        };
+
+        canvas.push_clip(cx, y, card_w, hdr_h);
+        canvas.fill_rounded_rect(cx, y, card_w, hdr_h + card_r, card_r, card_r, hdr_tint);
+        canvas.pop_clip();
+        canvas.draw_line(
+            cx + 1.0,
+            y + hdr_h,
+            cx + card_w - 1.0,
+            y + hdr_h,
+            hairline,
+            Rgba::WHITE.with_alpha(0.07),
+        );
+
+        // Header type badge + label + relative age
+        let mut lx = cx + 8.0 * scale;
+        match kind {
+            ClipKind::Image => {
+                icons::draw_icon(
+                    canvas,
+                    IconId::Monitor,
+                    lx + 5.0 * scale,
+                    y + hdr_h * 0.5,
+                    10.5 * scale,
+                    hdr_fg,
+                    1.4 * scale,
+                );
+                lx += 14.0 * scale;
+            }
+            ClipKind::File => {
+                icons::draw_icon(
+                    canvas,
+                    IconId::Folder,
+                    lx + 5.0 * scale,
+                    y + hdr_h * 0.5,
+                    10.5 * scale,
+                    hdr_fg,
+                    1.4 * scale,
+                );
+                lx += 14.0 * scale;
+            }
+            ClipKind::Color => {
+                let sw = item
+                    .color_hex
+                    .as_deref()
+                    .and_then(parse_hex_rgba)
+                    .unwrap_or(palette.accent);
+                let sz = 9.0 * scale;
+                canvas.fill_rounded_rect(
+                    lx,
+                    y + (hdr_h - sz) * 0.5,
+                    sz,
+                    sz,
+                    2.5 * scale,
+                    2.5 * scale,
+                    sw,
+                );
+                lx += sz + 5.0 * scale;
+            }
+            ClipKind::Text => {
+                canvas.draw_text(
+                    "T",
+                    lx,
+                    y,
+                    10.0 * scale,
+                    hdr_h,
+                    font,
+                    10.0 * scale,
+                    true,
+                    hdr_fg,
+                    TextAlign::Left,
+                );
+                lx += 12.0 * scale;
+            }
         }
 
-        let preview_w = (x + w - 74.0 * scale - tx).max(40.0);
-        let label = if let Some((dw, dh)) = item.image_dims {
-            format!("Image · {dw}×{dh}")
-        } else {
-            item.preview.clone()
-        };
+        let age_w = 28.0 * scale;
         canvas.draw_text(
-            &label,
-            tx,
-            ry,
-            preview_w,
-            row_h,
+            hdr_label,
+            lx,
+            y,
+            (cx + card_w - age_w - 6.0 * scale - lx).max(20.0),
+            hdr_h,
             font,
-            10.8 * scale,
-            false,
-            palette.text_primary,
+            10.0 * scale,
+            true,
+            hdr_fg,
             TextAlign::Left,
         );
-
         canvas.draw_text(
-            &item.timestamp,
-            x + w - 70.0 * scale,
-            ry,
-            38.0 * scale,
-            row_h,
+            &age_str,
+            cx + card_w - age_w - 8.0 * scale,
+            y,
+            age_w,
+            hdr_h,
             font,
-            9.5 * scale,
+            9.2 * scale,
             false,
             palette.text_muted,
             TextAlign::Right,
         );
 
-        push_hit(
-            hits,
-            x,
-            ry,
-            w - 28.0 * scale,
-            row_h,
-            HitAction::CopyClipboardItem(abs_idx),
+        // Card main content body + footer
+        let footer_h = 20.0 * scale;
+        let footer_y = y + h - footer_h;
+        let inner_x = cx + 8.0 * scale;
+        let inner_w = (card_w - 16.0 * scale).max(20.0);
+        let inner_y = y + hdr_h + 5.0 * scale;
+        let inner_h = (footer_y - inner_y - 3.0 * scale).max(16.0);
+
+        let footer_text = match kind {
+            ClipKind::Image => {
+                if let Some((iw, ih, ref rgba)) = item.image_thumb_rgba {
+                    let aspect = if ih > 0 { iw as f32 / ih as f32 } else { 1.0 };
+                    let (tw, th) = if aspect >= inner_w / inner_h {
+                        (inner_w, (inner_w / aspect).max(14.0 * scale))
+                    } else {
+                        ((inner_h * aspect).max(14.0 * scale), inner_h)
+                    };
+                    let ix = cx + (card_w - tw) * 0.5;
+                    let iy = inner_y + (inner_h - th) * 0.5;
+                    let img_r = 5.5 * scale;
+                    canvas.draw_rgba_bitmap(rgba, iw, ih, ix, iy, tw, th, img_r);
+                    canvas.stroke_rounded_rect(
+                        ix,
+                        iy,
+                        tw,
+                        th,
+                        img_r,
+                        img_r,
+                        hairline,
+                        Rgba::WHITE.with_alpha(0.16),
+                    );
+                }
+                if let Some((dw, dh)) = item.image_dims {
+                    format!("{dw} × {dh}")
+                } else {
+                    "Image".to_string()
+                }
+            }
+            ClipKind::File => {
+                let (file_name, folder_label) = extract_file_card_info(&item.text);
+                let badge_sz = 28.0 * scale;
+                let bx = cx + (card_w - badge_sz) * 0.5;
+                let by = inner_y + 2.0 * scale;
+                canvas.fill_rounded_rect(
+                    bx,
+                    by,
+                    badge_sz,
+                    badge_sz,
+                    7.0 * scale,
+                    7.0 * scale,
+                    Rgba::from_rgb_u8(245, 158, 11).with_alpha(0.22),
+                );
+                icons::draw_icon(
+                    canvas,
+                    IconId::Folder,
+                    bx + badge_sz * 0.5,
+                    by + badge_sz * 0.5,
+                    15.0 * scale,
+                    Rgba::from_rgb_u8(252, 211, 77),
+                    1.6 * scale,
+                );
+                let text_y = by + badge_sz + 5.0 * scale;
+                let text_h = (footer_y - text_y - 2.0 * scale).max(12.0);
+                canvas.draw_text_wrapped(
+                    &file_name,
+                    inner_x,
+                    text_y,
+                    inner_w,
+                    text_h,
+                    font,
+                    9.8 * scale,
+                    false,
+                    palette.text_primary,
+                );
+                folder_label
+            }
+            ClipKind::Color => {
+                let sw = item
+                    .color_hex
+                    .as_deref()
+                    .and_then(parse_hex_rgba)
+                    .unwrap_or(palette.accent);
+                let bar_h = 26.0 * scale;
+                canvas.fill_rounded_rect(inner_x, inner_y, inner_w, bar_h, 6.0 * scale, 6.0 * scale, sw);
+                canvas.stroke_rounded_rect(
+                    inner_x,
+                    inner_y,
+                    inner_w,
+                    bar_h,
+                    6.0 * scale,
+                    6.0 * scale,
+                    hairline,
+                    Rgba::WHITE.with_alpha(0.35),
+                );
+                let label_y = inner_y + bar_h + 6.0 * scale;
+                canvas.draw_text_wrapped(
+                    item.text.trim(),
+                    inner_x,
+                    label_y,
+                    inner_w,
+                    (footer_y - label_y).max(12.0),
+                    font,
+                    10.5 * scale,
+                    true,
+                    palette.text_primary,
+                );
+                "Color swatch".to_string()
+            }
+            ClipKind::Text => {
+                let snippet: String = item.text.trim().chars().take(160).collect();
+                canvas.draw_text_wrapped(
+                    &snippet,
+                    inner_x,
+                    inner_y + 1.0 * scale,
+                    inner_w,
+                    inner_h - 2.0 * scale,
+                    font,
+                    10.0 * scale,
+                    false,
+                    palette.text_primary,
+                );
+                let chars = item.text.trim().chars().count();
+                format!("{chars} chars")
+            }
+        };
+
+        // Footer metadata + active status / pin star
+        let pin_w = 22.0 * scale;
+        let meta_w = (card_w - 16.0 * scale - pin_w).max(20.0);
+        let meta_label = if is_active {
+            format!("{footer_text} · Ready")
+        } else {
+            footer_text
+        };
+        canvas.draw_text(
+            &meta_label,
+            inner_x,
+            footer_y,
+            meta_w,
+            footer_h,
+            font,
+            9.0 * scale,
+            false,
+            if is_active {
+                palette.accent.lerp(Rgba::WHITE, 0.35)
+            } else {
+                palette.text_muted
+            },
+            TextAlign::Left,
         );
 
-        // Pin star toggle
-        let pin_x = x + w - 26.0 * scale;
+        let pin_x = cx + card_w - pin_w - 2.0 * scale;
         icons::draw_icon(
             canvas,
             if item.pinned { IconId::StarFilled } else { IconId::Star },
-            pin_x + 12.0 * scale,
-            ry + row_h * 0.5,
-            11.5 * scale,
+            pin_x + pin_w * 0.5,
+            footer_y + footer_h * 0.5,
+            10.5 * scale,
             if item.pinned {
                 palette.warning
             } else {
@@ -1555,12 +2644,352 @@ pub(super) fn render_tab_clipboard(
             },
             1.4 * scale,
         );
+
+        // Card border drawn on top for crisp active indicator
+        canvas.stroke_rounded_rect(
+            cx,
+            y,
+            card_w,
+            h,
+            card_r,
+            card_r,
+            if is_active { 1.45 * scale } else { hairline },
+            if is_active {
+                palette.accent.lerp(Rgba::WHITE, 0.28)
+            } else {
+                Rgba::WHITE.with_alpha(0.09)
+            },
+        );
+
+        push_hit(
+            hits,
+            cx,
+            y,
+            card_w,
+            h - footer_h,
+            HitAction::CopyClipboardItem(abs_idx),
+        );
+        push_hit(
+            hits,
+            cx,
+            footer_y,
+            card_w - pin_w - 2.0 * scale,
+            footer_h,
+            HitAction::CopyClipboardItem(abs_idx),
+        );
         push_hit(
             hits,
             pin_x,
-            ry,
-            26.0 * scale,
-            row_h,
+            footer_y,
+            pin_w + 2.0 * scale,
+            footer_h,
+            HitAction::TogglePinClipboard(abs_idx),
+        );
+    }
+
+    // Floating carousel arrows on left/right when scrolled or overflowing
+    let nav_sz = 22.0 * scale;
+    let nav_y = y + (h - nav_sz) * 0.5;
+    if start > 0 {
+        let nx = x + 3.0 * scale;
+        let hov = is_hovered(hover_pos, nx, nav_y, nav_sz, nav_sz);
+        canvas.fill_circle(
+            nx + nav_sz * 0.5,
+            nav_y + nav_sz * 0.5,
+            nav_sz * 0.5,
+            Rgba::BLACK.with_alpha(if hov { 0.78 } else { 0.58 }),
+        );
+        canvas.stroke_circle(
+            nx + nav_sz * 0.5,
+            nav_y + nav_sz * 0.5,
+            nav_sz * 0.5,
+            hairline,
+            Rgba::WHITE.with_alpha(0.28),
+        );
+        icons::draw_icon(
+            canvas,
+            IconId::ChevronLeft,
+            nx + nav_sz * 0.5,
+            nav_y + nav_sz * 0.5,
+            10.5 * scale,
+            Rgba::WHITE,
+            1.6 * scale,
+        );
+        push_hit(hits, nx, nav_y, nav_sz, nav_sz, HitAction::ClipPage(-1));
+    }
+    if start + 3 < total {
+        let nx = x + w - nav_sz - 3.0 * scale;
+        let hov = is_hovered(hover_pos, nx, nav_y, nav_sz, nav_sz);
+        canvas.fill_circle(
+            nx + nav_sz * 0.5,
+            nav_y + nav_sz * 0.5,
+            nav_sz * 0.5,
+            Rgba::BLACK.with_alpha(if hov { 0.78 } else { 0.58 }),
+        );
+        canvas.stroke_circle(
+            nx + nav_sz * 0.5,
+            nav_y + nav_sz * 0.5,
+            nav_sz * 0.5,
+            hairline,
+            Rgba::WHITE.with_alpha(0.28),
+        );
+        icons::draw_icon(
+            canvas,
+            IconId::ChevronRight,
+            nx + nav_sz * 0.5,
+            nav_y + nav_sz * 0.5,
+            10.5 * scale,
+            Rgba::WHITE,
+            1.6 * scale,
+        );
+        push_hit(hits, nx, nav_y, nav_sz, nav_sz, HitAction::ClipPage(1));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_clipboard_compact(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    state: &RenderSnapshot,
+    filtered: &[usize],
+    offset: usize,
+    now_epoch: i64,
+    palette: &SurfacePalette,
+    font: &str,
+    hover_pos: Option<(f32, f32)>,
+    hits: &mut Option<&mut Vec<HitRegion>>,
+) {
+    let hairline = (0.75 * scale).max(0.5);
+    let col_gap = 8.0 * scale;
+    let row_gap = 6.0 * scale;
+    let tile_w = (w - col_gap) * 0.5;
+    let tile_h = ((h - row_gap * 2.0) / 3.0).max(28.0 * scale);
+    let tile_r = 9.0 * scale;
+
+    let max_start = filtered.len().saturating_sub(6);
+    let start = offset.min(max_start);
+
+    for (slot, &abs_idx) in filtered.iter().skip(start).take(6).enumerate() {
+        let item = &state.clipboard[abs_idx];
+        let col = slot % 2;
+        let row = slot / 2;
+        let tx = x + col as f32 * (tile_w + col_gap);
+        let ty = y + row as f32 * (tile_h + row_gap);
+        let is_active = abs_idx == 0;
+        let hov = is_hovered(hover_pos, tx, ty, tile_w, tile_h);
+        let kind = classify_clip_item(item);
+        let age_str = format_clip_relative_age(item.updated_epoch_sec, now_epoch);
+
+        let bg = if is_active {
+            palette.accent.with_alpha(if hov { 0.16 } else { 0.11 })
+        } else if hov {
+            Rgba::WHITE.with_alpha(0.095)
+        } else {
+            Rgba::WHITE.with_alpha(0.05)
+        };
+        canvas.fill_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, bg);
+
+        let thumb_sz = (tile_h - 10.0 * scale).clamp(20.0 * scale, 30.0 * scale);
+        let thumb_x = tx + 7.0 * scale;
+        let thumb_y = ty + (tile_h - thumb_sz) * 0.5;
+        let thumb_r = 6.0 * scale;
+
+        match kind {
+            ClipKind::Image => {
+                if let Some((iw, ih, ref rgba)) = item.image_thumb_rgba {
+                    let aspect = if ih > 0 { iw as f32 / ih as f32 } else { 1.0 };
+                    let (dw, dh) = if aspect >= 1.0 {
+                        (thumb_sz, (thumb_sz / aspect).max(10.0 * scale))
+                    } else {
+                        ((thumb_sz * aspect).max(10.0 * scale), thumb_sz)
+                    };
+                    canvas.draw_rgba_bitmap(
+                        rgba,
+                        iw,
+                        ih,
+                        thumb_x + (thumb_sz - dw) * 0.5,
+                        thumb_y + (thumb_sz - dh) * 0.5,
+                        dw,
+                        dh,
+                        thumb_r,
+                    );
+                }
+                canvas.stroke_rounded_rect(
+                    thumb_x,
+                    thumb_y,
+                    thumb_sz,
+                    thumb_sz,
+                    thumb_r,
+                    thumb_r,
+                    hairline,
+                    Rgba::WHITE.with_alpha(0.18),
+                );
+            }
+            ClipKind::Color => {
+                let sw = item
+                    .color_hex
+                    .as_deref()
+                    .and_then(parse_hex_rgba)
+                    .unwrap_or(palette.accent);
+                canvas.fill_rounded_rect(thumb_x, thumb_y, thumb_sz, thumb_sz, thumb_r, thumb_r, sw);
+                canvas.stroke_rounded_rect(
+                    thumb_x,
+                    thumb_y,
+                    thumb_sz,
+                    thumb_sz,
+                    thumb_r,
+                    thumb_r,
+                    hairline,
+                    Rgba::WHITE.with_alpha(0.42),
+                );
+            }
+            ClipKind::File => {
+                canvas.fill_rounded_rect(
+                    thumb_x,
+                    thumb_y,
+                    thumb_sz,
+                    thumb_sz,
+                    thumb_r,
+                    thumb_r,
+                    Rgba::from_rgb_u8(245, 158, 11).with_alpha(0.20),
+                );
+                icons::draw_icon(
+                    canvas,
+                    IconId::Folder,
+                    thumb_x + thumb_sz * 0.5,
+                    thumb_y + thumb_sz * 0.5,
+                    13.0 * scale,
+                    Rgba::from_rgb_u8(252, 211, 77),
+                    1.5 * scale,
+                );
+            }
+            ClipKind::Text => {
+                canvas.fill_rounded_rect(
+                    thumb_x,
+                    thumb_y,
+                    thumb_sz,
+                    thumb_sz,
+                    thumb_r,
+                    thumb_r,
+                    Rgba::WHITE.with_alpha(0.085),
+                );
+                canvas.draw_text(
+                    "T",
+                    thumb_x,
+                    thumb_y,
+                    thumb_sz,
+                    thumb_sz,
+                    font,
+                    12.0 * scale,
+                    true,
+                    palette.text_secondary,
+                    TextAlign::Center,
+                );
+            }
+        }
+
+        let (title_line, type_tag) = match kind {
+            ClipKind::Image => (
+                if let Some((dw, dh)) = item.image_dims {
+                    format!("{dw} × {dh}")
+                } else {
+                    "Image".to_string()
+                },
+                "Image",
+            ),
+            ClipKind::File => (extract_file_card_info(&item.text).0, "File"),
+            ClipKind::Color => (item.preview.clone(), "Color"),
+            ClipKind::Text => (item.preview.clone(), "Text"),
+        };
+
+        let pin_w = 22.0 * scale;
+        let text_x = thumb_x + thumb_sz + 8.0 * scale;
+        let text_w = (tx + tile_w - pin_w - 4.0 * scale - text_x).max(30.0);
+        let top_h = tile_h * 0.52;
+        let sub_h = tile_h * 0.42;
+
+        canvas.draw_text(
+            &title_line,
+            text_x,
+            ty + 3.0 * scale,
+            text_w,
+            top_h,
+            font,
+            10.2 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        let sub_label = if is_active {
+            format!("{type_tag} · {age_str} · Active")
+        } else {
+            format!("{type_tag} · {age_str}")
+        };
+        canvas.draw_text(
+            &sub_label,
+            text_x,
+            ty + top_h - 1.0 * scale,
+            text_w,
+            sub_h,
+            font,
+            8.9 * scale,
+            false,
+            if is_active {
+                palette.accent.lerp(Rgba::WHITE, 0.35)
+            } else {
+                palette.text_muted
+            },
+            TextAlign::Left,
+        );
+
+        let pin_x = tx + tile_w - pin_w - 3.0 * scale;
+        icons::draw_icon(
+            canvas,
+            if item.pinned { IconId::StarFilled } else { IconId::Star },
+            pin_x + pin_w * 0.5,
+            ty + tile_h * 0.5,
+            10.5 * scale,
+            if item.pinned {
+                palette.warning
+            } else {
+                palette.text_muted
+            },
+            1.4 * scale,
+        );
+
+        canvas.stroke_rounded_rect(
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            tile_r,
+            tile_r,
+            if is_active { 1.4 * scale } else { hairline },
+            if is_active {
+                palette.accent.lerp(Rgba::WHITE, 0.28)
+            } else {
+                Rgba::WHITE.with_alpha(0.085)
+            },
+        );
+
+        push_hit(
+            hits,
+            tx,
+            ty,
+            tile_w - pin_w - 3.0 * scale,
+            tile_h,
+            HitAction::CopyClipboardItem(abs_idx),
+        );
+        push_hit(
+            hits,
+            pin_x,
+            ty,
+            pin_w + 3.0 * scale,
+            tile_h,
             HitAction::TogglePinClipboard(abs_idx),
         );
     }
@@ -1870,5 +3299,50 @@ pub(super) fn draw_qr_matrix(canvas: &Canvas<'_>, x: f32, y: f32, size: f32, mat
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_file_card_info, format_clip_relative_age, wave_envelope, ClipboardFilter};
+    use crate::config::AppConfig;
+    use crate::state::SharedState;
+
+    #[test]
+    fn wave_envelope_endpoints_are_finite_and_zero_tapered() {
+        for steps in [4usize, 16, 48, 96] {
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let e = wave_envelope(t);
+                assert!(e.is_finite(), "wave_envelope({t}) produced non-finite {e}");
+                assert!((0.0..=1.0).contains(&e));
+            }
+            assert!(wave_envelope(1.0) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn clipboard_filter_promotion_and_relative_age_behave_correctly() {
+        let mut st = SharedState::new(AppConfig::default());
+        st.add_clipboard_item("hello world".to_string(), false);
+        st.add_clipboard_item("C:\\Videos\\Recordings\\clip.mp4".to_string(), true);
+        st.add_clipboard_image((899, 370), (2, 2, vec![255; 16]), vec![1, 2, 3, 4]);
+
+        assert_eq!(st.clipboard.len(), 3);
+        assert!(ClipboardFilter::Images.matches(&st.clipboard[0]));
+        assert!(ClipboardFilter::Files.matches(&st.clipboard[1]));
+        assert!(ClipboardFilter::Text.matches(&st.clipboard[2]));
+
+        let promoted = st.promote_clipboard_item(2).expect("text item should exist");
+        assert_eq!(promoted.text, "hello world");
+        assert_eq!(st.clipboard[0].text, "hello world");
+
+        let (fname, folder) = extract_file_card_info("C:\\Videos\\Recordings\\clip.mp4");
+        assert_eq!(fname, "clip.mp4");
+        assert_eq!(folder, "Recordings");
+
+        assert_eq!(format_clip_relative_age(1000, 1020), "Now");
+        assert_eq!(format_clip_relative_age(1000, 1000 + 22 * 60), "22m");
+        assert_eq!(format_clip_relative_age(1000, 1000 + 7200), "2h");
     }
 }

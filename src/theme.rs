@@ -332,12 +332,28 @@ impl SpringVal {
     }
 
     pub fn is_settled(&self) -> bool {
-        (self.value - self.target).abs() < 0.002 && self.velocity.abs() < 0.005
+        self.is_settled_eps(0.002, 0.005)
+    }
+
+    pub fn is_settled_eps(&self, pos_eps: f32, vel_eps: f32) -> bool {
+        (self.value - self.target).abs() < pos_eps && self.velocity.abs() < vel_eps
     }
 
     /// Advance spring by `dt` seconds. Returns `true` if value changed / still animating.
     pub fn step(&mut self, dt: f32, speed: AnimationSpeed, reduce_motion: bool) -> bool {
-        if self.is_settled() {
+        self.step_eps(dt, speed, reduce_motion, 0.002, 0.005)
+    }
+
+    /// Advance spring by `dt` seconds with custom position/velocity settling thresholds.
+    pub fn step_eps(
+        &mut self,
+        dt: f32,
+        speed: AnimationSpeed,
+        reduce_motion: bool,
+        pos_eps: f32,
+        vel_eps: f32,
+    ) -> bool {
+        if self.is_settled_eps(pos_eps, vel_eps) {
             if self.value != self.target {
                 self.value = self.target;
                 self.velocity = 0.0;
@@ -368,7 +384,7 @@ impl SpringVal {
             self.value += self.velocity * sub_dt;
         }
 
-        if self.is_settled() {
+        if self.is_settled_eps(pos_eps, vel_eps) {
             self.value = self.target;
             self.velocity = 0.0;
         }

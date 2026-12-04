@@ -43,6 +43,7 @@ fn run_loop(state: AppState) {
     let mut initial_sync_done = false;
 
     let mut last_smtc_pos_ticks: i64 = -1;
+    let mut last_smtc_updated_utc: i64 = 0;
     let mut est_pos_sec: f64 = 0.0;
     let mut est_dur_sec: f64 = 0.0;
     let mut is_playing = false;
@@ -108,19 +109,35 @@ fn run_loop(state: AppState) {
                     .unwrap_or(false);
                 is_playing = playing_now;
 
-                // Timeline
+                // Timeline (extrapolate from LastUpdatedTime so active sessions already mid-video sync immediately)
                 if let Ok(timeline) = session.GetTimelineProperties() {
                     let start_ticks = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
                     let end_ticks = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
                     let pos_ticks = timeline.Position().map(|t| t.Duration).unwrap_or(0);
+                    let updated_utc = timeline
+                        .LastUpdatedTime()
+                        .map(|dt| dt.UniversalTime)
+                        .unwrap_or(0);
 
                     let dur = ((end_ticks - start_ticks).max(0) as f64) / 10_000_000.0;
-                    let pos = ((pos_ticks - start_ticks).max(0) as f64) / 10_000_000.0;
                     est_dur_sec = dur;
+                    let live_pos = compute_live_smtc_pos_sec(
+                        start_ticks,
+                        pos_ticks,
+                        updated_utc,
+                        now_filetime_100ns(),
+                        dur,
+                        is_playing,
+                    );
 
-                    if pos_ticks != last_smtc_pos_ticks || !is_playing {
+                    if pos_ticks != last_smtc_pos_ticks
+                        || updated_utc != last_smtc_updated_utc
+                        || !is_playing
+                        || (live_pos - est_pos_sec).abs() > 0.25
+                    {
                         last_smtc_pos_ticks = pos_ticks;
-                        est_pos_sec = pos.clamp(0.0, dur.max(pos));
+                        last_smtc_updated_utc = updated_utc;
+                        est_pos_sec = live_pos;
                     }
                 }
 
@@ -139,6 +156,7 @@ fn run_loop(state: AppState) {
                     if track_changed {
                         cached_track_key = track_key;
                         last_smtc_pos_ticks = -1;
+                        last_smtc_updated_utc = 0;
                         cached_thumbnail = props
                             .Thumbnail()
                             .ok()
@@ -258,6 +276,30 @@ fn run_loop(state: AppState) {
             thread::sleep(Duration::from_millis(220));
         }
     }
+}
+
+fn now_filetime_100ns() -> i64 {
+    let ft = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64)
+}
+
+fn compute_live_smtc_pos_sec(
+    start_ticks: i64,
+    pos_ticks: i64,
+    updated_utc: i64,
+    now_utc: i64,
+    dur_sec: f64,
+    is_playing: bool,
+) -> f64 {
+    let mut pos = ((pos_ticks - start_ticks).max(0) as f64) / 10_000_000.0;
+    // Windows DateTime / FILETIME since 1601: 11_644_473_600_000_0000 is 1970-01-01.
+    if is_playing && updated_utc > 11_644_473_600_000_0000 && now_utc > updated_utc {
+        let elapsed = ((now_utc - updated_utc) as f64) / 10_000_000.0;
+        if elapsed < dur_sec.max(14_400.0) {
+            pos += elapsed;
+        }
+    }
+    pos.clamp(0.0, dur_sec.max(pos))
 }
 
 fn apply_media_command(session: &GlobalSystemMediaTransportControlsSession, cmd: MediaCommand) {
@@ -415,5 +457,29 @@ fn decode_image_bytes_wic(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let mut rgba = vec![0u8; total];
         converter.CopyPixels(std::ptr::null(), stride, &mut rgba).ok()?;
         Some((dst_w, dst_h, rgba))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extrapolates_live_smtc_position_from_last_updated_time() {
+        let base_utc: i64 = 133_000_000_000_000_000;
+        let now_utc = base_utc + 42 * 10_000_000; // 42s elapsed since SMTC snapshot
+        let pos = compute_live_smtc_pos_sec(
+            0,
+            15 * 10_000_000, // SMTC reported 15s at base_utc
+            base_utc,
+            now_utc,
+            300.0,
+            true,
+        );
+        assert!((pos - 57.0).abs() < 0.01);
+
+        // When paused, position stays frozen at reported snapshot
+        let paused_pos = compute_live_smtc_pos_sec(0, 15 * 10_000_000, base_utc, now_utc, 300.0, false);
+        assert!((paused_pos - 15.0).abs() < 0.01);
     }
 }

@@ -1,10 +1,13 @@
 use chrono::Local;
 
-use crate::config::{AppConfig, IslandShape, PetKind, RestingMode, SurfaceStyle, TaskbarPosition};
+use crate::config::{
+    AppConfig, IslandShape, MusicBackgroundStyle, PetKind, RestingMode, SurfaceStyle,
+    TaskbarPosition,
+};
 use crate::state::{ActiveNotice, IslandTab, PetAction, PetState, SharedState};
 use crate::theme::{lerp_f32, resolve_font_family, Rgba, SurfacePalette};
 use crate::ui::icons::{self, IconId};
-use crate::win32::d2d::{extract_dominant_color, Canvas, NotchEdge, TextAlign};
+use crate::win32::d2d::{extract_album_palette, extract_dominant_color, Canvas, NotchEdge, TextAlign};
 
 use super::tabs_primary::{
     draw_album_art, draw_visualizer, render_tab_clipboard, render_tab_controls, render_tab_files,
@@ -15,8 +18,8 @@ use super::tabs_secondary::{
     render_tab_system, render_tab_tools,
 };
 use super::{
-    is_hovered, metric_load_color, notice_kind_color, notice_kind_icon, push_hit, HitAction,
-    HitRegion, LocalUiView, RenderSnapshot, SysSubTab,
+    ClipboardFilter, is_hovered, metric_load_color, notice_kind_color, notice_kind_icon, push_hit,
+    HitAction, HitRegion, LocalUiView, RenderSnapshot, SysSubTab,
 };
 
 /// Shared live Island preview renderer for `settings_window.rs` (renders the exact same
@@ -53,6 +56,19 @@ pub fn draw_island_preview(
         None
     };
 
+    let album_palette = if config.music_background == MusicBackgroundStyle::AlbumColours
+        && state.media.has_session
+    {
+        state
+            .media
+            .thumbnail_rgba
+            .as_ref()
+            .filter(|(_, _, rgba)| !rgba.is_empty())
+            .map(|(w, h, rgba)| extract_album_palette(*w, *h, rgba))
+    } else {
+        None
+    };
+
     let active_tab_idx = IslandTab::ALL
         .iter()
         .position(|&t| t == state.active_tab)
@@ -64,13 +80,18 @@ pub fn draw_island_preview(
         qr_matrix: None,
         notif_offset: 0,
         clip_offset: 0,
+        clip_filter: ClipboardFilter::All,
         mixer_offset: 0,
         pulse_phase: 0.9,
         dominant_glow,
+        album_palette,
+        show_lyrics: false,
+        lyric_scroll_pos: 0.0,
         tab_t: 1.0,
         tab_pill_x: active_tab_idx,
         openness: if open { 1.0 } else { 0.0 },
         orbit_tooltip_t: 0.0,
+        stealth_mode: false,
     };
 
     let snap = RenderSnapshot::from_shared(state);
@@ -158,29 +179,39 @@ pub(super) fn render_island_surface(
     let corner_t = (cfg.corner_percent as f32 / 100.0).clamp(0.0, 1.0);
     let o = openness.max(0.0);
 
-    let collapsed_r = lerp_f32(6.0 * scale, h * 0.5, corner_t);
-    let expanded_r = lerp_f32(10.0 * scale, 26.0 * scale, corner_t);
-    let corner_r = lerp_f32(collapsed_r, expanded_r, o.min(1.04));
-    let shoulder_r = lerp_f32(6.0 * scale, 16.0 * scale, o.min(1.05));
+    let expanded_r = lerp_f32(6.0 * scale, 15.0 * scale, corner_t);
+    let slim_max_r = match cfg.shape {
+        IslandShape::Notch => (h * 0.5).min(15.0 * scale),
+        IslandShape::Island => h * 0.5,
+    };
+    let slim_r = lerp_f32(6.0 * scale, slim_max_r, corner_t);
+    let height_expand_t = ((h - 44.0 * scale) / (20.0 * scale)).clamp(0.0, 1.0);
+    let shape_t = o.max(height_expand_t).clamp(0.0, 1.0);
+    let corner_r = lerp_f32(slim_r, expanded_r, shape_t);
+    let shoulder_r = lerp_f32(6.0 * scale, 13.0 * scale, shape_t);
     let hairline = (0.75 * scale).max(0.5);
-    let notice_pulse = state.active_notice.as_ref().map(|notice| {
-        let col = notice
-            .accent_color
-            .unwrap_or_else(|| notice_kind_color(notice.kind, &palette));
-        let rem = notice
-            .expires_at
-            .saturating_duration_since(std::time::Instant::now())
-            .as_secs_f32();
-        let phase = (rem * 4.2).sin() * 0.5 + 0.5;
-        (col, phase)
-    });
+    let notice_pulse = if !view.stealth_mode {
+        state.active_notice.as_ref().map(|notice| {
+            let col = notice
+                .accent_color
+                .unwrap_or_else(|| notice_kind_color(notice.kind, &palette));
+            let rem = notice
+                .expires_at
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs_f32();
+            let phase = (rem * 4.2).sin() * 0.5 + 0.5;
+            (col, phase)
+        })
+    } else {
+        None
+    };
     let (border_w, border_col) = if let Some((col, phase)) = notice_pulse {
         (2.0 * scale, col.with_alpha(0.40 + 0.60 * phase))
     } else {
         (hairline, Rgba::WHITE.with_alpha(0.09))
     };
 
-    // Outer rounded shadow + pulsing notification aura + NotchPixel artwork-tinted radial glow
+    // 1. Notice aura, drop shadow, and shell background fill
     match cfg.shape {
         IslandShape::Notch => {
             if let Some((col, phase)) = notice_pulse {
@@ -221,30 +252,6 @@ pub(super) fn render_island_surface(
                 palette.bg,
                 None,
             );
-            if openness >= 0.20 {
-                if let Some(glow_col) = view.dominant_glow {
-                    // Keep radial ellipse strictly inscribed so edge_color=TRANSPARENT is reached before corners
-                    canvas.fill_radial_glow(
-                        x + w * 0.34,
-                        y + h * 0.50,
-                        w * 0.34,
-                        h * 0.45,
-                        glow_col.with_alpha(if o > 0.2 { 0.26 } else { 0.20 }),
-                        Rgba::TRANSPARENT,
-                    );
-                }
-            }
-            canvas.fill_notch_path(
-                x,
-                y,
-                w,
-                h,
-                shoulder_r,
-                corner_r,
-                NotchEdge::Top,
-                Rgba::TRANSPARENT,
-                Some((border_w, border_col)),
-            );
         }
         IslandShape::Island => {
             if let Some((col, phase)) = notice_pulse {
@@ -271,19 +278,210 @@ pub(super) fn render_island_surface(
                 Rgba::new(0.0, 0.0, 0.0, 0.22),
             );
             canvas.fill_rounded_rect(x, y, w, h, corner_r, corner_r, palette.bg);
-            if openness >= 0.20 {
-                if let Some(glow_col) = view.dominant_glow {
-                    // Strictly inscribed radial glow so alpha reaches 0.0 well before the rounded corners
-                    canvas.fill_radial_glow(
-                        x + w * 0.34,
-                        y + h * 0.50,
-                        w * 0.34,
-                        h * 0.45,
-                        glow_col.with_alpha(if o > 0.2 { 0.28 } else { 0.22 }),
-                        Rgba::TRANSPARENT,
-                    );
-                }
+        }
+    }
+
+    // 2. Push true geometric shell clip when expanded, radial glow, or closed album aurora is active
+    let closed_media_aurora = openness < 0.08
+        && !view.stealth_mode
+        && cfg.music_background == MusicBackgroundStyle::AlbumColours
+        && view.album_palette.is_some()
+        && state.media.has_session
+        && state.media.is_playing
+        && state.active_notice.is_none()
+        && !state.timer.running;
+    let need_geom_clip = openness >= 0.08 || view.dominant_glow.is_some() || closed_media_aurora;
+    let layer_clipped = if need_geom_clip {
+        match cfg.shape {
+            IslandShape::Notch => {
+                canvas.push_notch_clip(x, y, w, h, shoulder_r, corner_r, NotchEdge::Top)
             }
+            IslandShape::Island => canvas.push_rounded_rect_clip(x, y, w, h, corner_r, corner_r),
+        }
+    } else {
+        false
+    };
+
+    // 3. Draw multi-color album streaks (Music card / closed media pill) or subtle radial glow
+    if openness >= 0.20
+        && state.active_tab == IslandTab::Music
+        && cfg.music_background == MusicBackgroundStyle::AlbumColours
+    {
+        if let Some([c0, c1, c2, c3]) = view.album_palette {
+            let fade = o.clamp(0.0, 1.0);
+            canvas.fill_radial_glow(
+                x + w * 0.20,
+                y + h * 0.28,
+                w * 0.42,
+                h * 0.52,
+                c0.with_alpha(0.36 * fade),
+                Rgba::TRANSPARENT,
+            );
+            canvas.fill_radial_glow(
+                x + w * 0.80,
+                y + h * 0.26,
+                w * 0.38,
+                h * 0.48,
+                c1.with_alpha(0.30 * fade),
+                Rgba::TRANSPARENT,
+            );
+            canvas.fill_radial_glow(
+                x + w * 0.36,
+                y + h * 0.82,
+                w * 0.46,
+                h * 0.48,
+                c2.with_alpha(0.34 * fade),
+                Rgba::TRANSPARENT,
+            );
+            canvas.fill_radial_glow(
+                x + w * 0.74,
+                y + h * 0.78,
+                w * 0.40,
+                h * 0.46,
+                c3.with_alpha(0.28 * fade),
+                Rgba::TRANSPARENT,
+            );
+            // Soft dark scrim guarantees crisp typography and button contrast on bright covers
+            canvas.fill_rect(x, y, w, h, Rgba::from_hex_alpha(0x06060A, 0.26 * fade));
+        }
+    } else if closed_media_aurora {
+        if let Some([c0, _, c2, _]) = view.album_palette {
+            canvas.fill_radial_glow(
+                x + w * 0.28,
+                y + h * 0.55,
+                w * 0.34,
+                h * 0.75,
+                c0.with_alpha(0.34),
+                Rgba::TRANSPARENT,
+            );
+            canvas.fill_radial_glow(
+                x + w * 0.74,
+                y + h * 0.55,
+                w * 0.34,
+                h * 0.75,
+                c2.with_alpha(0.32),
+                Rgba::TRANSPARENT,
+            );
+        }
+    } else if openness >= 0.20 {
+        if let Some(glow_col) = view.dominant_glow {
+            let glow_alpha = match cfg.shape {
+                IslandShape::Notch => {
+                    if o > 0.2 {
+                        0.26
+                    } else {
+                        0.20
+                    }
+                }
+                IslandShape::Island => {
+                    if o > 0.2 {
+                        0.28
+                    } else {
+                        0.22
+                    }
+                }
+            };
+            // Keep radial ellipse strictly inscribed so edge_color=TRANSPARENT is reached before corners
+            canvas.fill_radial_glow(
+                x + w * 0.34,
+                y + h * 0.50,
+                w * 0.34,
+                h * 0.45,
+                glow_col.with_alpha(glow_alpha),
+                Rgba::TRANSPARENT,
+            );
+        }
+    }
+
+    // Inner safe content rect (Notch leaves room for concave shoulders)
+    let side_inset = match cfg.shape {
+        IslandShape::Notch => shoulder_r + 8.0 * scale,
+        IslandShape::Island => 10.0 * scale,
+    };
+    let ix = x + side_inset;
+    let iy = y + 4.0 * scale;
+    let iw = (w - side_inset * 2.0).max(12.0);
+    let ih = (h - 8.0 * scale).max(8.0);
+
+    canvas.push_clip(ix - 2.0 * scale, y, iw + 4.0 * scale, h);
+
+    if openness < 0.08 && !view.stealth_mode {
+        if let Some(ref mut list) = hits {
+            list.push(HitRegion {
+                x,
+                y,
+                w,
+                h,
+                action: HitAction::ExpandIsland,
+            });
+        }
+        render_collapsed_content(
+            canvas,
+            ix,
+            iy,
+            iw,
+            ih,
+            scale,
+            cfg,
+            state,
+            &palette,
+            font,
+            view.pulse_phase,
+            hover_pos,
+            hits.as_deref_mut(),
+        );
+    } else if !view.stealth_mode || openness >= 0.08 {
+        let open_scale = (cfg.open_size_percent as f32 / 100.0).clamp(0.80, 2.00);
+        let content_scale = scale * lerp_f32(1.0, open_scale, 0.85);
+        let fade = if view.stealth_mode && openness < 0.25 {
+            ((openness - 0.08) / 0.17).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if fade > 0.01 {
+            canvas.set_alpha_mul(fade);
+            render_expanded_content(
+                canvas,
+                ix,
+                iy,
+                iw,
+                ih,
+                content_scale,
+                cfg,
+                state,
+                &palette,
+                font,
+                view,
+                hover_pos,
+                hits.as_deref_mut(),
+            );
+            canvas.set_alpha_mul(1.0);
+        }
+    }
+
+    canvas.pop_clip();
+
+    // 4. Pop geometric layer clip before drawing the outer shell border
+    if layer_clipped {
+        canvas.pop_layer_clip();
+    }
+
+    // 5. Outer border stroke + top specular rim cleanly framing clipped content
+    match cfg.shape {
+        IslandShape::Notch => {
+            canvas.fill_notch_path(
+                x,
+                y,
+                w,
+                h,
+                shoulder_r,
+                corner_r,
+                NotchEdge::Top,
+                Rgba::TRANSPARENT,
+                Some((border_w, border_col)),
+            );
+        }
+        IslandShape::Island => {
             canvas.stroke_rounded_rect(
                 x,
                 y,
@@ -313,65 +511,6 @@ pub(super) fn render_island_surface(
             }
         }
     }
-
-    // Inner safe content rect (Notch leaves room for concave shoulders)
-    let side_inset = match cfg.shape {
-        IslandShape::Notch => shoulder_r + 8.0 * scale,
-        IslandShape::Island => 10.0 * scale,
-    };
-    let ix = x + side_inset;
-    let iy = y + 4.0 * scale;
-    let iw = (w - side_inset * 2.0).max(12.0);
-    let ih = (h - 8.0 * scale).max(8.0);
-
-    canvas.push_clip(ix - 2.0 * scale, y, iw + 4.0 * scale, h);
-
-    if openness < 0.08 {
-        if let Some(ref mut list) = hits {
-            list.push(HitRegion {
-                x,
-                y,
-                w,
-                h,
-                action: HitAction::ExpandIsland,
-            });
-        }
-        render_collapsed_content(
-            canvas,
-            ix,
-            iy,
-            iw,
-            ih,
-            scale,
-            cfg,
-            state,
-            &palette,
-            font,
-            view.pulse_phase,
-            hover_pos,
-            hits.as_deref_mut(),
-        );
-    } else {
-        let open_scale = (cfg.open_size_percent as f32 / 100.0).clamp(0.80, 2.00);
-        let content_scale = scale * lerp_f32(1.0, open_scale, 0.85);
-        render_expanded_content(
-            canvas,
-            ix,
-            iy,
-            iw,
-            ih,
-            content_scale,
-            cfg,
-            state,
-            &palette,
-            font,
-            view,
-            hover_pos,
-            hits.as_deref_mut(),
-        );
-    }
-
-    canvas.pop_clip();
 
     // Orbiting Circular Quick Access Arc Buttons outside the card (when expanded & enabled)
     if cfg.orbit_buttons && openness > 0.35 && hits.is_some() {
@@ -682,19 +821,30 @@ fn render_collapsed_content(
         return;
     }
 
-    // Priority 3: Active AI Agent session (< 30s old)
-    if let Some(agent) = state
-        .agents
-        .iter()
-        .find(|a| a.updated_at.elapsed().as_secs() < 30)
-    {
+    let recent_agent = if cfg.ai_agents_enabled {
+        state
+            .agents
+            .iter()
+            .find(|a| a.updated_at.elapsed().as_secs() < 30)
+    } else {
+        None
+    };
+    let urgent_agent = if cfg.ai_agents_enabled {
+        state.agents.iter().find(|a| {
+            a.updated_at.elapsed().as_secs() < 30
+                && (a.needs_attention || a.status.eq_ignore_ascii_case("error"))
+        })
+    } else {
+        None
+    };
+
+    // Priority 3: Urgent AI Agent alert (waiting for approval / error)
+    if let Some(agent) = urgent_agent {
         let pulse = 0.6 + 0.4 * pulse_phase.sin();
-        let dot_col = if agent.needs_attention {
-            palette.warning
-        } else if agent.status.eq_ignore_ascii_case("error") {
+        let dot_col = if agent.status.eq_ignore_ascii_case("error") {
             palette.danger
         } else {
-            palette.accent
+            palette.warning
         };
         let cy = y + h * 0.5;
         canvas.fill_circle(x + 8.0 * scale, cy, 5.5 * scale, dot_col.with_alpha(0.32 * pulse));
@@ -716,7 +866,8 @@ fn render_collapsed_content(
         return;
     }
 
-    // Priority 4: Playing Media (mini album art + title + live 5-bar visualizer)
+    // Priority 4: Playing Media (mini album art + optional title/artist + live 5-bar visualizer)
+    // Music playback takes priority over routine background AI Agent "running" status.
     if state.media.has_session && state.media.is_playing {
         let art_sz = (h - 4.0 * scale).clamp(16.0 * scale, 26.0 * scale);
         let art_y = y + (h - art_sz) * 0.5;
@@ -731,27 +882,49 @@ fn render_collapsed_content(
             palette,
             scale,
         );
+        if recent_agent.is_some() {
+            // Subtle AI activity beacon dot without displacing music playback UI
+            let pulse = 0.6 + 0.4 * pulse_phase.sin();
+            let bx = x + art_sz - 1.5 * scale;
+            let by = art_y + art_sz - 1.5 * scale;
+            canvas.fill_circle(bx, by, 4.2 * scale, palette.accent.with_alpha(0.30 * pulse));
+            canvas.fill_circle(bx, by, 2.3 * scale, palette.accent);
+        }
 
         let viz_w = 34.0 * scale;
-        let title_x = x + art_sz + 8.0 * scale;
-        let title_w = (w - art_sz - viz_w - 14.0 * scale).max(16.0);
-        let title = if state.media.title.is_empty() {
-            "Now Playing"
-        } else {
-            &state.media.title
-        };
-        canvas.draw_text(
-            title,
-            title_x,
-            y,
-            title_w,
-            h,
-            font,
-            11.5 * scale,
-            true,
-            palette.text_primary,
-            TextAlign::Left,
-        );
+        if cfg.show_song_title_closed && w > art_sz + viz_w + 40.0 * scale {
+            let title_x = x + art_sz + 8.0 * scale;
+            let title_w = (w - art_sz - viz_w - 14.0 * scale).max(16.0);
+            let title = if state.media.title.is_empty() {
+                "Now Playing"
+            } else {
+                &state.media.title
+            };
+            let display_label = if !state.media.artist.is_empty() && title_w >= 150.0 * scale {
+                let combined = format!("{title} · {}", state.media.artist);
+                let (cw, _) =
+                    canvas.measure_text(&combined, font, 11.2 * scale, true, 1000.0, h);
+                if cw <= title_w * 1.15 {
+                    combined
+                } else {
+                    title.to_string()
+                }
+            } else {
+                title.to_string()
+            };
+            canvas.draw_text(
+                &display_label,
+                title_x,
+                y,
+                title_w,
+                h,
+                font,
+                11.3 * scale,
+                true,
+                palette.text_primary,
+                TextAlign::Left,
+            );
+        }
 
         draw_visualizer(
             canvas,
@@ -763,6 +936,30 @@ fn render_collapsed_content(
             &state.media.visualizer_bars[..5],
             cfg.visualizer_style,
             palette,
+        );
+        return;
+    }
+
+    // Priority 5: Routine Active AI Agent session (< 30s old, shown when no media is playing)
+    if let Some(agent) = recent_agent {
+        let pulse = 0.6 + 0.4 * pulse_phase.sin();
+        let dot_col = palette.accent;
+        let cy = y + h * 0.5;
+        canvas.fill_circle(x + 8.0 * scale, cy, 5.5 * scale, dot_col.with_alpha(0.32 * pulse));
+        canvas.fill_circle(x + 8.0 * scale, cy, 3.0 * scale, dot_col);
+
+        let label = format!("{} · {}", agent.source, agent.status);
+        canvas.draw_text(
+            &label,
+            x + 18.0 * scale,
+            y,
+            (w - 22.0 * scale).max(10.0),
+            h,
+            font,
+            11.5 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
         );
         return;
     }
@@ -989,7 +1186,7 @@ fn render_collapsed_notice(
         canvas.draw_text(
             &notice.title,
             x,
-            y + 24.0 * scale,
+            y + 23.0 * scale,
             w,
             18.0 * scale,
             font,
@@ -1002,7 +1199,7 @@ fn render_collapsed_notice(
             canvas.draw_text(
                 &notice.subtitle,
                 x,
-                y + 42.0 * scale,
+                y + 41.0 * scale,
                 w,
                 16.0 * scale,
                 font,
@@ -1015,7 +1212,7 @@ fn render_collapsed_notice(
         // Bottom "Open" pill
         let open_w = 56.0 * scale;
         let open_h = 20.0 * scale;
-        let open_y = y + h - open_h - 2.0 * scale;
+        let open_y = y + h - open_h - 4.0 * scale;
         let open_hov = is_hovered(hover_pos, x, open_y, open_w, open_h);
         canvas.fill_rounded_rect(
             x,
@@ -1046,7 +1243,11 @@ fn render_collapsed_notice(
                     y,
                     w: (w - 24.0 * scale).max(20.0),
                     h,
-                    action: HitAction::OpenNotificationApp(app.clone()),
+                    action: HitAction::OpenNotification {
+                        app: app.clone(),
+                        title: notice.title.clone(),
+                        activation: notice.activation.clone(),
+                    },
                 });
             }
             list.push(HitRegion {
@@ -1240,7 +1441,11 @@ fn render_collapsed_notice(
                     y,
                     w: (w - 18.0 * scale).max(20.0),
                     h,
-                    action: HitAction::OpenNotificationApp(app.clone()),
+                    action: HitAction::OpenNotification {
+                        app: app.clone(),
+                        title: notice.title.clone(),
+                        activation: notice.activation.clone(),
+                    },
                 });
             }
         }
@@ -1329,7 +1534,7 @@ fn render_expanded_content(
             palette,
             font,
             accent,
-            view.openness,
+            view,
             hover_pos,
             &mut hits,
         ),
@@ -1360,10 +1565,12 @@ fn render_expanded_content(
             bw,
             bh,
             scale,
+            cfg,
             state,
             palette,
             font,
             view.clip_offset,
+            view.clip_filter,
             hover_pos,
             &mut hits,
         ),

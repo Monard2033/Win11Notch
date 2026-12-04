@@ -29,8 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    AnimationSpeed, AppConfig, FontChoice, IslandAlignment, IslandShape, MotionMode, PetKind,
-    RestingMode, SettingsTheme, SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
+    AnimationSpeed, AppConfig, ClipboardViewMode, FontChoice, IslandAlignment, IslandShape,
+    MotionMode, MusicBackgroundStyle, MusicProgressStyle, PetKind, RestingMode, SettingsTheme,
+    SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
 };
 use crate::services::{ai_agents, quick_tools};
 use crate::state::{AppState, AudioCommand, NoticeKind};
@@ -327,6 +328,7 @@ pub(super) enum SliderId {
     OpenSizePercent,
     CornerPercent,
     OpenDelayMs,
+    HoverCloseDelayMs,
     TabScrollDelayMs,
     TaskbarHorizHeight,
     TaskbarVertWidth,
@@ -345,6 +347,9 @@ pub(super) enum Action {
     SetPet(PetKind),
     SetMotion(MotionMode),
     SetVisualizer(VisualizerStyle),
+    SetMusicBackground(MusicBackgroundStyle),
+    SetMusicProgressStyle(MusicProgressStyle),
+    SetClipboardViewMode(ClipboardViewMode),
     SetFont(FontChoice),
     SetSurface(SurfaceStyle),
     SetAnimSpeed(AnimationSpeed),
@@ -382,6 +387,7 @@ pub(super) enum BoolField {
     TaskbarEnabled,
     RunAtStartup,
     LyricsEnabled,
+    ShowSongTitleClosed,
     KeepAwake,
     HigherContrast,
     ReduceMotion,
@@ -1203,6 +1209,10 @@ impl SettingsInner {
                     s.config.open_delay_ms =
                         (50 + ((ratio * 250.0 / 10.0).round() * 10.0) as u32).clamp(50, 300);
                 }
+                SliderId::HoverCloseDelayMs => {
+                    s.config.hover_close_delay_ms =
+                        (80 + ((ratio * 520.0 / 10.0).round() * 10.0) as u32).clamp(80, 600);
+                }
                 SliderId::TabScrollDelayMs => {
                     s.config.tab_scroll_delay_ms =
                         (50 + ((ratio * 130.0 / 10.0).round() * 10.0) as u32).clamp(50, 180);
@@ -1263,6 +1273,9 @@ impl SettingsInner {
                         }
                         BoolField::LyricsEnabled => {
                             s.config.lyrics_enabled = !s.config.lyrics_enabled;
+                        }
+                        BoolField::ShowSongTitleClosed => {
+                            s.config.show_song_title_closed = !s.config.show_song_title_closed;
                         }
                         BoolField::KeepAwake => {
                             s.config.keep_awake_enabled = !s.config.keep_awake_enabled;
@@ -1393,6 +1406,9 @@ impl SettingsInner {
             Action::SetPet(v) => self.mutate_cfg(|c| c.pet = v),
             Action::SetMotion(v) => self.mutate_cfg(|c| c.motion_mode = v),
             Action::SetVisualizer(v) => self.mutate_cfg(|c| c.visualizer_style = v),
+            Action::SetMusicBackground(v) => self.mutate_cfg(|c| c.music_background = v),
+            Action::SetMusicProgressStyle(v) => self.mutate_cfg(|c| c.music_progress_style = v),
+            Action::SetClipboardViewMode(v) => self.mutate_cfg(|c| c.clipboard_view_mode = v),
             Action::SetFont(v) => self.mutate_cfg(|c| c.font_family = v),
             Action::SetSurface(v) => self.mutate_cfg(|c| c.surface = v),
             Action::SetAnimSpeed(v) => self.mutate_cfg(|c| c.animation_speed = v),

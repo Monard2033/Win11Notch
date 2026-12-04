@@ -388,7 +388,7 @@ pub(super) fn draw_live_preview_banner(
         };
         let iy = rect.y + top_off;
         let ir = if preview_open {
-            (6.0 + corner_f * 18.0) * s
+            (6.0 + corner_f * 9.0) * s
         } else {
             (4.0 * s) + corner_f * (ih * 0.5 - 4.0 * s)
         };
@@ -400,7 +400,7 @@ pub(super) fn draw_live_preview_banner(
                 iw,
                 ih,
                 11.0 * s,
-                ir.min(20.0 * s),
+                ir.min(15.0 * s),
                 NotchEdge::Top,
                 p.bg,
                 Some((1.0, p.border)),

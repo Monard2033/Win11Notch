@@ -4,18 +4,22 @@ Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Det
 
 ## Key Features
 
-- **Dynamic Island / MacBook Notch (`src/ui/island_window.rs`)**
-  - Spring-physics pill/notch expansion with 9 surface materials (`Glass`, `Graphite`, `Acrylic`, `Pure Black`, `Rose`, `Lavender`, `Peach`, `Sakura`, `Candy`) and 7 font families.
+- **Dynamic Island / MacBook Notch (`src/ui/island/`)**
+  - Spring-physics pill/notch expansion with **3 Motion cadence tiers** (`Fluid` up to 240Hz via high-res waitable timer, `Balanced` 60/120Hz, `Battery Saver` 30fps), 9 surface materials (`Glass`, `Graphite`, `Acrylic`, `Pure Black`, `Rose`, `Lavender`, `Peach`, `Sakura`, `Candy`), and 7 font families.
+  - Strict fullscreen/maximized stealth capsule mode (`88×5 px` trigger bar, hover-only expansion) with seamless `left`/`bottom`/`right` notch stroke.
   - 5 resting modes (`Clock`, `Pet` with Cat/Dog/Bunny, `Metrics`, `Music Mini`, `Nothing`) and 12 interactive tabs: **Music**, **Controls**, **Alerts**, **Files**, **Clip**, **Timer**, **System**, **Notes**, **Agents**, **Mixer**, **Downloads**, **Tools**.
+  - **Rich Music Card & Synced Rolling Lyrics:** `Album Colours` aurora streaks or `Plain` dark backdrop, 7 progress bar styles (**`YouTube`** red bar + grey thumb dot, `Wave`, `Pixels`, `Comet`, `Song shape`, `Simple`, `Hearts`), optional song title in the closed island, live SMTC timeline extrapolation, and Spotify-style containerless **LRCLIB** rolling lyrics with active-line glow.
+  - **Deep-Link Notifications (`src/services/wpn_activate.rs`):** Captures **Telegram**, **Outlook** (`ms-outlook:` deep-link), **Viber**, **Microsoft Teams**, **Steam**, and other Windows toast notifications with per-app brand colors, filters, and direct chat/message activation via `wpndatabase.db` + `INotificationActivationCallback`.
+  - **2-Mode Clipboard Manager:** Filter by `All`, `Text`, `Images`, or `Files` (`CF_HDROP` + `CF_DIB`/`CF_DIBV5`), switch between **Large Preview Cards** and a **Compact 2-Column Grid**, pin favorites, and click any item to copy and promote it as active for immediate pasting.
   - Drag-and-drop Files Shelf + built-in local Wi-Fi **Send to Phone** HTTP server with native Direct2D QR code.
-- **Top-Bar & Detachable Taskbar (`src/ui/taskbar_window.rs`)**
+- **Top-Bar & Detachable Taskbar (`src/ui/taskbar/`)**
   - Docks seamlessly to **Top Bar** (default, auto-coexisting with the centered Dynamic Island), **Bottom**, **Left**, **Right**, or **Detached (Floating)** in horizontal or vertical orientation.
   - Grab the drag handle (`⋮⋮`) to peel off into a floating bar and drag near any screen edge to snap-dock.
   - Optional Windows `SHAppBarMessage` work-area reservation and safe RAII Windows taskbar replacement (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd` are unconditionally restored on exit, shutdown, or panic).
   - Live running-window enumeration with extracted app icons, pinned apps, media pill, CPU/RAM metrics, volume control, clock, and Start/Notification Center triggers.
 - **Click-Through Gamer Telemetry Strip (`src/ui/gamer_overlay.rs`)**
   - Lightweight FPS, CPU, GPU, RAM, and Network HUD strip (fullscreen-only or always-on).
-- **Native Dark/Light Settings Window (`src/ui/settings_window.rs`)**
+- **Native Dark/Light Settings Window (`src/ui/settings/`)**
   - Unified continuous multi-section scrolling at up to 240 Hz with viewport culling, bold cross-section dividers, draggable scrollbar, two-way sidebar sync, live interactive previews, and 11 categorized sections (`General`, `Appearance`, `Island`, `Taskbar`, `Panels`, `HUDs & Audio`, `Gaming`, `Streaming`, `AI Agents`, `Utilities`, `About`).
 - **Capture Privacy & Streaming**
   - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` toggle across all 4 windows + OBS WebSocket probe.
@@ -28,7 +32,7 @@ Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Det
 |---|---|---|
 | Core | `src/config.rs`, `src/state.rs`, `src/theme.rs` | Persisted JSON config (`%APPDATA%\NotchMonard\config.json`), shared state, palettes, spring physics |
 | Win32 / Graphics | `src/win32/{d2d,dpi,hotkeys,taskbar_ctrl,tray}.rs` | Direct2D/DirectWrite/WIC layered surfaces, Per-Monitor DPI v2, global hotkeys, AppBar & taskbar guard, procedural tray icon |
-| Background Services | `src/services/*.rs` | Media (SMTC), Audio/WASAPI mixer, System Monitor, Clipboard history, Files Shelf & Send-to-Phone, Timer/Pomodoro, Downloads watcher, Scratchpad, AI Agents hook server, Quick Tools |
+| Background Services | `src/services/*.rs` | Media (SMTC), Audio/WASAPI mixer, System Monitor, Clipboard history, Files Shelf & Send-to-Phone, Timer/Pomodoro, Downloads watcher, Scratchpad, AI Agents hook server, Notifications & `wpn_activate` deep-linking, Live Lyrics (LRCLIB), Quick Tools |
 | Native UI | `src/ui/{island,taskbar,settings,start_menu}/`, `gamer_overlay.rs`, `color_picker_overlay.rs`, `icons.rs` | Event-driven Direct2D windows, Mini Start search launcher, interactive 15×15 Color Picker loupe, 46 monochrome vector icons |
 | Entrypoint | `src/main.rs` | Panic-safe taskbar recovery, single-instance mutex, 1ms timer resolution (`ProcessPowerThrottling` opt-out), `--settings` & `--smoke-test` |
 
@@ -91,5 +95,5 @@ cargo build --release --features uiaccess
 .\target\release\Win11Notch.exe --settings
 
 # Run automated live smoke test & RAM telemetry check (writes %TEMP%\notchmonard_smoke.txt)
-.\target\release\Win11Notch.exe --smoke-test 2500
+.\target\release\Win11Notch.exe --smoke-test-ms 1500
 ```

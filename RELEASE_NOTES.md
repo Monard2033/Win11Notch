@@ -1,4 +1,4 @@
-## Win11Notch v0.3.0
+## Win11Notch v0.3.6
 
 Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,22 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ---
 
-### What's New in v0.3.0
+### What's New in v0.3.6
+
+- **240Hz High-Refresh Motion Tiers:** Added **Motion** cadence tiers (`Fluid` up to 240Hz, `Balanced` 60/120Hz, `Battery Saver` 30fps) powered by `CreateWaitableTimerExW` (`HIGH_RESOLUTION`) + DWM `DwmFlush` cadence pacing for buttery-smooth notch animations on 120Hz–280Hz monitors.
+- **Music Card Refresh, 7 Progress Bar Styles & Rolling Lyrics:**
+  - Added **Album Colours** aurora background mode alongside **Plain** surface, **YouTube** red progress bar with neutral grey position thumb (set as default, plus `Wave`, `Pixels`, `Comet`, `Song shape`, `Simple`, and `Hearts` — with `Wave` NaN geometry fix), and **Show song title in closed island** toggle (respecting fullscreen stealth).
+  - Live SMTC `LastUpdatedTime` timeline extrapolation + **LRCLIB** YouTube title cleanup + containerless **Spotify-style smooth rolling lyrics** with active-line radial glow and `0.08s` lead sync.
+- **Deep-Link Notification Activation & Extended App Support:**
+  - Added **Outlook** (`New Outlook` `ms-outlook:` protocol & Classic `OUTLOOK.EXE`), **Viber**, **Microsoft Teams**, and **Steam** notification normalization, brand accent colors, and exclusion aliases.
+  - Added `wpndatabase.db` + `INotificationActivationCallback` + protocol URI deep-linking so clicking a **Telegram** chat or **Outlook** email notification opens that exact conversation/message instead of just focusing the app window.
+- **Clipboard Section Rework (2 View Modes & Category Filters):**
+  - Added **`All` / `Text` / `Images` / `Files`** filter pills, **`Cards`** (3 large horizontal preview cards with color-coded headers, wrapped text, large `240×150` image thumbnails, file badges, and relative age) and **`Compact list`** (2×3 compact tile grid) switchable via the top-right toggle or **Settings → Panels & Utilities**.
+  - Clicking any item immediately copies it (including `CF_HDROP` file list support) and promotes it to the active `#1` (`Now` / `Ready`) slot for instant pasting.
+- **Fullscreen Stealth & Priority Polish:**
+  - Strict `hide_in_fullscreen` stealth collapse eliminates idle-pet flashes when closing the island over fullscreen/maximized apps, removes the `top: 0` border seam on open notch strokes, and prioritizes **Playing Media** above routine `Antigravity · running` status in the closed island (reserving interruption for urgent `needs_attention` / `error` prompts).
+
+### Previous Highlights (v0.3.0)
 
 - **Official Windows Installer (`Win11Notch-0.3.0-Setup.exe`):** Inno Setup 6.7 installer targeting `C:\Program Files\Win11Notch\`, bundling all custom SIL-OFL font files (`Geist`, `Inter`, `Manrope`, `Noto Sans`, `Nunito`, `Roboto`), icons, documentation (`README.md`, `LICENSE`, `PRIVACY.md`, `SECURITY.md`), optional autostart, and graceful upgrade/uninstall hooks.
 - **Unified 240Hz Scrollable Settings UI:** Scroll seamlessly through all 11 Settings sections with bold cross-section dividers, draggable scrollbar, bidirectional sidebar highlighting, animated section gliding, viewport culling, and `D2D1_PRESENT_OPTIONS_IMMEDIATELY` + 4ms smooth scrolling for 240Hz displays.
@@ -53,6 +68,6 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ### Installation
 
-1. **Recommended (Full Installer):** Download **`Win11Notch-0.3.0-Setup.exe`** and run it to install into **`C:\Program Files\Win11Notch\`** (includes `Win11Notch.exe`, all bundled `assets\fonts\*.ttf`, and docs).
-2. **Portable ZIP:** Or download **`Win11Notch-v0.3.0-win64.zip`**, extract anywhere, and run **`Win11Notch.exe`**.
+1. **Recommended (Full Installer):** Download **`Win11Notch-0.3.6-Setup.exe`** and run it to install into **`C:\Program Files\Win11Notch\`** (includes `Win11Notch.exe`, all bundled `assets\fonts\*.ttf`, and docs).
+2. **Portable ZIP:** Or download **`Win11Notch-v0.3.6-win64.zip`**, extract anywhere, and run **`Win11Notch.exe`**.
 3. *(Optional)* Use `--settings` to open Settings immediately, or press `Alt + Shift + S` anytime.

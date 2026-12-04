@@ -1,11 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{size_of, ManuallyDrop};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows::core::{HRESULT, HSTRING, Interface};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{
     COLORREF, D2DERR_RECREATE_TARGET, HWND, POINT, RECT, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK,
 };
@@ -16,13 +17,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1DCRenderTarget, ID2D1Factory,
-    ID2D1GradientStopCollection, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
-    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    ID2D1Geometry, ID2D1GradientStopCollection, ID2D1HwndRenderTarget, ID2D1Layer,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
@@ -183,6 +185,7 @@ pub struct LayeredSurface {
     solid_brush: Option<ID2D1SolidColorBrush>,
     bitmap_cache: RefCell<HashMap<u64, ID2D1Bitmap>>,
     radial_cache: RefCell<HashMap<u64, ID2D1RadialGradientBrush>>,
+    clip_layer: RefCell<Option<ID2D1Layer>>,
     mem_dc: HDC,
     bitmap: HBITMAP,
     old_obj: HGDIOBJ,
@@ -250,6 +253,7 @@ impl LayeredSurface {
                 solid_brush,
                 bitmap_cache: RefCell::new(HashMap::new()),
                 radial_cache: RefCell::new(HashMap::new()),
+                clip_layer: RefCell::new(None),
                 mem_dc,
                 bitmap,
                 old_obj,
@@ -346,6 +350,7 @@ impl LayeredSurface {
             Some(&engine.text_formats),
             Some(&self.bitmap_cache),
             Some(&self.radial_cache),
+            Some(&self.clip_layer),
         )
     }
 
@@ -528,6 +533,7 @@ impl HwndD2dSurface {
             Some(&engine.text_formats),
             Some(&self.bitmap_cache),
             Some(&self.radial_cache),
+            None,
         )
     }
 
@@ -740,6 +746,7 @@ pub struct Canvas<'a> {
     text_formats: Option<&'a RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>>,
     bitmap_cache: Option<&'a RefCell<HashMap<u64, ID2D1Bitmap>>>,
     radial_cache: Option<&'a RefCell<HashMap<u64, ID2D1RadialGradientBrush>>>,
+    clip_layer: Option<&'a RefCell<Option<ID2D1Layer>>>,
     alpha_mul: Cell<f32>,
 }
 
@@ -759,6 +766,7 @@ impl<'a> Canvas<'a> {
             text_formats: None,
             bitmap_cache: None,
             radial_cache: None,
+            clip_layer: None,
             alpha_mul: Cell::new(1.0),
         }
     }
@@ -774,6 +782,7 @@ impl<'a> Canvas<'a> {
         text_formats: Option<&'a RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>>,
         bitmap_cache: Option<&'a RefCell<HashMap<u64, ID2D1Bitmap>>>,
         radial_cache: Option<&'a RefCell<HashMap<u64, ID2D1RadialGradientBrush>>>,
+        clip_layer: Option<&'a RefCell<Option<ID2D1Layer>>>,
     ) -> Self {
         Self {
             rt,
@@ -785,6 +794,7 @@ impl<'a> Canvas<'a> {
             text_formats,
             bitmap_cache,
             radial_cache,
+            clip_layer,
             alpha_mul: Cell::new(1.0),
         }
     }
@@ -1148,9 +1158,76 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draw a silky MacBook-style concave-shoulder cubic Bezier notch silhouette anchored to `edge`.
+    /// Draw a crisp vector heart centered at `(cx, cy)` with width/height ~`size`.
+    pub fn draw_heart(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        fill: Rgba,
+        stroke: Option<(f32, Rgba)>,
+    ) {
+        if size <= 1.0 {
+            return;
+        }
+        let s = size * 0.5;
+        let pt = |nx: f32, ny: f32| D2D_POINT_2F {
+            x: cx + nx * s,
+            y: cy + ny * s,
+        };
+        unsafe {
+            let Ok(geom) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            sink.BeginFigure(pt(0.0, 0.90), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(-1.05, 0.22),
+                point2: pt(-1.12, -0.78),
+                point3: pt(-0.48, -0.82),
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(-0.18, -0.84),
+                point2: pt(-0.02, -0.58),
+                point3: pt(0.0, -0.42),
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(0.02, -0.58),
+                point2: pt(0.18, -0.84),
+                point3: pt(0.48, -0.82),
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(1.12, -0.78),
+                point2: pt(1.05, 0.22),
+                point3: pt(0.0, 0.90),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            if fill.a > 0.001 {
+                if let Some(brush) = self.solid_brush(fill) {
+                    self.rt.FillGeometry(&geom, &brush, None);
+                }
+            }
+            if let Some((sw, scol)) = stroke {
+                if sw > 0.0 && scol.a > 0.001 {
+                    if let Some(brush) = self.solid_brush(scol) {
+                        self.rt.DrawGeometry(&geom, &brush, sw, self.round_stroke);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Build a MacBook-style concave-shoulder cubic Bezier notch geometry anchored to `edge`.
+    /// When `closed_fill` is `true`, includes the straight seam along `edge` and closes the figure
+    /// (for fills and clips). When `closed_fill` is `false`, omits the `v = 0` seam and leaves the
+    /// path open so border strokes draw only left/bottom/right edges (no line along `top: 0`).
     #[allow(clippy::too_many_arguments)]
-    pub fn fill_notch_path(
+    fn build_notch_path_ex(
         &self,
         x: f32,
         y: f32,
@@ -1159,11 +1236,10 @@ impl<'a> Canvas<'a> {
         shoulder_r: f32,
         bottom_r: f32,
         edge: NotchEdge,
-        fill: Rgba,
-        border: Option<(f32, Rgba)>,
-    ) {
+        closed_fill: bool,
+    ) -> Option<ID2D1PathGeometry> {
         if w <= 2.0 || h <= 2.0 {
-            return;
+            return None;
         }
         // Circular arc Bezier kappa constant (~4/3 * tan(pi/8))
         const K: f32 = 0.552_284_8;
@@ -1196,18 +1272,17 @@ impl<'a> Canvas<'a> {
         };
 
         unsafe {
-            let Ok(geom) = self.factory.CreatePathGeometry() else {
-                return;
-            };
-            let Ok(sink) = geom.Open() else {
-                return;
-            };
+            let geom = self.factory.CreatePathGeometry().ok()?;
+            let sink = geom.Open().ok()?;
 
-            // Start at left anchor flare (0, 0) along the screen edge
-            sink.BeginFigure(map_pt(0.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
-
-            // Flat edge along the screen boundary to right anchor flare (span, 0)
-            sink.AddLine(map_pt(span, 0.0));
+            if closed_fill {
+                // Start at left anchor flare (0, 0) and draw flat seam along the screen edge to (span, 0)
+                sink.BeginFigure(map_pt(0.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(map_pt(span, 0.0));
+            } else {
+                // Start directly at right anchor flare (span, 0) so the v=0 top seam is never stroked
+                sink.BeginFigure(map_pt(span, 0.0), D2D1_FIGURE_BEGIN_HOLLOW);
+            }
 
             // Right concave shoulder curve from (span, 0) -> (span - sr, sr)
             if sr > 0.01 {
@@ -1254,20 +1329,63 @@ impl<'a> Canvas<'a> {
                 });
             }
 
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            if sink.Close().is_err() {
-                return;
-            }
+            sink.EndFigure(if closed_fill {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+            sink.Close().ok()?;
+            Some(geom)
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_notch_path(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        shoulder_r: f32,
+        bottom_r: f32,
+        edge: NotchEdge,
+    ) -> Option<ID2D1PathGeometry> {
+        self.build_notch_path_ex(x, y, w, h, shoulder_r, bottom_r, edge, true)
+    }
+
+    /// Draw a silky MacBook-style concave-shoulder cubic Bezier notch silhouette anchored to `edge`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_notch_path(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        shoulder_r: f32,
+        bottom_r: f32,
+        edge: NotchEdge,
+        fill: Rgba,
+        border: Option<(f32, Rgba)>,
+    ) {
+        unsafe {
             if fill.a > 0.001 {
-                if let Some(fill_brush) = self.solid_brush(fill) {
-                    self.rt.FillGeometry(&geom, &fill_brush, None);
+                if let Some(fill_geom) =
+                    self.build_notch_path_ex(x, y, w, h, shoulder_r, bottom_r, edge, true)
+                {
+                    if let Some(fill_brush) = self.solid_brush(fill) {
+                        self.rt.FillGeometry(&fill_geom, &fill_brush, None);
+                    }
                 }
             }
             if let Some((stroke_w, border_col)) = border {
                 if stroke_w > 0.0 && border_col.a > 0.001 {
-                    if let Some(stroke_brush) = self.solid_brush(border_col) {
-                        self.rt.DrawGeometry(&geom, &stroke_brush, stroke_w, None);
+                    if let Some(stroke_geom) =
+                        self.build_notch_path_ex(x, y, w, h, shoulder_r, bottom_r, edge, false)
+                    {
+                        if let Some(stroke_brush) = self.solid_brush(border_col) {
+                            self.rt
+                                .DrawGeometry(&stroke_geom, &stroke_brush, stroke_w, None);
+                        }
                     }
                 }
             }
@@ -1680,6 +1798,118 @@ impl<'a> Canvas<'a> {
             self.rt.PopAxisAlignedClip();
         }
     }
+
+    /// Push a leak-free Direct2D geometric mask layer clip onto the render target stack.
+    fn push_geometry_clip(&self, x: f32, y: f32, w: f32, h: f32, geom: &ID2D1Geometry) -> bool {
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        unsafe {
+            let layer: ID2D1Layer = if let Some(cache) = self.clip_layer {
+                let mut slot = cache.borrow_mut();
+                if let Some(existing) = slot.as_ref() {
+                    existing.clone()
+                } else {
+                    let Ok(created) = self.rt.CreateLayer(None) else {
+                        return false;
+                    };
+                    *slot = Some(created.clone());
+                    created
+                }
+            } else {
+                let Ok(created) = self.rt.CreateLayer(None) else {
+                    return false;
+                };
+                created
+            };
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                geometricMask: ManuallyDrop::new(Some(geom.clone())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: 0.0,
+                    M32: 0.0,
+                },
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.rt.PushLayer(&params, &layer);
+            ManuallyDrop::drop(&mut params.geometricMask);
+            true
+        }
+    }
+
+    /// Push a geometric mask layer clip matching the concave-shoulder notch silhouette.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_notch_clip(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        shoulder_r: f32,
+        bottom_r: f32,
+        edge: NotchEdge,
+    ) -> bool {
+        let Some(path) = self.build_notch_path(x, y, w, h, shoulder_r, bottom_r, edge) else {
+            return false;
+        };
+        let Ok(geom) = path.cast::<ID2D1Geometry>() else {
+            return false;
+        };
+        self.push_geometry_clip(x, y, w, h, &geom)
+    }
+
+    /// Push a geometric mask layer clip matching a rounded rectangle silhouette.
+    pub fn push_rounded_rect_clip(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rx: f32,
+        ry: f32,
+    ) -> bool {
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rx.max(0.0).min(w * 0.5),
+            radiusY: ry.max(0.0).min(h * 0.5),
+        };
+        unsafe {
+            let Ok(rr_geom) = self.factory.CreateRoundedRectangleGeometry(&rr) else {
+                return false;
+            };
+            let Ok(geom) = rr_geom.cast::<ID2D1Geometry>() else {
+                return false;
+            };
+            self.push_geometry_clip(x, y, w, h, &geom)
+        }
+    }
+
+    /// Pop a previously pushed geometric mask layer clip.
+    pub fn pop_layer_clip(&self) {
+        unsafe {
+            self.rt.PopLayer();
+        }
+    }
 }
 
 /// Fast sampled average of vibrant pixels from straight-alpha RGBA8 album art.
@@ -1727,6 +1957,78 @@ pub fn extract_dominant_color(rgba: &[u8]) -> Rgba {
         (sum_b / (total_w * 255.0)).clamp(0.0, 1.0),
         1.0,
     )
+}
+
+/// Extract 4 quadrant-sampled vibrant colors from straight-alpha RGBA8 album art for
+/// NotchPixel-style multi-color aurora background streaks.
+pub fn extract_album_palette(w: u32, h: u32, rgba: &[u8]) -> [Rgba; 4] {
+    let dom = extract_dominant_color(rgba);
+    if w < 2 || h < 2 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        return [dom; 4];
+    }
+
+    let sample_quad = |x0: u32, x1: u32, y0: u32, y1: u32| -> Rgba {
+        let step_x = ((x1 - x0) / 16).max(1);
+        let step_y = ((y1 - y0) / 16).max(1);
+        let mut sr = 0.0f32;
+        let mut sg = 0.0f32;
+        let mut sb = 0.0f32;
+        let mut tw = 0.0f32;
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if off + 3 < rgba.len() {
+                    let r = rgba[off] as f32;
+                    let g = rgba[off + 1] as f32;
+                    let b = rgba[off + 2] as f32;
+                    let a = rgba[off + 3];
+                    if a >= 64 {
+                        let max_c = r.max(g).max(b);
+                        let min_c = r.min(g).min(b);
+                        if max_c >= 22.0 {
+                            let sat = (max_c - min_c) / max_c.max(1.0);
+                            let weight = sat * sat * 5.0 + 0.06;
+                            sr += r * weight;
+                            sg += g * weight;
+                            sb += b * weight;
+                            tw += weight;
+                        }
+                    }
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        if tw <= 0.001 {
+            return dom;
+        }
+        let mut col = Rgba::new(
+            (sr / (tw * 255.0)).clamp(0.0, 1.0),
+            (sg / (tw * 255.0)).clamp(0.0, 1.0),
+            (sb / (tw * 255.0)).clamp(0.0, 1.0),
+            1.0,
+        );
+        // Lift dark covers slightly so streaks stay softly visible over dark surfaces
+        let peak = col.r.max(col.g).max(col.b);
+        if peak > 0.02 && peak < 0.55 {
+            let boost = 0.55 / peak;
+            col.r = (col.r * boost).min(1.0);
+            col.g = (col.g * boost).min(1.0);
+            col.b = (col.b * boost).min(1.0);
+        }
+        col
+    };
+
+    let mx = w / 2;
+    let my = h / 2;
+    [
+        sample_quad(0, mx, 0, my),
+        sample_quad(mx, w, 0, my),
+        sample_quad(0, mx, my, h),
+        sample_quad(mx, w, my, h),
+    ]
 }
 
 fn find_fonts_dir() -> Option<PathBuf> {
