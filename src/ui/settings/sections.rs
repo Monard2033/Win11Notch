@@ -235,7 +235,7 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .collect();
     b.segmented_row(
         "Progress bar",
-        "YouTube red bar; Wave ripples when playing; Pixels shimmer; Comet sheds sparks; Song shape bars; Simple line; Hearts fill",
+        "YouTube One UI layered wave + ring; Wave ripples; Pixels shimmer; Comet sparks; Song shape; Simple; Hearts",
         &progress_styles,
     );
 }

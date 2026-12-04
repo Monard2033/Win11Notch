@@ -1,6 +1,6 @@
 [package]
 name = "notch_monard"
-version = "0.3.6"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Monard2033/Win11Notch"
@@ -34,6 +34,7 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Win32_System_Ole",
+    "Win32_System_Wmi",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Power",

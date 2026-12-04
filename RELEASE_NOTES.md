@@ -1,4 +1,4 @@
-## Win11Notch v0.3.6
+## Win11Notch v0.4.0
 
 Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,21 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ---
 
-### What's New in v0.3.6
+### What's New in v0.4.0
+
+- **Interactive Monitor Brightness Slider (`src/services/brightness.rs`):**
+  - Replaced the static `CPU %` vertical pill in the **Controls** tab with a live draggable & wheel-adjustable **Monitor Brightness** vertical slider (paired alongside **Master Volume**).
+  - Supports internal laptop displays via Windows COM WMI (`ROOT\WMI` `WmiMonitorBrightness` / `WmiSetBrightness`) with automatic `dxva2.dll` DDC/CI fallback for external monitors, external-change sync, and live brightness HUD feedback.
+- **Live Windows & OEM Power Plan Synchronization (`src/services/system_monitor.rs`):**
+  - Fixed the **Controls** tab `Battery | Balanced | Performance` selector so the active pill reflects the real active Windows power scheme (`powrprof.dll` `PowerGetActiveScheme`) instead of staying stuck on `Balanced`.
+  - Added dynamic OEM power plan resolution (`powercfg /list` fallback for laptop vendor schemes like OEM `Performance`) and asynchronous plan switching.
+- **2-Zone Mouse Wheel Split & Section Scrollbars:**
+  - Scrolling with the cursor over the **top section strip** switches between the 12 Island tabs, while scrolling **inside any section body** locks focus to that section and scrolls its internal list (`Alerts`, `Files`, `Clipboard`, `System`, `Agents`, `Mixer`, `Downloads`) with visual scrollbar indicators.
+  - In **Mixer**, when more than 4 audio sessions are present, scrolling over **App Sessions** cleanly scrolls the session list instead of changing volume accidentally.
+- **Samsung One UI 9 Style `YouTube` Media Progress Bar:**
+  - Redesigned the `YouTube` progress style with dual layered coral-red animated wave ribbons above the active track and a crisp white-ringed red thumb, clearly distinguishing it from `Simple`.
+
+### Previous Highlights (v0.3.6)
 
 - **240Hz High-Refresh Motion Tiers:** Added **Motion** cadence tiers (`Fluid` up to 240Hz, `Balanced` 60/120Hz, `Battery Saver` 30fps) powered by `CreateWaitableTimerExW` (`HIGH_RESOLUTION`) + DWM `DwmFlush` cadence pacing for buttery-smooth notch animations on 120Hz–280Hz monitors.
 - **Music Card Refresh, 7 Progress Bar Styles & Rolling Lyrics:**
@@ -68,6 +82,6 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ### Installation
 
-1. **Recommended (Full Installer):** Download **`Win11Notch-0.3.6-Setup.exe`** and run it to install into **`C:\Program Files\Win11Notch\`** (includes `Win11Notch.exe`, all bundled `assets\fonts\*.ttf`, and docs).
-2. **Portable ZIP:** Or download **`Win11Notch-v0.3.6-win64.zip`**, extract anywhere, and run **`Win11Notch.exe`**.
+1. **Recommended (Full Installer):** Download **`Win11Notch-0.4.0-Setup.exe`** and run it to install into **`C:\Program Files\Win11Notch\`** (includes `Win11Notch.exe`, all bundled `assets\fonts\*.ttf`, and docs).
+2. **Portable ZIP:** Or download **`Win11Notch-v0.4.0-win64.zip`**, extract anywhere, and run **`Win11Notch.exe`**.
 3. *(Optional)* Use `--settings` to open Settings immediately, or press `Alt + Shift + S` anytime.

@@ -6,7 +6,9 @@ use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{self, IconId};
 use crate::win32::d2d::{Canvas, TextAlign};
 
-use super::tabs_secondary::{draw_icon_pill, draw_icon_text_pill, draw_small_pill, draw_volume_row};
+use super::tabs_secondary::{
+    draw_icon_pill, draw_icon_text_pill, draw_list_scrollbar, draw_small_pill, draw_volume_row,
+};
 use super::{
     format_bytes, format_mmss, is_hovered, notice_kind_color, parse_hex_rgba, push_hit,
     ClipboardFilter, HitAction, HitRegion, LocalUiView, RenderSnapshot,
@@ -840,6 +842,23 @@ fn wave_envelope(t: f32) -> f32 {
     (t * std::f32::consts::PI).sin().max(0.0).sqrt()
 }
 
+/// Non-negative `0.0..=1.0` organic wave height used for Samsung One UI style layered progress ribbons.
+#[inline]
+fn oneui_wave_height(t: f32, u: f32, phase: f32, secondary: bool) -> f32 {
+    let env = wave_envelope(t);
+    let (h1, h2) = if secondary {
+        let a = 0.5 + 0.5 * (u * 1.10 - phase * 0.78 + 0.85).sin();
+        let b = 0.5 + 0.5 * (u * 2.15 + phase * 0.52 + 2.10).sin();
+        (a, b)
+    } else {
+        let a = 0.5 + 0.5 * (u * 1.25 - phase * 0.95).sin();
+        let b = 0.5 + 0.5 * (u * 2.45 + phase * 0.60 + 1.05).sin();
+        (a, b)
+    };
+    let lobe = (0.64 * h1 + 0.36 * h2).clamp(0.0, 1.0);
+    (env * (0.28 + 0.72 * lobe)).clamp(0.0, 1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_music_progress_bar(
     canvas: &Canvas<'_>,
@@ -865,38 +884,66 @@ fn draw_music_progress_bar(
     match style {
         MusicProgressStyle::YouTube => {
             let track_h = (3.0 * scale).max(2.2);
-            let yt_red = Rgba::from_rgb_u8(255, 0, 51);
-            let yt_red_tip = Rgba::from_rgb_u8(255, 38, 92);
-            let yt_grey_track = Rgba::from_rgb_u8(152, 155, 166).with_alpha(0.36);
-            let yt_grey_dot = Rgba::from_rgb_u8(196, 200, 208);
+            let base_y = cy + 1.2 * scale;
+            let yt_red = Rgba::from_rgb_u8(255, 42, 72);
+            let yt_coral_front = Rgba::from_rgb_u8(255, 76, 98).with_alpha(0.76);
+            let yt_pink_back = Rgba::from_rgb_u8(255, 132, 148).with_alpha(0.50);
+            let yt_grey_track = Rgba::from_rgb_u8(168, 174, 186).with_alpha(0.38);
 
-            // Full remaining/unplayed grey track across the bar
-            canvas.draw_rounded_bar(x, cy - track_h * 0.5, w, track_h, yt_grey_track);
+            // Remaining/unplayed grey pill track
+            if p < 0.996 {
+                let rem_x = px.max(x);
+                let rem_w = (x + w - rem_x).max(track_h);
+                canvas.draw_rounded_bar(rem_x, base_y - track_h * 0.5, rem_w, track_h, yt_grey_track);
+            }
 
-            // Played segment in crisp YouTube red with a smooth coral-pink highlight near the head
+            // Played One UI 9 layered coral-red wave ribbon rising smoothly above the baseline
             let played_w = (px - x).max(0.0);
             if p > 0.002 && played_w > 0.5 {
                 let fill_w = played_w.max(track_h).min(w);
-                canvas.draw_rounded_bar(x, cy - track_h * 0.5, fill_w, track_h, yt_red);
-                if fill_w > track_h * 4.0 {
-                    let tip_span = (fill_w * 0.28).clamp(track_h * 2.0, 32.0 * scale);
-                    for step in 0..4 {
-                        let frac = 1.0 - step as f32 * 0.22;
-                        let seg_w = (tip_span * frac).max(track_h);
-                        canvas.draw_rounded_bar(
-                            x + fill_w - seg_w,
-                            cy - track_h * 0.5,
-                            seg_w,
-                            track_h,
-                            yt_red_tip.with_alpha(0.18),
-                        );
+                if is_playing && fill_w > 12.0 * scale {
+                    let width_gain = (fill_w / (32.0 * scale)).clamp(0.0, 1.0);
+                    let viz_energy = if viz_bars.is_empty() {
+                        0.72
+                    } else {
+                        let sum: f32 = viz_bars.iter().take(6).copied().sum();
+                        (0.58 + 0.42 * (sum / viz_bars.len().min(6) as f32)).clamp(0.45, 1.0)
+                    };
+                    let max_amp = ((base_y - y) + 1.5 * scale)
+                        .clamp(5.0 * scale, 10.5 * scale)
+                        * width_gain
+                        * viz_energy;
+                    let steps = ((fill_w / (2.5 * scale)).ceil() as usize).clamp(12, 96);
+                    let freq_scale = 24.0 * scale.max(0.8);
+
+                    let mut back_pts = Vec::with_capacity(steps + 3);
+                    let mut front_pts = Vec::with_capacity(steps + 3);
+                    back_pts.push((x, base_y));
+                    front_pts.push((x, base_y));
+                    for i in 0..=steps {
+                        let t = i as f32 / steps as f32;
+                        let sx = x + fill_w * t;
+                        let u = (sx - x) / freq_scale;
+                        let dy_back = oneui_wave_height(t, u, phase, true) * max_amp;
+                        let dy_front = oneui_wave_height(t, u, phase, false) * (max_amp * 0.74);
+                        back_pts.push((sx, base_y - dy_back));
+                        front_pts.push((sx, base_y - dy_front));
                     }
+                    back_pts.push((x + fill_w, base_y));
+                    front_pts.push((x + fill_w, base_y));
+
+                    canvas.fill_polygon(&back_pts, yt_pink_back);
+                    canvas.fill_polygon(&front_pts, yt_coral_front);
                 }
+
+                // Crisp solid One UI / YouTube red baseline bar
+                canvas.draw_rounded_bar(x, base_y - track_h * 0.5, fill_w, track_h, yt_red);
             }
 
-            // Grey current-position thumb dot with subtle contrast ring
-            canvas.fill_circle(px, cy, 5.1 * scale, Rgba::BLACK.with_alpha(0.42));
-            canvas.fill_circle(px, cy, 4.2 * scale, yt_grey_dot);
+            // One UI 9 thumb: white outer ring with solid red center dot
+            canvas.fill_circle(px, base_y, 6.2 * scale, Rgba::BLACK.with_alpha(0.38));
+            canvas.fill_circle(px, base_y, 5.3 * scale, Rgba::WHITE);
+            canvas.fill_circle(px, base_y, 3.2 * scale, yt_red);
         }
         MusicProgressStyle::SongShape => {
             let mut wave_samples = [0.25f32; 64];
@@ -1140,53 +1187,71 @@ pub(super) fn render_tab_controls(
     let footer_h = 30.0 * scale;
     let body_h = (h - footer_h - gap).max(90.0 * scale);
 
-    // Left: Two tall One UI 7 vertical pill controls (CPU/Power telemetry pill + interactive Volume pill)
+    // Left: Two tall One UI 7 vertical pill controls (interactive Brightness pill + interactive Volume pill)
     let pill_w = (w * 0.135).clamp(46.0 * scale, 66.0 * scale);
     let pill_r = (pill_w * 0.44).min(24.0 * scale);
     let pills_total_w = pill_w * 2.0 + gap;
 
-    // Pill 1: System / CPU Load vertical pill (clicking opens System tab)
-    let cpu_ratio = (state.stats.cpu_percent / 100.0).clamp(0.0, 1.0);
-    let cpu_x = x;
-    let cpu_hov = is_hovered(hover_pos, cpu_x, y, pill_w, body_h);
-    let pill_bg = Rgba::WHITE.with_alpha(if cpu_hov { 0.11 } else { 0.065 });
+    // Pill 1: Interactive Vertical Monitor Brightness pill
+    let bright_pct = state.stats.brightness_percent.unwrap_or(100).min(100);
+    let bright_ratio = (bright_pct as f32 / 100.0).clamp(0.0, 1.0);
+    let bright_x = x;
+    let bright_hov = is_hovered(hover_pos, bright_x, y, pill_w, body_h);
+    let pill_bg = Rgba::WHITE.with_alpha(if bright_hov { 0.11 } else { 0.065 });
     let pill_border = Rgba::WHITE.with_alpha(0.11);
-    canvas.fill_rounded_rect(cpu_x, y, pill_w, body_h, pill_r, pill_r, pill_bg);
-    if cpu_ratio > 0.02 {
-        let fill_h = (body_h * cpu_ratio).max(pill_r * 1.4).min(body_h);
+    canvas.fill_rounded_rect(bright_x, y, pill_w, body_h, pill_r, pill_r, pill_bg);
+    if bright_ratio > 0.02 {
+        let fill_h = (body_h * bright_ratio).max(pill_r * 1.4).min(body_h);
         canvas.fill_rounded_rect(
-            cpu_x,
+            bright_x,
             y + body_h - fill_h,
             pill_w,
             fill_h,
             pill_r,
             pill_r,
-            palette.accent.with_alpha(0.75),
+            Rgba::WHITE.with_alpha(0.88),
         );
     }
-    canvas.stroke_rounded_rect(cpu_x, y, pill_w, body_h, pill_r, pill_r, hairline, pill_border);
+    canvas.stroke_rounded_rect(
+        bright_x,
+        y,
+        pill_w,
+        body_h,
+        pill_r,
+        pill_r,
+        hairline,
+        pill_border,
+    );
     canvas.draw_text(
-        &format!("{}%", state.stats.cpu_percent.round() as u32),
-        cpu_x,
+        &format!("{bright_pct}%"),
+        bright_x,
         y + 9.0 * scale,
         pill_w,
         16.0 * scale,
         font,
         10.5 * scale,
         true,
-        palette.text_primary,
+        if bright_ratio > 0.85 {
+            Rgba::from_hex(0x111827)
+        } else {
+            palette.text_primary
+        },
         TextAlign::Center,
     );
     icons::draw_icon(
         canvas,
-        IconId::Cpu,
-        cpu_x + pill_w * 0.5,
+        IconId::Brightness,
+        bright_x + pill_w * 0.5,
         y + body_h - 17.0 * scale,
         15.0 * scale,
-        palette.text_primary,
-        1.5 * scale,
+        if bright_ratio > 0.18 {
+            Rgba::from_hex(0x111827)
+        } else {
+            palette.text_primary
+        },
+        1.6 * scale,
     );
-    push_hit(hits, cpu_x, y, pill_w, body_h, HitAction::SelectTab(IslandTab::System));
+    push_hit(hits, bright_x, y, pill_w, body_h, HitAction::VerticalBrightnessBar);
 
     // Pill 2: Interactive Vertical Master Volume pill
     let vol_x = x + pill_w + gap;
@@ -1412,23 +1477,34 @@ pub(super) fn render_tab_controls(
         ("Balanced", HitAction::SetPowerPlan(1)),
         ("Performance", HitAction::SetPowerPlan(2)),
     ];
+    let active_plan = state.stats.power_plan.unwrap_or(1).min(2) as usize;
     let pad = 3.0 * scale;
     let seg_w = (w - pad * 2.0) / 3.0;
     for (i, (label, act)) in segs.into_iter().enumerate() {
         let sx = x + pad + i as f32 * seg_w;
         let sy = bar_y + pad;
         let sh = footer_h - pad * 2.0;
+        let selected = i == active_plan;
         let hov = is_hovered(hover_pos, sx, sy, seg_w, sh);
-        if hov || i == 1 {
-            canvas.fill_rounded_rect(
-                sx,
-                sy,
-                seg_w,
-                sh,
-                sh * 0.5,
-                sh * 0.5,
-                Rgba::WHITE.with_alpha(if hov { 0.18 } else { 0.11 }),
-            );
+        if selected || hov {
+            let fill = if selected {
+                palette.accent.with_alpha(if hov { 0.34 } else { 0.24 })
+            } else {
+                Rgba::WHITE.with_alpha(0.11)
+            };
+            canvas.fill_rounded_rect(sx, sy, seg_w, sh, sh * 0.5, sh * 0.5, fill);
+            if selected {
+                canvas.stroke_rounded_rect(
+                    sx,
+                    sy,
+                    seg_w,
+                    sh,
+                    sh * 0.5,
+                    sh * 0.5,
+                    hairline,
+                    palette.accent.with_alpha(0.55),
+                );
+            }
         }
         canvas.draw_text(
             label,
@@ -1438,8 +1514,12 @@ pub(super) fn render_tab_controls(
             sh,
             font,
             10.2 * scale,
-            i == 1,
-            palette.text_primary,
+            selected,
+            if selected || hov {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
             TextAlign::Center,
         );
         push_hit(hits, sx, sy, seg_w, sh, act);
@@ -1551,7 +1631,7 @@ pub(super) fn render_tab_notifications(
 
     let row_gap = 5.0 * scale;
     let row_h = ((list_h - row_gap * 3.0) / 4.0).max(26.0 * scale);
-    let start = offset.min(count.saturating_sub(1));
+    let start = offset.min(count.saturating_sub(4));
 
     for (slot, item) in state.notifications.iter().skip(start).take(4).enumerate() {
         let ry = list_y + slot as f32 * (row_h + row_gap);
@@ -1671,6 +1751,7 @@ pub(super) fn render_tab_notifications(
             HitAction::DismissNotification(item.id),
         );
     }
+    draw_list_scrollbar(canvas, x + w + 0.5 * scale, list_y, list_h, start, 4, count, scale);
 }
 
 // --- Tab 4: Files Shelf + Send to Phone QR ---
@@ -1897,8 +1978,10 @@ pub(super) fn render_tab_files(
 
     let row_gap = 4.0 * scale;
     let row_h = ((list_h - row_gap * 3.0) / 4.0).clamp(24.0 * scale, 32.0 * scale);
-    for (idx, file) in state.shelf_files.iter().take(4).enumerate() {
-        let ry = body_y + idx as f32 * (row_h + row_gap);
+    let start = view.files_offset.min(count.saturating_sub(4));
+    for (slot, file) in state.shelf_files.iter().skip(start).take(4).enumerate() {
+        let abs_idx = start + slot;
+        let ry = body_y + slot as f32 * (row_h + row_gap);
         let row_hov = is_hovered(hover_pos, x, ry, w - 50.0 * scale, row_h);
         canvas.fill_rounded_rect(
             x,
@@ -1958,7 +2041,7 @@ pub(super) fn render_tab_files(
             palette.text_muted,
             TextAlign::Right,
         );
-        push_hit(hits, x, ry, w - 50.0 * scale, row_h, HitAction::OpenShelfFile(idx));
+        push_hit(hits, x, ry, w - 50.0 * scale, row_h, HitAction::OpenShelfFile(abs_idx));
 
         // Reveal in Explorer button
         let exp_x = x + w - 48.0 * scale;
@@ -1971,7 +2054,7 @@ pub(super) fn render_tab_files(
             palette.text_secondary,
             1.5 * scale,
         );
-        push_hit(hits, exp_x, ry, 22.0 * scale, row_h, HitAction::RevealShelfFile(idx));
+        push_hit(hits, exp_x, ry, 22.0 * scale, row_h, HitAction::RevealShelfFile(abs_idx));
 
         // Remove button
         let rm_x = x + w - 24.0 * scale;
@@ -1984,8 +2067,9 @@ pub(super) fn render_tab_files(
             palette.danger.with_alpha(0.85),
             1.5 * scale,
         );
-        push_hit(hits, rm_x, ry, 22.0 * scale, row_h, HitAction::RemoveShelfFile(idx));
+        push_hit(hits, rm_x, ry, 22.0 * scale, row_h, HitAction::RemoveShelfFile(abs_idx));
     }
+    draw_list_scrollbar(canvas, x + w + 0.5 * scale, body_y, list_h, start, 4, count, scale);
 
     // Bottom drop-zone hint
     let hy = body_y + list_h + 5.0 * scale;
@@ -3304,7 +3388,10 @@ pub(super) fn draw_qr_matrix(canvas: &Canvas<'_>, x: f32, y: f32, size: f32, mat
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_file_card_info, format_clip_relative_age, wave_envelope, ClipboardFilter};
+    use super::{
+        extract_file_card_info, format_clip_relative_age, oneui_wave_height, wave_envelope,
+        ClipboardFilter,
+    };
     use crate::config::AppConfig;
     use crate::state::SharedState;
 
@@ -3318,6 +3405,19 @@ mod tests {
                 assert!((0.0..=1.0).contains(&e));
             }
             assert!(wave_envelope(1.0) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn oneui_wave_height_is_bounded_and_tapers_to_zero() {
+        for secondary in [false, true] {
+            assert!(oneui_wave_height(0.0, 0.0, 1.5, secondary) < 1e-4);
+            assert!(oneui_wave_height(1.0, 8.0, 1.5, secondary) < 1e-3);
+            for i in 0..=32 {
+                let t = i as f32 / 32.0;
+                let v = oneui_wave_height(t, t * 6.0, 1.25, secondary);
+                assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+            }
         }
     }
 

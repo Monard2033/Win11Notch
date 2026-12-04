@@ -41,8 +41,8 @@ use crate::config::{
     TaskbarPosition,
 };
 use crate::services::{
-    ai_agents, clipboard, downloads, files_shelf, notifications, pet, quick_tools, scratchpad,
-    system_monitor, wpn_activate,
+    ai_agents, brightness, clipboard, downloads, files_shelf, notifications, pet, quick_tools,
+    scratchpad, system_monitor, wpn_activate,
 };
 use crate::state::{
     ActiveNotice, AgentSession, AppState, AudioCommand, AudioState, ClipboardItem, DownloadItem,
@@ -213,6 +213,7 @@ pub(super) enum DragTarget {
     MediaSeek { x: f32, w: f32 },
     MasterVolume { x: f32, w: f32 },
     VerticalMasterVolume { y: f32, h: f32 },
+    VerticalBrightness { y: f32, h: f32 },
     SessionVolume { pid: u32, x: f32, w: f32 },
 }
 
@@ -231,6 +232,7 @@ pub(super) enum HitAction {
     MediaSeekBar,
     MasterVolumeBar,
     VerticalMasterVolumeBar,
+    VerticalBrightnessBar,
     ToggleMasterMute,
     ToggleLyrics,
     ToggleMusicBackground,
@@ -349,9 +351,13 @@ pub(super) struct LocalUiView<'a> {
     pub(super) show_qr: bool,
     pub(super) qr_matrix: Option<&'a [Vec<bool>]>,
     pub(super) notif_offset: usize,
+    pub(super) files_offset: usize,
     pub(super) clip_offset: usize,
     pub(super) clip_filter: ClipboardFilter,
+    pub(super) sys_offset: usize,
+    pub(super) agents_offset: usize,
     pub(super) mixer_offset: usize,
+    pub(super) downloads_offset: usize,
     pub(super) pulse_phase: f32,
     pub(super) dominant_glow: Option<Rgba>,
     pub(super) album_palette: Option<[Rgba; 4]>,
@@ -492,9 +498,13 @@ struct IslandInner {
     show_lyrics: bool,
     qr_cache: Option<(String, Vec<Vec<bool>>)>,
     notif_offset: usize,
+    files_offset: usize,
     clip_offset: usize,
     clip_filter: ClipboardFilter,
+    sys_offset: usize,
+    agents_offset: usize,
     mixer_offset: usize,
+    downloads_offset: usize,
     scroll_accum: i32,
     last_tab_scroll_at: Option<Instant>,
 
@@ -615,9 +625,13 @@ impl IslandWindow {
             show_lyrics: false,
             qr_cache: None,
             notif_offset: 0,
+            files_offset: 0,
             clip_offset: 0,
             clip_filter: ClipboardFilter::All,
+            sys_offset: 0,
+            agents_offset: 0,
             mixer_offset: 0,
+            downloads_offset: 0,
             scroll_accum: 0,
             last_tab_scroll_at: None,
             local_dirty: true,
@@ -1325,7 +1339,10 @@ impl IslandInner {
             && !cfg.reduce_motion
             && matches!(
                 cfg.music_progress_style,
-                MusicProgressStyle::Wave | MusicProgressStyle::Pixels | MusicProgressStyle::Comet
+                MusicProgressStyle::YouTube
+                    | MusicProgressStyle::Wave
+                    | MusicProgressStyle::Pixels
+                    | MusicProgressStyle::Comet
             );
         if (!stealth_mode && (eff_agent_recent || eff_timer_running)) || music_anim_scrubber {
             self.pulse_phase = (self.pulse_phase + dt * 4.2) % (std::f32::consts::TAU * 8.0);
@@ -1624,9 +1641,13 @@ impl IslandInner {
             show_qr: self.show_qr,
             qr_matrix: self.qr_cache.as_ref().map(|(_, m)| m.as_slice()),
             notif_offset: self.notif_offset,
+            files_offset: self.files_offset,
             clip_offset: self.clip_offset,
             clip_filter: self.clip_filter,
+            sys_offset: self.sys_offset,
+            agents_offset: self.agents_offset,
             mixer_offset: self.mixer_offset,
+            downloads_offset: self.downloads_offset,
             pulse_phase: self.pulse_phase,
             dominant_glow,
             album_palette,
@@ -1834,6 +1855,18 @@ impl IslandInner {
                 self.apply_drag(drag, x, y);
                 self.local_dirty = true;
             }
+            HitAction::VerticalBrightnessBar => {
+                let drag = DragTarget::VerticalBrightness {
+                    y: region.y,
+                    h: region.h,
+                };
+                self.dragging = Some(drag);
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+                self.apply_drag(drag, x, y);
+                self.local_dirty = true;
+            }
             HitAction::SessionVolumeBar(pid) => {
                 let drag = DragTarget::SessionVolume {
                     pid,
@@ -1896,121 +1929,259 @@ impl IslandInner {
             return;
         }
 
-        let (reverse_scroll, tab_scroll_delay_ms, active_tab) = match self.state.lock() {
+        if !self.expanded {
+            self.set_expanded(true, false);
+            self.local_dirty = true;
+            return;
+        }
+
+        let (
+            reverse_scroll,
+            tab_scroll_delay_ms,
+            open_size_percent,
+            active_tab,
+            notif_len,
+            files_len,
+            clip_filtered_len,
+            clip_view_mode,
+            proc_len,
+            port_len,
+            agents_len,
+            sessions_len,
+            downloads_len,
+        ) = match self.state.lock() {
             Ok(s) => (
                 s.config.reverse_scroll,
                 s.config.tab_scroll_delay_ms,
+                s.config.open_size_percent,
                 s.active_tab,
+                s.notifications.len(),
+                s.shelf_files.len(),
+                s.clipboard
+                    .iter()
+                    .filter(|c| self.clip_filter.matches(c))
+                    .count(),
+                s.config.clipboard_view_mode,
+                s.stats.top_processes.len(),
+                s.stats.open_ports.len(),
+                s.agents.len(),
+                s.audio.sessions.len(),
+                s.downloads.len(),
             ),
             Err(_) => return,
         };
 
-        let dir: i32 = if delta > 0 { 1 } else { -1 };
+        let dpi_scale = self.cached_mon.scale();
+        let div_y = tab_strip_divider_y(self.body_local_y, dpi_scale, open_size_percent);
+        let zone = classify_wheel_zone(
+            self.hover_pos,
+            self.body_local_x,
+            self.body_local_w,
+            div_y,
+        );
 
-        // If hovering over Master Volume or Mixer slider, adjust volume cleanly
-        if let Some((hx, hy)) = self.hover_pos {
-            if let Some(region) = self.hit_regions.iter().rev().find(|r| r.contains(hx, hy)) {
-                match region.action {
-                    HitAction::MasterVolumeBar | HitAction::VerticalMasterVolumeBar => {
-                        if let Ok(mut s) = self.state.lock() {
-                            let next = (s.audio.master_volume + dir as f32 * 0.05).clamp(0.0, 1.0);
-                            s.audio.master_volume = next;
-                            s.audio.push_command(AudioCommand::SetMasterVolume(next));
-                            s.dirty_island = true;
-                        }
-                        self.local_dirty = true;
+        let vol_dir: i32 = if delta > 0 { 1 } else { -1 };
+        let hovered_hit = self.hover_pos.and_then(|(hx, hy)| {
+            self.hit_regions
+                .iter()
+                .rev()
+                .find(|r| r.contains(hx, hy))
+                .map(|r| r.action.clone())
+        });
+
+        match zone {
+            WheelZone::OrbitControls => {
+                if let Some(HitAction::VerticalMasterVolumeBar) = hovered_hit {
+                    self.adjust_master_volume(vol_dir as f32 * 0.05);
+                }
+                return;
+            }
+            WheelZone::SectionBody => {
+                // Keep focus strictly locked on active_tab when scrolling inside a section body.
+                if let Some(HitAction::MasterVolumeBar) = hovered_hit {
+                    self.adjust_master_volume(vol_dir as f32 * 0.05);
+                    return;
+                }
+                if let Some(HitAction::VerticalBrightnessBar) = hovered_hit {
+                    self.adjust_brightness(vol_dir * 5);
+                    return;
+                }
+                if let Some(HitAction::SessionVolumeBar(pid)) = hovered_hit {
+                    if sessions_len <= 4 {
+                        self.adjust_session_volume(pid, vol_dir as f32 * 0.05);
                         return;
                     }
-                    HitAction::SessionVolumeBar(pid) => {
-                        if let Ok(mut s) = self.state.lock() {
-                            if let Some(sess) = s.audio.sessions.iter_mut().find(|a| a.pid == pid) {
-                                let next = (sess.volume + dir as f32 * 0.05).clamp(0.0, 1.0);
-                                sess.volume = next;
-                                s.audio
-                                    .push_command(AudioCommand::SetSessionVolume(pid, next));
-                                s.dirty_island = true;
-                            }
+                    // When App Sessions exceeds 4 rows, vertical scrolling scrolls the list smoothly.
+                }
+
+                match active_tab {
+                    IslandTab::Notifications => {
+                        if let Some(next) = scroll_list_offset(
+                            self.notif_offset,
+                            notif_len,
+                            4,
+                            delta,
+                            reverse_scroll,
+                            1,
+                        ) {
+                            self.notif_offset = next;
+                            self.local_dirty = true;
                         }
-                        self.local_dirty = true;
-                        return;
+                    }
+                    IslandTab::Files if !self.show_qr => {
+                        if let Some(next) = scroll_list_offset(
+                            self.files_offset,
+                            files_len,
+                            4,
+                            delta,
+                            reverse_scroll,
+                            1,
+                        ) {
+                            self.files_offset = next;
+                            self.local_dirty = true;
+                        }
+                    }
+                    IslandTab::Clipboard => {
+                        let (per_page, step_size) = match clip_view_mode {
+                            ClipboardViewMode::Cards => (3usize, 1usize),
+                            ClipboardViewMode::Compact => (6usize, 2usize),
+                        };
+                        if let Some(next) = scroll_list_offset(
+                            self.clip_offset,
+                            clip_filtered_len,
+                            per_page,
+                            delta,
+                            reverse_scroll,
+                            step_size,
+                        ) {
+                            self.clip_offset = next;
+                            self.local_dirty = true;
+                        }
+                    }
+                    IslandTab::System => {
+                        let total = match self.sys_sub_tab {
+                            SysSubTab::Overview => 0,
+                            SysSubTab::Processes => proc_len,
+                            SysSubTab::Ports => port_len,
+                        };
+                        if let Some(next) =
+                            scroll_list_offset(self.sys_offset, total, 5, delta, reverse_scroll, 1)
+                        {
+                            self.sys_offset = next;
+                            self.local_dirty = true;
+                        }
+                    }
+                    IslandTab::Agents => {
+                        if let Some(next) = scroll_list_offset(
+                            self.agents_offset,
+                            agents_len,
+                            3,
+                            delta,
+                            reverse_scroll,
+                            1,
+                        ) {
+                            self.agents_offset = next;
+                            self.local_dirty = true;
+                        }
+                    }
+                    IslandTab::Mixer => {
+                        if let Some(next) = scroll_list_offset(
+                            self.mixer_offset,
+                            sessions_len,
+                            4,
+                            delta,
+                            reverse_scroll,
+                            1,
+                        ) {
+                            self.mixer_offset = next;
+                            self.local_dirty = true;
+                        }
+                    }
+                    IslandTab::Downloads => {
+                        if let Some(next) = scroll_list_offset(
+                            self.downloads_offset,
+                            downloads_len,
+                            4,
+                            delta,
+                            reverse_scroll,
+                            1,
+                        ) {
+                            self.downloads_offset = next;
+                            self.local_dirty = true;
+                        }
                     }
                     _ => {}
                 }
+                return;
             }
-        }
-
-        // Scroll clipboard cards/tiles directly with wheel when cursor is over the clipboard body
-        if self.expanded && active_tab == IslandTab::Clipboard {
-            let dpi_scale = self.cached_mon.scale();
-            let over_clip_body = self
-                .hover_pos
-                .is_some_and(|(_, hy)| hy >= self.body_local_y + 66.0 * dpi_scale);
-            if over_clip_body {
-                let (filtered_len, view_mode) = self
-                    .state
-                    .lock()
-                    .map(|s| {
-                        let n = s
-                            .clipboard
-                            .iter()
-                            .filter(|c| self.clip_filter.matches(c))
-                            .count();
-                        (n, s.config.clipboard_view_mode)
-                    })
-                    .unwrap_or((0, ClipboardViewMode::Cards));
-                let per_page = match view_mode {
-                    ClipboardViewMode::Cards => 3usize,
-                    ClipboardViewMode::Compact => 6usize,
-                };
-                if filtered_len > per_page {
-                    let step_size = match view_mode {
-                        ClipboardViewMode::Cards => 1i32,
-                        ClipboardViewMode::Compact => 2i32,
-                    };
-                    let wheel_dir = if delta < 0 { 1 } else { -1 };
-                    let eff = if reverse_scroll { -wheel_dir } else { wheel_dir };
-                    let max_off = filtered_len.saturating_sub(per_page) as i32;
-                    let next = (self.clip_offset as i32 + eff * step_size).clamp(0, max_off) as usize;
-                    if next != self.clip_offset {
-                        self.clip_offset = next;
-                        self.local_dirty = true;
-                    }
+            WheelZone::TabStrip => {
+                // Cycle top-level sections when scrolling directly over the top tab strip
+                let hold_ms = tab_scroll_delay_ms.clamp(50, 180) as u64;
+                if self
+                    .last_tab_scroll_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(hold_ms))
+                {
                     return;
                 }
+                self.scroll_accum += delta as i32;
+                if self.scroll_accum.abs() < 120 {
+                    return;
+                }
+                let step = if self.scroll_accum > 0 { 1 } else { -1 };
+                let eff_dir = if reverse_scroll { -step } else { step };
+                self.scroll_accum = 0;
+                self.last_tab_scroll_at = Some(Instant::now());
+
+                let next_tab = if eff_dir > 0 {
+                    active_tab.prev()
+                } else {
+                    active_tab.next()
+                };
+                if let Ok(mut s) = self.state.lock() {
+                    s.active_tab = next_tab;
+                    s.dirty_island = true;
+                }
+                self.local_dirty = true;
             }
         }
+    }
 
-        // Cycle tabs on mouse wheel when expanded (or expand + cycle) with configurable hold delay per section
-        if !self.expanded {
-            self.set_expanded(true, false);
-        } else {
-            let hold_ms = tab_scroll_delay_ms.clamp(50, 180) as u64;
-            if self
-                .last_tab_scroll_at
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(hold_ms))
-            {
-                return;
-            }
-            self.scroll_accum += delta as i32;
-            if self.scroll_accum.abs() < 120 {
-                return;
-            }
-            let step = if self.scroll_accum > 0 { 1 } else { -1 };
-            let eff_dir = if reverse_scroll { -step } else { step };
-            self.scroll_accum = 0;
-            self.last_tab_scroll_at = Some(Instant::now());
+    fn adjust_master_volume(&mut self, delta_vol: f32) {
+        if let Ok(mut s) = self.state.lock() {
+            let next = (s.audio.master_volume + delta_vol).clamp(0.0, 1.0);
+            s.audio.master_volume = next;
+            s.audio.push_command(AudioCommand::SetMasterVolume(next));
+            s.dirty_island = true;
+        }
+        self.local_dirty = true;
+    }
 
-            let next_tab = if eff_dir > 0 {
-                active_tab.prev()
-            } else {
-                active_tab.next()
-            };
-            if let Ok(mut s) = self.state.lock() {
-                s.active_tab = next_tab;
+    fn adjust_session_volume(&mut self, pid: u32, delta_vol: f32) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(sess) = s.audio.sessions.iter_mut().find(|a| a.pid == pid) {
+                let next = (sess.volume + delta_vol).clamp(0.0, 1.0);
+                sess.volume = next;
+                s.audio.push_command(AudioCommand::SetSessionVolume(pid, next));
                 s.dirty_island = true;
             }
         }
         self.local_dirty = true;
+    }
+
+    fn adjust_brightness(&mut self, delta_pct: i32) {
+        let next_pct = if let Ok(mut s) = self.state.lock() {
+            let cur = s.stats.brightness_percent.unwrap_or(100) as i32;
+            let next = (cur + delta_pct).clamp(0, 100) as u32;
+            s.stats.brightness_percent = Some(next);
+            s.dirty_island = true;
+            Some(next)
+        } else {
+            None
+        };
+        if let Some(pct) = next_pct {
+            brightness::request_set(pct);
+            self.local_dirty = true;
+        }
     }
 
     fn handle_drop_files(&mut self, hdrop: HDROP) {
@@ -2053,7 +2224,8 @@ impl IslandInner {
             | DragTarget::SessionVolume { x, w, .. } => {
                 ((mouse_x - x) / w.max(1.0)).clamp(0.0, 1.0)
             }
-            DragTarget::VerticalMasterVolume { y, h } => {
+            DragTarget::VerticalMasterVolume { y, h }
+            | DragTarget::VerticalBrightness { y, h } => {
                 (1.0 - (mouse_y - y) / h.max(1.0)).clamp(0.0, 1.0)
             }
         };
@@ -2073,6 +2245,12 @@ impl IslandInner {
                     s.audio.push_command(AudioCommand::SetMasterVolume(ratio));
                     s.dirty_island = true;
                     s.dirty_taskbar = true;
+                }
+                DragTarget::VerticalBrightness { .. } => {
+                    let pct = (ratio * 100.0).round().clamp(0.0, 100.0) as u32;
+                    s.stats.brightness_percent = Some(pct);
+                    s.dirty_island = true;
+                    brightness::request_set(pct);
                 }
                 DragTarget::SessionVolume { pid, .. } => {
                     if let Some(sess) = s.audio.sessions.iter_mut().find(|a| a.pid == pid) {
@@ -2336,6 +2514,7 @@ impl IslandInner {
                 }
             }
             HitAction::ClearShelfFiles => {
+                self.files_offset = 0;
                 if let Ok(mut s) = self.state.lock() {
                     s.shelf_files.clear();
                     s.dirty_island = true;
@@ -2447,6 +2626,7 @@ impl IslandInner {
             }
             HitAction::SysSelectSubTab(sub) => {
                 self.sys_sub_tab = sub;
+                self.sys_offset = 0;
             }
             HitAction::KillProcess(pid) => {
                 let res = system_monitor::kill_process_by_pid(pid);
@@ -2564,6 +2744,7 @@ impl IslandInner {
                 }
             }
             HitAction::ClearAgents => {
+                self.agents_offset = 0;
                 ai_agents::clear_sessions(&self.state);
             }
             HitAction::ToggleSessionMute(pid) => {
@@ -2640,25 +2821,18 @@ impl IslandInner {
                 }
             }
             HitAction::SetPowerPlan(plan) => {
-                let (guid, label) = match plan {
-                    0 => ("a1841308-3541-4fab-bc81-f71556f20b4a", "Power Saver"),
-                    2 => ("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "High Performance"),
-                    _ => ("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
-                };
-                std::thread::spawn(move || {
-                    use std::os::windows::process::CommandExt;
-                    let _ = std::process::Command::new("powercfg")
-                        .args(["/setactive", guid])
-                        .creation_flags(0x0800_0000)
-                        .status();
-                });
+                let clamped = plan.min(2);
+                let label = system_monitor::apply_power_plan_async(clamped, self.state.clone());
                 if let Ok(mut s) = self.state.lock() {
+                    s.stats.power_plan = Some(clamped);
                     s.push_notice("Power Plan", label, None, NoticeKind::Power);
+                    s.dirty_island = true;
                 }
             }
             HitAction::MediaSeekBar
             | HitAction::MasterVolumeBar
             | HitAction::VerticalMasterVolumeBar
+            | HitAction::VerticalBrightnessBar
             | HitAction::SessionVolumeBar(_) => {}
         }
     }
@@ -2991,7 +3165,7 @@ pub(super) fn notice_kind_color(kind: NoticeKind, palette: &SurfacePalette) -> R
 pub(super) fn notice_kind_icon(kind: NoticeKind) -> IconId {
     match kind {
         NoticeKind::Volume => IconId::VolumeHigh,
-        NoticeKind::Brightness => IconId::Sparkles,
+        NoticeKind::Brightness => IconId::Brightness,
         NoticeKind::Media => IconId::Music,
         NoticeKind::Agent => IconId::Terminal,
         NoticeKind::Timer => IconId::Timer,
@@ -3054,9 +3228,90 @@ pub(super) fn parse_hex_rgba(hex: &str) -> Option<Rgba> {
     Some(Rgba::from_rgb_u8(r, g, b))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WheelZone {
+    OrbitControls,
+    TabStrip,
+    SectionBody,
+}
+
+#[inline]
+fn tab_strip_divider_y(body_local_y: f32, dpi_scale: f32, open_size_percent: u32) -> f32 {
+    let open_scale = (open_size_percent as f32 / 100.0).clamp(0.80, 2.00);
+    let content_scale = dpi_scale * (1.0 + (open_scale - 1.0) * 0.85);
+    body_local_y + 4.0 * dpi_scale + 37.0 * content_scale
+}
+
+#[inline]
+fn classify_wheel_zone(
+    hover_pos: Option<(f32, f32)>,
+    body_local_x: f32,
+    body_local_w: f32,
+    divider_y: f32,
+) -> WheelZone {
+    match hover_pos {
+        Some((hx, hy)) => {
+            if hx < body_local_x || hx > body_local_x + body_local_w {
+                WheelZone::OrbitControls
+            } else if hy < divider_y {
+                WheelZone::TabStrip
+            } else {
+                WheelZone::SectionBody
+            }
+        }
+        None => WheelZone::TabStrip,
+    }
+}
+
+fn scroll_list_offset(
+    current: usize,
+    total: usize,
+    visible: usize,
+    wheel_delta: i16,
+    reverse_scroll: bool,
+    step: usize,
+) -> Option<usize> {
+    if total <= visible || wheel_delta == 0 {
+        return None;
+    }
+    let dir: i32 = if wheel_delta < 0 { 1 } else { -1 };
+    let eff = if reverse_scroll { -dir } else { dir };
+    let max_off = total.saturating_sub(visible) as i32;
+    let next = (current as i32 + eff * step.max(1) as i32).clamp(0, max_off) as usize;
+    if next != current {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_zone_routing_and_list_scroll_clamp_cleanly() {
+        let div_y = tab_strip_divider_y(0.0, 1.0, 100);
+        assert!((div_y - 41.0).abs() < 0.01);
+
+        assert_eq!(
+            classify_wheel_zone(Some((200.0, 20.0)), 60.0, 486.0, div_y),
+            WheelZone::TabStrip
+        );
+        assert_eq!(
+            classify_wheel_zone(Some((200.0, 45.0)), 60.0, 486.0, div_y),
+            WheelZone::SectionBody
+        );
+        assert_eq!(
+            classify_wheel_zone(Some((20.0, 100.0)), 60.0, 486.0, div_y),
+            WheelZone::OrbitControls
+        );
+
+        assert_eq!(scroll_list_offset(0, 8, 4, -120, false, 1), Some(1));
+        assert_eq!(scroll_list_offset(4, 8, 4, -120, false, 1), None);
+        assert_eq!(scroll_list_offset(2, 8, 4, 120, false, 1), Some(1));
+        assert_eq!(scroll_list_offset(0, 3, 4, -120, false, 1), None);
+    }
 
     #[test]
     fn strict_fullscreen_stealth_policy_blocks_collapsed_states_only() {

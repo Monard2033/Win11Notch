@@ -1,15 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sysinfo::{
     CpuRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate,
     RefreshKind, System,
 };
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows::core::{GUID, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HLOCAL, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
@@ -40,6 +42,226 @@ const PROTECTED_PROCESSES: &[&str] = &[
     "svchost.exe",
     "dwm.exe",
 ];
+
+#[link(name = "powrprof")]
+extern "system" {
+    fn PowerGetActiveScheme(user_root_power_key: *const std::ffi::c_void, active_policy_guid: *mut *mut GUID) -> u32;
+    fn PowerSetActiveScheme(user_root_power_key: *const std::ffi::c_void, scheme_guid: *const GUID) -> u32;
+}
+
+static LAST_LOCAL_PLAN_SET_MS: AtomicU64 = AtomicU64::new(0);
+static OEM_SCHEME_CACHE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn format_guid_lower(g: &GUID) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+fn parse_guid_str(s: &str) -> Option<GUID> {
+    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let d1 = u32::from_str_radix(&hex[0..8], 16).ok()?;
+    let d2 = u16::from_str_radix(&hex[8..12], 16).ok()?;
+    let d3 = u16::from_str_radix(&hex[12..16], 16).ok()?;
+    let mut d4 = [0u8; 8];
+    for i in 0..8 {
+        d4[i] = u8::from_str_radix(&hex[16 + i * 2..18 + i * 2], 16).ok()?;
+    }
+    Some(GUID {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: d4,
+    })
+}
+
+fn classify_power_scheme(guid_lower: &str, name_lower: Option<&str>) -> Option<u8> {
+    match guid_lower {
+        "a1841308-3541-4fab-bc81-f71556f20b4a" => return Some(0), // Power saver
+        "381b4222-f694-41f0-9685-ff5bb260df2e" => return Some(1), // Balanced
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+        | "e9a42b02-d5df-448d-aa00-03f14749eb61" => return Some(2), // High / Ultimate Performance
+        _ => {}
+    }
+    let name = name_lower?;
+    if name.contains("saver") || name.contains("battery") || name.contains("silent") {
+        Some(0)
+    } else if name.contains("performance") || name.contains("turbo") {
+        Some(2)
+    } else if name.contains("balanced") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn parse_powercfg_list_output(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(g_pos) = lower.find("guid:") {
+            let after = lower[g_pos + 5..].trim_start();
+            let guid_tok: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+                .collect();
+            if guid_tok.len() == 36 {
+                let name = if let (Some(l), Some(r)) = (after.find('('), after.rfind(')')) {
+                    if r > l + 1 {
+                        after[l + 1..r].trim().to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                if !out.iter().any(|(g, _): &(String, String)| g == &guid_tok) {
+                    out.push((guid_tok, name));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn list_power_schemes_cached(force_refresh: bool) -> Vec<(String, String)> {
+    let lock = OEM_SCHEME_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if !force_refresh {
+        if let Ok(guard) = lock.lock() {
+            if !guard.is_empty() {
+                return guard.clone();
+            }
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let parsed = std::process::Command::new("powercfg")
+        .arg("/list")
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()
+        .map(|o| {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            parse_powercfg_list_output(&txt)
+        })
+        .unwrap_or_default();
+    if let Ok(mut guard) = lock.lock() {
+        if !parsed.is_empty() {
+            *guard = parsed.clone();
+        }
+        return guard.clone();
+    }
+    parsed
+}
+
+/// Read the currently active Windows power plan (`0` = Battery, `1` = Balanced, `2` = Performance).
+pub fn active_power_plan() -> Option<u8> {
+    let mut ptr: *mut GUID = std::ptr::null_mut();
+    let rc = unsafe { PowerGetActiveScheme(std::ptr::null(), &mut ptr) };
+    if rc != 0 || ptr.is_null() {
+        return None;
+    }
+    let guid_lower = unsafe {
+        let g = *ptr;
+        let _ = LocalFree(HLOCAL(ptr as *mut std::ffi::c_void));
+        format_guid_lower(&g)
+    };
+    if let Some(plan) = classify_power_scheme(&guid_lower, None) {
+        return Some(plan);
+    }
+    let schemes = list_power_schemes_cached(false);
+    if let Some((_, name)) = schemes.iter().find(|(g, _)| g == &guid_lower) {
+        return classify_power_scheme(&guid_lower, Some(name));
+    }
+    let schemes = list_power_schemes_cached(true);
+    schemes
+        .iter()
+        .find(|(g, _)| g == &guid_lower)
+        .and_then(|(_, name)| classify_power_scheme(&guid_lower, Some(name)))
+}
+
+fn candidate_guids_for_plan(plan: u8) -> Vec<String> {
+    let mut out = Vec::new();
+    match plan {
+        0 => out.push("a1841308-3541-4fab-bc81-f71556f20b4a".to_string()),
+        2 => {
+            out.push("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_string());
+            out.push("e9a42b02-d5df-448d-aa00-03f14749eb61".to_string());
+        }
+        _ => out.push("381b4222-f694-41f0-9685-ff5bb260df2e".to_string()),
+    }
+    for (guid, name) in list_power_schemes_cached(false) {
+        if classify_power_scheme(&guid, Some(&name)) == Some(plan) && !out.contains(&guid) {
+            out.push(guid);
+        }
+    }
+    out
+}
+
+/// Apply the requested power plan (`0` = Battery, `1` = Balanced, `2` = Performance) asynchronously
+/// and resync `SharedState.stats.power_plan` with the active Windows scheme.
+pub fn apply_power_plan_async(plan: u8, state: AppState) -> &'static str {
+    LAST_LOCAL_PLAN_SET_MS.store(now_epoch_ms(), Ordering::Release);
+    let clamped = plan.min(2);
+    let label = match clamped {
+        0 => "Power Saver",
+        2 => "High Performance",
+        _ => "Balanced",
+    };
+    std::thread::spawn(move || {
+        let candidates = candidate_guids_for_plan(clamped);
+        let mut applied = false;
+        for guid_str in &candidates {
+            if let Some(guid) = parse_guid_str(guid_str) {
+                if unsafe { PowerSetActiveScheme(std::ptr::null(), &guid) } == 0 {
+                    applied = true;
+                    break;
+                }
+            }
+        }
+        if !applied {
+            use std::os::windows::process::CommandExt;
+            for guid_str in &candidates {
+                if std::process::Command::new("powercfg")
+                    .args(["/setactive", guid_str])
+                    .creation_flags(0x0800_0000)
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    break;
+                }
+            }
+        }
+        LAST_LOCAL_PLAN_SET_MS.store(now_epoch_ms(), Ordering::Release);
+        if let Some(actual) = active_power_plan() {
+            if let Ok(mut s) = state.lock() {
+                s.stats.power_plan = Some(actual);
+                s.dirty_island = true;
+            }
+        }
+    });
+    label
+}
 
 /// Spawn the low-overhead system monitor worker (reuses `sysinfo` buffers, polls every ~1.2s).
 pub fn spawn(state: AppState) {
@@ -176,6 +398,15 @@ fn run_loop(state: AppState) {
             None
         };
 
+        // 7b. Active Windows power scheme sync every ~2.4s (skipping right after a local click)
+        let sampled_power_plan = if tick_count % 2 == 0
+            && now_epoch_ms().saturating_sub(LAST_LOCAL_PLAN_SET_MS.load(Ordering::Acquire)) >= 2000
+        {
+            active_power_plan()
+        } else {
+            None
+        };
+
         // Commit metrics to SharedState
         if let Ok(mut s) = state.lock() {
             s.stats.cpu_percent = cpu_percent;
@@ -188,6 +419,9 @@ fn run_loop(state: AppState) {
             s.stats.has_battery = has_battery;
             s.stats.battery_percent = battery_percent;
             s.stats.battery_charging = battery_charging;
+            if let Some(plan) = sampled_power_plan {
+                s.stats.power_plan = Some(plan);
+            }
 
             s.stats.cpu_history.push(cpu_percent);
             if s.stats.cpu_history.len() > CPU_HISTORY_CAP {
@@ -399,5 +633,29 @@ pub fn kill_process_by_pid(pid: u32) -> Result<(), String> {
         let res = TerminateProcess(handle, 1);
         let _ = CloseHandle(handle);
         res.map_err(|e| format!("TerminateProcess failed for PID {pid}: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_oem_powercfg_schemes_and_reads_active_plan() {
+        let sample = "\
+Existing Power Schemes (* Active)\r\n\
+-----------------------------------\r\n\
+Power Scheme GUID: 27fa6203-3987-4dcc-918d-748559d549ec  (Performance)\r\n\
+Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n\
+Power Scheme GUID: a1841308-3541-4fab-bc81-f71556f20b4a  (Power saver) *\r\n";
+        let list = parse_powercfg_list_output(sample);
+        assert_eq!(list.len(), 3);
+        assert_eq!(classify_power_scheme(&list[0].0, Some(&list[0].1)), Some(2));
+        assert_eq!(classify_power_scheme(&list[1].0, Some(&list[1].1)), Some(1));
+        assert_eq!(classify_power_scheme(&list[2].0, Some(&list[2].1)), Some(0));
+
+        if let Some(active) = active_power_plan() {
+            assert!(active <= 2);
+        }
     }
 }

@@ -10,6 +10,7 @@ use super::{
     RenderSnapshot, SysSubTab,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_system(
     canvas: &Canvas<'_>,
     x: f32,
@@ -21,6 +22,7 @@ pub(super) fn render_tab_system(
     palette: &SurfacePalette,
     font: &str,
     sub_tab: SysSubTab,
+    offset: usize,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
@@ -253,8 +255,10 @@ pub(super) fn render_tab_system(
             }
             let gap = 4.0 * scale;
             let row_h = ((body_h - gap * 4.0) / 5.0).max(21.0 * scale);
-            for (idx, proc_item) in state.stats.top_processes.iter().take(5).enumerate() {
-                let ry = body_y + idx as f32 * (row_h + gap);
+            let total = state.stats.top_processes.len();
+            let start = offset.min(total.saturating_sub(5));
+            for (slot, proc_item) in state.stats.top_processes.iter().skip(start).take(5).enumerate() {
+                let ry = body_y + slot as f32 * (row_h + gap);
                 canvas.fill_rounded_rect(x, ry, w, row_h, 7.0 * scale, 7.0 * scale, card_bg);
                 canvas.stroke_rounded_rect(x, ry, w, row_h, 7.0 * scale, 7.0 * scale, hairline, card_border);
                 canvas.draw_text(
@@ -327,6 +331,7 @@ pub(super) fn render_tab_system(
                     HitAction::KillProcess(proc_item.pid),
                 );
             }
+            draw_list_scrollbar(canvas, x + w + 0.5 * scale, body_y, body_h, start, 5, total, scale);
         }
         SysSubTab::Ports => {
             if state.stats.open_ports.is_empty() {
@@ -346,8 +351,10 @@ pub(super) fn render_tab_system(
             }
             let gap = 4.0 * scale;
             let row_h = ((body_h - gap * 4.0) / 5.0).max(21.0 * scale);
-            for (idx, port_item) in state.stats.open_ports.iter().take(5).enumerate() {
-                let ry = body_y + idx as f32 * (row_h + gap);
+            let total = state.stats.open_ports.len();
+            let start = offset.min(total.saturating_sub(5));
+            for (slot, port_item) in state.stats.open_ports.iter().skip(start).take(5).enumerate() {
+                let ry = body_y + slot as f32 * (row_h + gap);
                 canvas.fill_rounded_rect(x, ry, w, row_h, 7.0 * scale, 7.0 * scale, card_bg);
                 canvas.stroke_rounded_rect(x, ry, w, row_h, 7.0 * scale, 7.0 * scale, hairline, card_border);
                 canvas.draw_text(
@@ -399,6 +406,7 @@ pub(super) fn render_tab_system(
                     TextAlign::Right,
                 );
             }
+            draw_list_scrollbar(canvas, x + w + 0.5 * scale, body_y, body_h, start, 5, total, scale);
         }
     }
 }
@@ -546,6 +554,7 @@ pub(super) fn render_tab_agents(
     state: &RenderSnapshot,
     palette: &SurfacePalette,
     font: &str,
+    offset: usize,
     pulse_phase: f32,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
@@ -739,8 +748,10 @@ pub(super) fn render_tab_agents(
 
     let gap = 4.0 * scale;
     let row_h = ((rows_h - gap * 2.0) / 3.0).clamp(24.0 * scale, 32.0 * scale);
+    let total_agents = state.agents.len();
+    let start = offset.min(total_agents.saturating_sub(3));
 
-    for (slot, ag) in state.agents.iter().take(3).enumerate() {
+    for (slot, ag) in state.agents.iter().skip(start).take(3).enumerate() {
         let ry = rows_y + slot as f32 * (row_h + gap);
         canvas.fill_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, card_bg);
         canvas.stroke_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, hairline, card_border);
@@ -842,6 +853,7 @@ pub(super) fn render_tab_agents(
             TextAlign::Right,
         );
     }
+    draw_list_scrollbar(canvas, x + w + 0.5 * scale, rows_y, rows_h, start, 3, total_agents, scale);
 }
 
 // --- Tab 10: Audio Mixer ---
@@ -964,7 +976,7 @@ pub(super) fn render_tab_mixer(
 
     let gap = 4.0 * scale;
     let row_h = ((list_h - gap * 3.0) / 4.0).clamp(24.0 * scale, 30.0 * scale);
-    let start = offset.min(total.saturating_sub(1));
+    let start = offset.min(total.saturating_sub(4));
 
     for (slot, sess) in state.audio.sessions.iter().skip(start).take(4).enumerate() {
         let ry = list_y + slot as f32 * (row_h + gap);
@@ -1003,6 +1015,7 @@ pub(super) fn render_tab_mixer(
             HitAction::SessionVolumeBar(sess.pid),
         );
     }
+    draw_list_scrollbar(canvas, x + w + 0.5 * scale, list_y, list_h, start, 4, total, scale);
 }
 
 // --- Tab 11: Downloads ---
@@ -1018,6 +1031,7 @@ pub(super) fn render_tab_downloads(
     state: &RenderSnapshot,
     palette: &SurfacePalette,
     font: &str,
+    offset: usize,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
@@ -1075,8 +1089,11 @@ pub(super) fn render_tab_downloads(
 
     let gap = 5.0 * scale;
     let row_h = ((list_h - gap * 3.0) / 4.0).max(26.0 * scale);
-    for (idx, item) in state.downloads.iter().take(4).enumerate() {
-        let ry = list_y + idx as f32 * (row_h + gap);
+    let total = state.downloads.len();
+    let start = offset.min(total.saturating_sub(4));
+    for (slot, item) in state.downloads.iter().skip(start).take(4).enumerate() {
+        let abs_idx = start + slot;
+        let ry = list_y + slot as f32 * (row_h + gap);
         let row_hov = is_hovered(hover_pos, x, ry, w - 28.0 * scale, row_h);
         canvas.fill_rounded_rect(
             x,
@@ -1123,7 +1140,7 @@ pub(super) fn render_tab_downloads(
             palette.text_muted,
             TextAlign::Right,
         );
-        push_hit(hits, x, ry, w - 30.0 * scale, row_h, HitAction::OpenDownload(idx));
+        push_hit(hits, x, ry, w - 30.0 * scale, row_h, HitAction::OpenDownload(abs_idx));
 
         let exp_x = x + w - 28.0 * scale;
         icons::draw_icon(
@@ -1135,8 +1152,9 @@ pub(super) fn render_tab_downloads(
             palette.text_secondary,
             1.5 * scale,
         );
-        push_hit(hits, exp_x, ry, 26.0 * scale, row_h, HitAction::RevealDownload(idx));
+        push_hit(hits, exp_x, ry, 26.0 * scale, row_h, HitAction::RevealDownload(abs_idx));
     }
+    draw_list_scrollbar(canvas, x + w + 0.5 * scale, list_y, list_h, start, 4, total, scale);
 }
 
 // --- Tab 12: Tools Quick Launchers ---
@@ -1464,6 +1482,30 @@ pub(super) fn draw_volume_row_with_peak(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Draw a subtle thin vertical scrollbar thumb when a section list has items beyond the visible rows.
+pub(super) fn draw_list_scrollbar(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    h: f32,
+    offset: usize,
+    visible: usize,
+    total: usize,
+    scale: f32,
+) {
+    if total <= visible || h <= 12.0 {
+        return;
+    }
+    let bar_w = (2.0 * scale).max(1.5);
+    let max_off = total.saturating_sub(visible).max(1);
+    let ratio_h = (visible as f32 / total as f32).clamp(0.18, 0.85);
+    let thumb_h = (h * ratio_h).max(12.0 * scale);
+    let frac = (offset.min(max_off) as f32 / max_off as f32).clamp(0.0, 1.0);
+    let thumb_y = y + (h - thumb_h) * frac;
+    canvas.draw_rounded_bar(x, y, bar_w, h, Rgba::WHITE.with_alpha(0.06));
+    canvas.draw_rounded_bar(x, thumb_y, bar_w, thumb_h, Rgba::WHITE.with_alpha(0.28));
+}
+
 pub(super) fn draw_icon_pill(
     canvas: &Canvas<'_>,
     x: f32,

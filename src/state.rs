@@ -203,6 +203,7 @@ pub struct SystemStats {
     pub open_ports: Vec<PortEntry>,
     pub fps_estimate: f32,
     pub brightness_percent: Option<u32>,
+    pub power_plan: Option<u8>,
 }
 
 #[derive(Debug, Clone)]

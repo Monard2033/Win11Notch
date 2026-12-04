@@ -47,6 +47,7 @@ pub enum IconId {
     Timer,
     Download,
     Cpu,
+    Brightness,
     Detach,
     Dock,
     Monitor,
@@ -949,6 +950,23 @@ pub fn draw_icon(
                 color,
                 false,
             );
+        }
+        IconId::Brightness => {
+            canvas.stroke_circle(cx, cy, 0.17 * size, sw, color);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (cs, sn) = (ang.cos(), ang.sin());
+                let r0 = 0.29 * size;
+                let r1 = 0.40 * size;
+                canvas.draw_line(
+                    cx + cs * r0,
+                    cy + sn * r0,
+                    cx + cs * r1,
+                    cy + sn * r1,
+                    sw,
+                    color,
+                );
+            }
         }
     }
 }
