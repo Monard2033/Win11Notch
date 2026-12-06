@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW,
 };
 
-use crate::config::{AppConfig, TaskbarPosition};
+use crate::config::{AppConfig, MonitorMode, TaskbarPosition};
 use crate::state::{AppState, NoticeKind, SharedState};
 use crate::ui::color_picker_overlay::ColorPickerOverlay;
 use crate::ui::gamer_overlay::GamerOverlayWindow;
@@ -69,14 +69,37 @@ extern "system" {
 
 /// RAII guard raising Windows multimedia timer resolution to 1ms so `SetTimer`
 /// with 15ms intervals hits 60+ fps instead of rounding up to 31.25ms (~32 fps).
+/// The resolution request is only held while the UI is actually animating: an
+/// idle/hidden notch must never keep the whole system on a 1ms timer (it adds
+/// DPC load and frame-pacing stutter to games).
 struct TimerResolutionGuard {
     period_ms: u32,
+    active: bool,
 }
 
 impl TimerResolutionGuard {
     fn new(period_ms: u32) -> Self {
         Self::enable(period_ms);
-        Self { period_ms }
+        Self {
+            period_ms,
+            active: true,
+        }
+    }
+
+    /// Hold (or release) the 1ms system timer resolution depending on animation
+    /// activity. Cheap no-op when the state does not change.
+    fn set_active(&mut self, active: bool) {
+        if active == self.active {
+            return;
+        }
+        if active {
+            Self::enable(self.period_ms);
+        } else {
+            unsafe {
+                let _ = timeEndPeriod(self.period_ms);
+            }
+        }
+        self.active = active;
     }
 
     fn enable(period_ms: u32) {
@@ -101,8 +124,10 @@ impl TimerResolutionGuard {
 
 impl Drop for TimerResolutionGuard {
     fn drop(&mut self) {
-        unsafe {
-            let _ = timeEndPeriod(self.period_ms);
+        if self.active {
+            unsafe {
+                let _ = timeEndPeriod(self.period_ms);
+            }
         }
     }
 }
@@ -531,13 +556,28 @@ fn set_taskbar_position(state: &AppState, pos: TaskbarPosition, smoke_mode: bool
 fn handle_hotkey_action(
     action: HotkeyAction,
     state: &AppState,
-    island: &mut IslandWindow,
+    islands: &mut [IslandWindow],
     settings: &mut SettingsWindow,
     smoke_mode: bool,
 ) {
     match action {
         HotkeyAction::ToggleIsland => {
-            island.toggle_expanded();
+            // Toggle only the notch on the display under the cursor so two monitors
+            // never open/close together unless the user explicitly hovers both.
+            let (cx, cy) = win32::dpi::cursor_pos();
+            let key = win32::dpi::monitor_key(&win32::dpi::monitor_from_point(cx, cy));
+            let mut toggled = false;
+            for island in islands.iter_mut() {
+                if island.monitor_key() == key {
+                    island.toggle_expanded();
+                    toggled = true;
+                }
+            }
+            if !toggled {
+                if let Some(first) = islands.first_mut() {
+                    first.toggle_expanded();
+                }
+            }
         }
         HotkeyAction::CycleTaskbar => {
             let next_pos = state
@@ -600,26 +640,83 @@ fn write_smoke_telemetry(elapsed_ms: u128, ticks: u64) {
 fn spawn_foreground_monitor(state: AppState) {
     let _ = std::thread::Builder::new()
         .name("fg_monitor".to_string())
-        .spawn(move || loop {
-            let quit = state.lock().map(|s| s.request_quit).unwrap_or(true);
-            if quit {
-                break;
-            }
-            let (is_fs, is_max) = win32::dpi::detect_foreground_state();
-            if let Ok(mut s) = state.lock() {
-                if s.request_quit {
+        .spawn(move || {
+            let mut last_sig: Option<(isize, i32, i32, i32, i32)> = None;
+            let mut last_state = (false, false);
+            loop {
+                let quit = state.lock().map(|s| s.request_quit).unwrap_or(true);
+                if quit {
                     break;
                 }
-                if s.fullscreen_detected != is_fs || s.maximized_detected != is_max {
-                    s.fullscreen_detected = is_fs;
-                    s.maximized_detected = is_max;
-                    s.dirty_island = true;
-                    s.dirty_taskbar = true;
-                    s.dirty_overlay = true;
+                // Expensive fullscreen analysis only when the focused window or
+                // its rect actually changed. While a game keeps focus this turns
+                // a multi-ms z-order walk into a cheap 0.1ms check.
+                let sig = win32::dpi::foreground_signature();
+                if last_sig == Some(sig) {
+                    std::thread::sleep(Duration::from_millis(if last_state.0 { 500 } else { 200 }));
+                    continue;
+                }
+                last_sig = Some(sig);
+                let (is_fs, is_max) = win32::dpi::detect_foreground_state();
+                last_state = (is_fs, is_max);
+                if let Ok(mut s) = state.lock() {
+                    if s.request_quit {
+                        break;
+                    }
+                    if s.fullscreen_detected != is_fs || s.maximized_detected != is_max {
+                        s.fullscreen_detected = is_fs;
+                        s.maximized_detected = is_max;
+                        s.dirty_island = true;
+                        s.dirty_taskbar = true;
+                        s.dirty_overlay = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(if is_fs { 500 } else { 200 }));
+            }
+        });
+}
+
+/// Build one Island + Taskbar instance per display required by `mode`.
+/// The first instance owns the native-taskbar / work-area duties.
+fn create_display_windows(
+    state: &AppState,
+    engine: &Rc<D2dEngine>,
+    mode: MonitorMode,
+) -> windows::core::Result<(Vec<IslandWindow>, Vec<TaskbarWindow>)> {
+    let targets = mode.targets();
+    let mut islands: Vec<IslandWindow> = Vec::with_capacity(targets.len());
+    let mut taskbars: Vec<TaskbarWindow> = Vec::with_capacity(targets.len());
+    let mut used_monitors: Vec<i64> = Vec::with_capacity(targets.len());
+    for (target, is_primary) in targets.into_iter() {
+        // Never create two instances for the same physical display: stale
+        // index targets after a display reconnect would otherwise stack two
+        // Islands (each with its own tab) on top of each other.
+        let mon_key = win32::dpi::monitor_key(&target.resolve());
+        if used_monitors.contains(&mon_key) {
+            continue;
+        }
+        used_monitors.push(mon_key);
+        let primary = is_primary;
+        let island = match IslandWindow::create_on(state.clone(), Rc::clone(engine), target) {
+            Ok(win) => win,
+            Err(err) => {
+                if primary {
+                    return Err(err);
+                }
+                continue;
+            }
+        };
+        islands.push(island);
+        match TaskbarWindow::create_on(state.clone(), Rc::clone(engine), target, primary) {
+            Ok(win) => taskbars.push(win),
+            Err(err) => {
+                if primary {
+                    return Err(err);
                 }
             }
-            std::thread::sleep(Duration::from_millis(200));
-        });
+        }
+    }
+    Ok((islands, taskbars))
 }
 
 fn run_app() -> windows::core::Result<()> {
@@ -647,7 +744,7 @@ fn run_app() -> windows::core::Result<()> {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
 
-    let _timer_res_guard = TimerResolutionGuard::new(1);
+    let mut timer_res_guard = TimerResolutionGuard::new(1);
 
     win32::dpi::init_dpi_awareness();
 
@@ -662,6 +759,7 @@ fn run_app() -> windows::core::Result<()> {
     let initial_timer_ms = config.motion_mode.frame_interval_ms();
     let initial_hide_from_capture = config.hide_from_capture;
     let initial_replace_win_taskbar = config.taskbar_replace_windows;
+    let mut applied_monitor_mode = config.monitor_mode;
 
     let state = SharedState::new_shared(config);
     let engine = Rc::new(D2dEngine::new()?);
@@ -715,8 +813,8 @@ fn run_app() -> windows::core::Result<()> {
     }
 
     // Create all native Direct2D UI windows.
-    let mut island = IslandWindow::create(state.clone(), engine.clone())?;
-    let mut taskbar = TaskbarWindow::create(state.clone(), engine.clone())?;
+    let (mut islands, mut taskbars) =
+        create_display_windows(&state, &engine, applied_monitor_mode)?;
     let mut overlay = GamerOverlayWindow::create(state.clone(), engine.clone())?;
     let mut settings = SettingsWindow::create(state.clone(), engine.clone())?;
     let mut start_menu = StartMenuWindow::create(state.clone(), engine.clone())?;
@@ -759,6 +857,12 @@ fn run_app() -> windows::core::Result<()> {
     let mut monitor_hz = win32::dpi::monitor_refresh_hz_at(0, 0);
     let mut last_hz_check = Instant::now();
     let mut last_hide_from_capture = initial_hide_from_capture;
+    let mut last_native_taskbar_repair = Instant::now() - Duration::from_secs(5);
+    let mut applied_display_keys: Vec<i64> = win32::dpi::all_monitors()
+        .iter()
+        .map(win32::dpi::monitor_key)
+        .collect();
+    let mut last_layout_check = Instant::now();
     let mut tick_count: u64 = 0;
     let mut pending_events: Vec<HostEvent> = Vec::with_capacity(8);
 
@@ -815,7 +919,13 @@ fn run_app() -> windows::core::Result<()> {
                     }
                 }
                 HostEvent::Hotkey(action) => {
-                    handle_hotkey_action(action, &state, &mut island, &mut settings, smoke_mode);
+                    handle_hotkey_action(
+                        action,
+                        &state,
+                        &mut islands,
+                        &mut settings,
+                        smoke_mode,
+                    );
                 }
                 HostEvent::Shutdown => {
                     if let Ok(mut s) = state.lock() {
@@ -848,6 +958,8 @@ fn run_app() -> windows::core::Result<()> {
                         open_settings_req,
                         color_picker_req,
                         quit_req,
+                        monitor_mode,
+                        fullscreen_detected,
                     ) = match state.lock() {
                         Ok(mut s) => {
                             let open = s.request_open_settings;
@@ -865,6 +977,8 @@ fn run_app() -> windows::core::Result<()> {
                                 open,
                                 cp,
                                 s.request_quit,
+                                s.config.monitor_mode,
+                                s.fullscreen_detected,
                             )
                         }
                         Err(_) => (
@@ -874,11 +988,61 @@ fn run_app() -> windows::core::Result<()> {
                             false,
                             false,
                             true,
+                            applied_monitor_mode,
+                            false,
                         ),
                     };
 
+                    // Rebuild the Island/Taskbar instances when the user changes
+                    // which display(s) they should live on.
+                    if monitor_mode != applied_monitor_mode {
+                        applied_monitor_mode = monitor_mode;
+                        for window in taskbars.drain(..) {
+                            drop(window);
+                        }
+                        for window in islands.drain(..) {
+                            drop(window);
+                        }
+                        if let Ok(mut s) = state.lock() {
+                            // Drop any stale per-display commands from the old layout.
+                            s.island_expand_requests.clear();
+                        }
+                        let (new_islands, new_taskbars) =
+                            create_display_windows(&state, &engine, monitor_mode)?;
+                        islands = new_islands;
+                        taskbars = new_taskbars;
+                    }
+
                     if color_picker_req {
                         color_picker.start();
+                    }
+
+                    // Rebuild the per-display instances if the physical monitor set
+                    // changed (driver reset, display reconnect/rearrange). Without
+                    // this, stale index-based targets can put two Islands or two
+                    // Taskbars on the same display, where they overlap visually.
+                    if !smoke_mode && last_layout_check.elapsed() >= Duration::from_secs(2) {
+                        last_layout_check = Instant::now();
+                        let keys: Vec<i64> = win32::dpi::all_monitors()
+                            .iter()
+                            .map(win32::dpi::monitor_key)
+                            .collect();
+                        if keys != applied_display_keys && !keys.is_empty() {
+                            applied_display_keys = keys;
+                            for window in taskbars.drain(..) {
+                                drop(window);
+                            }
+                            for window in islands.drain(..) {
+                                drop(window);
+                            }
+                            if let Ok(mut s) = state.lock() {
+                                s.island_expand_requests.clear();
+                            }
+                            let (new_islands, new_taskbars) =
+                                create_display_windows(&state, &engine, monitor_mode)?;
+                            islands = new_islands;
+                            taskbars = new_taskbars;
+                        }
                     }
 
                     // 4. Sync native Windows taskbar visibility guard (never hide in smoke mode)
@@ -886,11 +1050,26 @@ fn run_app() -> windows::core::Result<()> {
                         win_taskbar_guard.set_hidden(replace_win_taskbar);
                     }
 
+                    // 4b. Heal native secondary taskbars when Windows manages them again:
+                    // switching from "Custom Only" to "Windows Only" can leave a shrunk
+                    // secondary bar (thin black line) where our AppBar used to be.
+                    if !smoke_mode
+                        && !replace_win_taskbar
+                        && last_native_taskbar_repair.elapsed() >= Duration::from_millis(500)
+                    {
+                        last_native_taskbar_repair = Instant::now();
+                        win32::taskbar_ctrl::repair_native_taskbar_layout();
+                    }
+
                     // 5. Sync screen-capture exclusion across all UI windows when toggled
                     if hide_from_capture != last_hide_from_capture {
                         last_hide_from_capture = hide_from_capture;
-                        island.apply_capture_exclusion(hide_from_capture);
-                        taskbar.apply_capture_exclusion(hide_from_capture);
+                        for window in islands.iter() {
+                            window.apply_capture_exclusion(hide_from_capture);
+                        }
+                        for window in taskbars.iter() {
+                            window.apply_capture_exclusion(hide_from_capture);
+                        }
                         overlay.apply_capture_exclusion(hide_from_capture);
                         settings.apply_capture_exclusion(hide_from_capture);
                         start_menu.apply_capture_exclusion(hide_from_capture);
@@ -910,28 +1089,49 @@ fn run_app() -> windows::core::Result<()> {
 
                     // 7. Tick all UI windows
                     color_picker.tick();
-                    island.tick(dt);
-                    taskbar.tick();
-                    if let Some((ax, ay)) = taskbar.take_start_menu_request() {
-                        start_menu.toggle_at(ax, ay);
+                    for window in islands.iter_mut() {
+                        window.tick(dt);
+                    }
+                    // Shared dirty flag is consumed by every Island instance above,
+                    // then cleared once here so both monitors process the same update.
+                    if let Ok(mut s) = state.lock() {
+                        s.dirty_island = false;
+                    }
+                    for window in taskbars.iter_mut() {
+                        window.tick();
+                    }
+                    if let Ok(mut s) = state.lock() {
+                        s.dirty_taskbar = false;
+                    }
+                    for window in taskbars.iter_mut() {
+                        if let Some((ax, ay)) = window.take_start_menu_request() {
+                            start_menu.toggle_at(ax, ay);
+                        }
                     }
                     start_menu.tick();
                     overlay.tick();
                     settings.tick();
 
                     // 3. Adapt frame cadence: full 30/60/120/240fps while animating, low-overhead polling at idle
-                    let is_animating =
-                        island.is_animating() || taskbar.is_animating() || color_picker.is_active();
-                    let interval_us = if is_animating {
+                    let is_animating = islands.iter().any(|w| w.is_animating())
+                        || taskbars.iter().any(|w| w.is_animating())
+                        || color_picker.is_active();
+                    // While a fullscreen game runs, stay at a light 30Hz poll and release
+                    // the global 1ms timer: no animation work should fight the game.
+                    let gaming_mode = fullscreen_detected;
+                    let interval_us = if is_animating && !gaming_mode {
                         let base = motion_mode.active_interval_us(monitor_hz);
                         if color_picker.is_active() {
                             base.min(8_333)
                         } else {
                             base
                         }
+                    } else if gaming_mode {
+                        33_333
                     } else {
                         motion_mode.idle_interval_us()
                     };
+                    timer_res_guard.set_active(is_animating && !gaming_mode);
                     let step = Duration::from_micros(interval_us as u64);
                     let after_tick = Instant::now();
                     next_tick_at = if after_tick.saturating_duration_since(next_tick_at) > step {
@@ -1005,8 +1205,12 @@ fn run_app() -> windows::core::Result<()> {
     drop(start_menu);
     drop(settings);
     drop(overlay);
-    drop(taskbar);
-    drop(island);
+    for window in taskbars.drain(..) {
+        drop(window);
+    }
+    for window in islands.drain(..) {
+        drop(window);
+    }
     win_taskbar_guard.restore();
     drop(win_taskbar_guard);
     drop(_hotkey_guard);

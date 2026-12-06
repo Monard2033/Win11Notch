@@ -1,6 +1,6 @@
 [package]
 name = "notch_monard"
-version = "0.4.0"
+version = "0.4.6"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Monard2033/Win11Notch"

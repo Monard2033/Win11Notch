@@ -33,7 +33,7 @@ pub(super) fn draw_sidebar(
         0.0,
         1.0,
         h,
-        pal.border_hairline,
+        pal.border_card,
     );
 
     // Brand Header: sleek monochrome "W" badge + Win11Notch + version
@@ -117,6 +117,16 @@ pub(super) fn draw_sidebar(
                 8.0 * s,
                 8.0 * s,
                 pal.sidebar_active_bg,
+            );
+            // Crisp accent bar makes the active category unmistakable.
+            c.fill_rounded_rect(
+                item.x + 3.0 * s,
+                item.y + 10.0 * s,
+                3.0 * s,
+                item.h - 20.0 * s,
+                1.5 * s,
+                1.5 * s,
+                pal.sidebar_active_fg,
             );
             c.fill_circle(
                 item.x + item.w - 12.0 * s,
@@ -557,7 +567,7 @@ fn draw_mini_taskbar_preview(
     font: &str,
 ) {
     let is_notch = cfg.taskbar_style == IslandShape::Notch;
-    let ht = ((cfg.taskbar_horizontal_height.clamp(35, 100) - 35) as f32) / 65.0;
+    let ht = ((cfg.taskbar_horizontal_height.clamp(35, 60) - 35) as f32) / 25.0;
     let vt = ((cfg.taskbar_vertical_width.clamp(36, 100) - 36) as f32) / 64.0;
     let mini_h = 20.0 + ht * 22.0;
     let mini_w = 18.0 + vt * 22.0;
@@ -726,60 +736,147 @@ pub(super) struct UiBuilder<'a, 'b> {
     pub(super) toggles: &'a mut HashMap<BoolField, Spring1>,
     pub(super) dt: f32,
     pub(super) animating: &'a mut bool,
+    /// `false` while running the layout measurement pass (no canvas draws, no hit targets).
+    pub(super) draw: bool,
+    /// Screen Y of the measured section body (group rects are stored relative to it).
+    pub(super) origin_y: f32,
+    /// Completed group rectangles, filled by the measurement pass.
+    pub(super) groups_out: Option<&'a mut Vec<RectF>>,
+    /// Group rectangles measured for the current section, consumed by the draw pass.
+    pub(super) group_rects: &'a [RectF],
+    pub(super) group_idx: usize,
+    pub(super) group_open: bool,
+    pub(super) group_x0: f32,
+    pub(super) group_w0: f32,
+    pub(super) group_y0: f32,
 }
 
 impl<'a, 'b> UiBuilder<'a, 'b> {
     #[inline]
     pub(super) fn is_visible(&self, row_h: f32) -> bool {
-        self.y + row_h >= -28.0 && self.y <= self.view_h + 28.0
+        !self.draw || (self.y + row_h >= -28.0 && self.y <= self.view_h + 28.0)
     }
 
+    #[inline]
+    pub(super) fn is_drawing(&self) -> bool {
+        self.draw
+    }
+
+    /// Starts a new visual card group. The card background is painted from the
+    /// height measured in the first layout pass, so every group has a clear,
+    /// high-contrast start/end boundary.
     pub(super) fn group_title(&mut self, title: &str) {
         let s = self.s;
-        self.y += 6.0 * s;
-        if self.is_visible(24.0 * s) {
+        self.close_group();
+        self.y += 14.0 * s;
+        self.group_open = true;
+        self.group_x0 = self.x;
+        self.group_w0 = self.w;
+        self.group_y0 = self.y;
+
+        if self.draw {
+            if let Some(mr) = self.group_rects.get(self.group_idx) {
+                let r = RectF::new(self.group_x0, self.origin_y + mr.y, self.group_w0, mr.h);
+                self.c.fill_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    13.0 * s,
+                    13.0 * s,
+                    self.pal.bg_card,
+                );
+                self.c.stroke_rounded_rect(
+                    r.x + 0.5,
+                    r.y + 0.5,
+                    r.w - 1.0,
+                    r.h - 1.0,
+                    13.0 * s,
+                    13.0 * s,
+                    1.0,
+                    self.pal.border_card,
+                );
+                // Accent tick marks the start of each settings group.
+                self.c.fill_rounded_rect(
+                    r.x + 4.0 * s,
+                    r.y + 13.0 * s,
+                    2.5 * s,
+                    16.0 * s,
+                    1.25 * s,
+                    1.25 * s,
+                    self.pal.slider_fill.with_alpha(0.85),
+                );
+            }
+            self.group_idx += 1;
+        }
+
+        let inner_x = self.group_x0 + 12.0 * s;
+        let inner_w = (self.group_w0 - 24.0 * s).max(80.0);
+        if self.draw {
             self.c.draw_text(
                 title,
-                self.x + 2.0 * s,
-                self.y,
-                self.w,
+                inner_x,
+                self.y + 12.0 * s,
+                inner_w,
                 18.0 * s,
                 self.font,
-                12.0 * s,
+                11.5 * s,
                 true,
                 self.pal.text_muted,
                 TextAlign::Left,
             );
         }
-        self.y += 24.0 * s;
+        self.y += 34.0 * s;
+        self.x = inner_x;
+        self.w = inner_w;
+    }
+
+    /// Closes the current group card and records its measured height.
+    pub(super) fn close_group(&mut self) {
+        if !self.group_open {
+            return;
+        }
+        let s = self.s;
+        self.group_open = false;
+        self.x = self.group_x0;
+        self.w = self.group_w0;
+        self.y += 12.0 * s;
+        if let Some(out) = self.groups_out.as_deref_mut() {
+            out.push(RectF::new(0.0, self.group_y0, self.group_w0, self.y - self.group_y0));
+        }
+        self.y += 12.0 * s;
     }
 
     pub(super) fn flat_row(&self, h: f32) -> RectF {
         let r = RectF::new(self.x, self.y, self.w, h);
-        self.c.fill_rect(
-            r.x,
-            r.y + r.h - 1.0,
-            r.w,
-            1.0,
-            self.pal.border_hairline,
-        );
+        if self.draw {
+            self.c.fill_rect(
+                r.x,
+                r.y + r.h - 1.0,
+                r.w,
+                1.0,
+                self.pal.border_hairline,
+            );
+        }
         r
     }
 
     pub(super) fn row_card_bg(&self, h: f32) -> RectF {
         let s = self.s;
         let r = RectF::new(self.x, self.y, self.w, h);
-        self.c.fill_rounded_rect(r.x, r.y, r.w, r.h, 11.0 * s, 11.0 * s, self.pal.bg_card);
-        self.c.stroke_rounded_rect(
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            11.0 * s,
-            11.0 * s,
-            1.0,
-            self.pal.border_hairline,
-        );
+        if self.draw {
+            self.c.fill_rounded_rect(r.x, r.y, r.w, r.h, 10.0 * s, 10.0 * s, self.pal.bg_control);
+            self.c.stroke_rounded_rect(
+                r.x + 0.5,
+                r.y + 0.5,
+                r.w - 1.0,
+                r.h - 1.0,
+                10.0 * s,
+                10.0 * s,
+                1.0,
+                self.pal.border_hairline,
+            );
+        }
         r
     }
 
@@ -797,6 +894,10 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     ) {
         let s = self.s;
         let h = if subtitle.is_empty() { 54.0 * s } else { 68.0 * s };
+        if !self.draw {
+            self.y += h;
+            return;
+        }
         let target = if value { 1.0 } else { 0.0 };
         let spring = self.toggles.entry(field).or_insert(Spring1 { pos: target, vel: 0.0 });
         if spring.step(target, self.dt) {
@@ -865,11 +966,13 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             if locked { Rgba::WHITE.with_alpha(0.78) } else { Rgba::WHITE },
         );
 
-        self.targets.push(ClickTarget {
-            rect: sw,
-            action: Action::ToggleBool(field),
-            in_content: true,
-        });
+        if !locked {
+            self.targets.push(ClickTarget {
+                rect: sw,
+                action: Action::ToggleBool(field),
+                in_content: true,
+            });
+        }
         self.y += h;
     }
 
@@ -883,7 +986,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     ) {
         let s = self.s;
         let h = if subtitle.is_empty() { 54.0 * s } else { 68.0 * s };
-        if !self.is_visible(h) {
+        if !self.draw || !self.is_visible(h) {
             self.y += h;
             return;
         }
@@ -947,18 +1050,118 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         self.y += h;
     }
 
+    /// Full-width segmented control stacked below its label. Used for options that
+    /// would otherwise squeeze the row title into ellipsis.
+    pub(super) fn segmented_row_stacked(
+        &mut self,
+        title: &str,
+        subtitle: &str,
+        items: &[(&str, bool, Option<Rgba>, Action)],
+    ) {
+        let s = self.s;
+        let header_h = if subtitle.is_empty() { 42.0 * s } else { 58.0 * s };
+        let h = header_h + 44.0 * s;
+        if !self.draw || !self.is_visible(h) {
+            self.y += h;
+            return;
+        }
+        let r = self.flat_row(h);
+        self.c.draw_text(
+            title,
+            r.x + 2.0 * s,
+            r.y + 9.0 * s,
+            r.w - 16.0 * s,
+            22.0 * s,
+            self.font,
+            16.0 * s,
+            true,
+            self.pal.text_primary,
+            TextAlign::Left,
+        );
+        if !subtitle.is_empty() {
+            self.c.draw_text(
+                subtitle,
+                r.x + 2.0 * s,
+                r.y + 31.0 * s,
+                r.w - 16.0 * s,
+                18.0 * s,
+                self.font,
+                13.5 * s,
+                false,
+                self.pal.text_secondary,
+                TextAlign::Left,
+            );
+        }
+
+        let cont_h = 34.0 * s;
+        let cont_w = (items.len() as f32 * 170.0 * s)
+            .min(r.w - 6.0 * s)
+            .max(150.0 * s);
+        // Wrapped controls hug the right edge, like `justify-content: flex-end`
+        // with `flex-wrap: wrap` - never left-aligned under the labels.
+        let cont = RectF::new(
+            r.x + r.w - cont_w - 2.0 * s,
+            r.y + header_h + 2.0 * s,
+            cont_w,
+            cont_h,
+        );
+        self.c.fill_rounded_rect(
+            cont.x,
+            cont.y,
+            cont.w,
+            cont.h,
+            9.0 * s,
+            9.0 * s,
+            self.pal.pill_track_bg,
+        );
+        self.c.stroke_rounded_rect(
+            cont.x,
+            cont.y,
+            cont.w,
+            cont.h,
+            9.0 * s,
+            9.0 * s,
+            1.0,
+            self.pal.pill_track_border,
+        );
+        let pad = 3.0 * s;
+        let each_w = (cont.w - pad * 2.0) / items.len().max(1) as f32;
+        for (i, (label, active, dot, act)) in items.iter().enumerate() {
+            let pill = RectF::new(
+                cont.x + pad + i as f32 * each_w,
+                cont.y + pad,
+                each_w,
+                cont.h - pad * 2.0,
+            );
+            self.draw_seg_pill(pill, label, *active, *dot, act.clone());
+        }
+        self.y += h;
+    }
+
     pub(super) fn segmented_row(&mut self, title: &str, subtitle: &str, items: &[(&str, bool, Option<Rgba>, Action)]) {
         let s = self.s;
         let single_line = items.len() <= 5 && items.iter().all(|(l, _, _, _)| l.len() <= 18);
         if single_line {
+            // If the subtitle cannot fit next to the pill group, use the stacked
+            // full-width layout instead of silently ellipsizing the explanation.
+            let max_share = if items.len() >= 5 { 0.68 } else { 0.62 };
+            let per_item = match items.len() {
+                0..=3 => 132.0,
+                _ => 106.0,
+            };
+            let seg_w = (items.len() as f32 * per_item * s).min(self.w * max_share);
+            let label_space = (self.w - seg_w - 34.0 * s).max(40.0);
+            let needed = subtitle.chars().count() as f32 * 6.8 * s;
+            if !subtitle.is_empty() && needed > label_space {
+                self.segmented_row_stacked(title, subtitle, items);
+                return;
+            }
             let h = if subtitle.is_empty() { 56.0 * s } else { 68.0 * s };
-            if !self.is_visible(h) {
+            if !self.draw || !self.is_visible(h) {
                 self.y += h;
                 return;
             }
             let r = self.flat_row(h);
-            let max_share = if items.len() >= 5 { 0.68 } else { 0.62 };
-            let seg_w = (items.len() as f32 * 102.0 * s).min(r.w * max_share);
             self.draw_row_labels(r, title, subtitle, seg_w + 22.0 * s);
 
             let cont_h = 34.0 * s;
@@ -997,7 +1200,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             let row_step = 42.0 * s;
             let pill_h = 34.0 * s;
             let h = header_h + rows as f32 * row_step + 12.0 * s;
-            if !self.is_visible(h) {
+            if !self.draw || !self.is_visible(h) {
                 self.y += h;
                 return;
             }
@@ -1146,7 +1349,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     ) {
         let s = self.s;
         let h = if subtitle.is_empty() { 54.0 * s } else { 68.0 * s };
-        if !self.is_visible(h) {
+        if !self.draw || !self.is_visible(h) {
             self.y += h;
             return;
         }
@@ -1161,6 +1364,9 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     }
 
     pub(super) fn draw_button(&mut self, btn: RectF, label: &str, accent_bg: Option<Rgba>, action: Action) {
+        if !self.draw {
+            return;
+        }
         let s = self.s;
         let hov = self.is_hovered(btn);
         let (bg, fg, border) = match accent_bg {
@@ -1231,12 +1437,33 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
 
     pub(super) fn info_banner(&mut self, title: &str, body: &str, accent: Rgba) {
         let s = self.s;
-        let h = 76.0 * s;
-        if !self.is_visible(h + 12.0 * s) {
+        let max_w = self.w;
+        let inner_max = (max_w - 32.0 * s).max(80.0);
+        // Measure the real text so the banner hugs its content instead of
+        // spanning a wide, mostly empty strip on maximized windows.
+        let (body_tw, body_th) = self
+            .c
+            .measure_text_wrapped(body, self.font, 13.0 * s, false, inner_max);
+        let (title_tw, _) = self
+            .c
+            .measure_text(title, self.font, 14.5 * s, true, inner_max, 24.0 * s);
+        let content_w = title_tw.max(body_tw);
+        let banner_w = (content_w + 32.0 * s).clamp(320.0 * s, max_w);
+        let body_w = (banner_w - 32.0 * s).max(80.0);
+        let body_h = if banner_w < max_w - 1.0 {
+            self.c
+                .measure_text_wrapped(body, self.font, 13.0 * s, false, body_w)
+                .1
+                .max(18.0 * s)
+        } else {
+            body_th.max(18.0 * s)
+        };
+        let h = 32.0 * s + body_h + 12.0 * s;
+        if !self.draw || !self.is_visible(h + 12.0 * s) {
             self.y += h + 12.0 * s;
             return;
         }
-        let r = RectF::new(self.x, self.y, self.w, h);
+        let r = RectF::new(self.x, self.y, banner_w, h);
         self.c.fill_rounded_rect(
             r.x,
             r.y,
@@ -1250,8 +1477,8 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
         self.c.draw_text(
             title,
             r.x + 16.0 * s,
-            r.y + 10.0 * s,
-            r.w - 32.0 * s,
+            r.y + 9.0 * s,
+            body_w,
             20.0 * s,
             self.font,
             14.5 * s,
@@ -1263,8 +1490,8 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             body,
             r.x + 16.0 * s,
             r.y + 32.0 * s,
-            r.w - 32.0 * s,
-            38.0 * s,
+            body_w,
+            body_h,
             self.font,
             13.0 * s,
             false,
@@ -1276,7 +1503,7 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
     pub(super) fn key_value_row(&mut self, key: &str, val: &str) {
         let s = self.s;
         let h = 50.0 * s;
-        if !self.is_visible(h) {
+        if !self.draw || !self.is_visible(h) {
             self.y += h;
             return;
         }

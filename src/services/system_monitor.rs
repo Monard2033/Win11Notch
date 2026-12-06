@@ -294,6 +294,20 @@ fn run_loop(state: AppState) {
     }
 
     loop {
+        // While a fullscreen game runs nothing in the UI can see these metrics:
+        // skip the (relatively expensive) process-wide refresh so the monitor
+        // thread does not steal CPU/DPC time from the game.
+        if state
+            .lock()
+            .map(|s| s.fullscreen_detected)
+            .unwrap_or(false)
+        {
+            if sleep_interruptible(&state, Duration::from_millis(1500)) {
+                break;
+            }
+            continue;
+        }
+
         // 1. Refresh CPU, memory, and process metrics in-place (zero reallocation of structs)
         sys.refresh_cpu_usage();
         sys.refresh_memory();

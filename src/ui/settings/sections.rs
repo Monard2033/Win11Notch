@@ -1,7 +1,7 @@
 use crate::config::{
-    AnimationSpeed, ClipboardViewMode, FontChoice, IslandAlignment, IslandShape, MotionMode,
-    MusicBackgroundStyle, MusicProgressStyle, PetKind, RestingMode, SettingsTheme, SurfaceStyle,
-    TaskbarLayout, TaskbarPosition, VisualizerStyle,
+    AnimationSpeed, ClipboardViewMode, FontChoice, IslandAlignment, IslandShape, MonitorMode,
+    MotionMode, MusicBackgroundStyle, MusicProgressStyle, PetKind, RestingMode, SettingsTheme,
+    SurfaceStyle, TaskbarAppsMode, TaskbarLayout, TaskbarPosition, VisualizerStyle,
 };
 use crate::services::ai_agents;
 use crate::theme::{Rgba, SurfacePalette};
@@ -16,39 +16,12 @@ use super::{Action, BoolField, RectF, SettingsSnapshot, SliderId};
 
 pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     let cfg = &snap.cfg;
-    b.group_title("CORE MODULES");
-    b.switch_row(
-        "Enable Notch / Dynamic Island",
-        "Show or hide the top-center interactive NotchMonard Island",
-        cfg.island_enabled,
-        BoolField::IslandEnabled,
-    );
-    b.switch_row(
-        "Hidden until hover",
-        "Show/Hide Notch on desktop until your cursor hovers the top center edge",
-        cfg.hidden_until_hover,
-        BoolField::HiddenUntilHover,
-    );
-    b.switch_row(
-        "Enable Win11Notch Taskbar",
-        "Detachable & top-bar dockable taskbar with live apps and widgets",
-        cfg.taskbar_enabled,
-        BoolField::TaskbarEnabled,
-    );
+    b.group_title("APP BEHAVIOR");
     b.switch_row(
         "Run at startup",
         "Automatically launch Win11Notch when you sign in to Windows",
         cfg.run_at_startup,
         BoolField::RunAtStartup,
-    );
-    let settings_themes: Vec<_> = SettingsTheme::ALL
-        .iter()
-        .map(|&t| (t.label(), cfg.settings_theme == t, None, Action::SetSettingsTheme(t)))
-        .collect();
-    b.segmented_row(
-        "Settings theme",
-        "Match Windows system theme or force Dark / Light",
-        &settings_themes,
     );
     b.switch_row(
         "Keep Awake",
@@ -57,7 +30,17 @@ pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
         BoolField::KeepAwake,
     );
 
-    b.spacer(8.0);
+    b.group_title("DISPLAYS");
+    let monitor_modes: Vec<_> = MonitorMode::ALL
+        .iter()
+        .map(|&m| (m.label(), cfg.monitor_mode == m, None, Action::SetMonitorMode(m)))
+        .collect();
+    b.segmented_row_stacked(
+        "Display placement",
+        "Where the Island and Taskbar appear when several displays are connected",
+        &monitor_modes,
+    );
+
     b.group_title("READABILITY & MOTION");
     b.switch_row(
         "Higher contrast text",
@@ -71,14 +54,7 @@ pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
         cfg.reduce_motion,
         BoolField::ReduceMotion,
     );
-    b.switch_row(
-        "Keep notices longer",
-        "Double the display time of temporary Island alerts",
-        cfg.keep_notices_longer,
-        BoolField::KeepNoticesLonger,
-    );
 
-    b.spacer(8.0);
     b.group_title("GLOBAL HOTKEYS");
     b.key_value_row("Toggle Dynamic Island", "Alt + Space");
     b.key_value_row("Cycle Taskbar Position", "Alt + Shift + T");
@@ -86,7 +62,6 @@ pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
     b.key_value_row("Screen Color Picker", "Alt + Shift + C");
     b.key_value_row("Screenshot Snip", "Alt + Shift + X");
 
-    b.spacer(8.0);
     b.group_title("CONFIGURATION");
     b.action_row(
         "Config Folder",
@@ -106,75 +81,17 @@ pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
 
 pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     let cfg = &snap.cfg;
-    b.group_title("SILHOUETTE & RESTING STATE");
-
-    let shapes: Vec<_> = IslandShape::ALL
-        .iter()
-        .map(|&s| (s.label(), cfg.shape == s, None, Action::SetShape(s)))
-        .collect();
-    b.segmented_row("Shape", "Floating rounded pill or edge-hugging concave notch", &shapes);
-
-    b.slider_row(
-        "Distance from top",
-        "Vertical inset when using Island shape",
-        cfg.distance_from_top as f32 / 40.0,
-        &format!("{} px", cfg.distance_from_top),
-        SliderId::DistanceFromTop,
-    );
-
-    let rest_opts: Vec<_> = RestingMode::ALL
-        .iter()
-        .map(|&m| (m.label(), cfg.resting_mode == m, None, Action::SetRestingMode(m)))
-        .collect();
-    b.segmented_row("When resting show", "Idle indicator displayed inside the compact island", &rest_opts);
-
-    let pets: Vec<_> = PetKind::ALL
-        .iter()
-        .map(|&k| (k.label(), cfg.pet == k, None, Action::SetPet(k)))
-        .collect();
-    b.segmented_row("Pet", "Companion shown when resting mode is set to Pet", &pets);
-
-    b.spacer(8.0);
-    b.group_title("SIZING & CORNERS");
-    b.slider_row(
-        "Size",
-        "Compact resting scale factor",
-        (cfg.size_percent as f32 - 75.0) / 65.0,
-        &format!("{}%", cfg.size_percent),
-        SliderId::SizePercent,
-    );
-    b.slider_row(
-        "Open size",
-        "Expanded panel scale factor (100–200% in 10% steps)",
-        ((cfg.open_size_percent as f32 - 100.0) / 100.0).clamp(0.0, 1.0),
-        &format!("{}%", cfg.open_size_percent),
-        SliderId::OpenSizePercent,
-    );
+    // Appearance only holds design values shared by the whole app (Island +
+    // Taskbar). The Notch/Island silhouette, resting state, and sizing live in
+    // the Island section, mirroring how the Taskbar owns its own style.
+    b.group_title("GLOBAL DESIGN");
     b.slider_row(
         "Corners",
-        "Corner roundness across Island and Taskbar",
+        "Corner roundness shared by the Island and the Taskbar",
         cfg.corner_percent as f32 / 100.0,
         &format!("{}%", cfg.corner_percent),
         SliderId::CornerPercent,
     );
-
-    b.spacer(8.0);
-    b.group_title("MOTION, VISUALIZER & FONT");
-    let motions: Vec<_> = MotionMode::ALL
-        .iter()
-        .map(|&m| (m.label(), cfg.motion_mode == m, None, Action::SetMotion(m)))
-        .collect();
-    b.segmented_row(
-        "Motion",
-        "Target refresh cadence while animating (Fluid 120/240fps · Balanced 60/120fps · Saver 30fps)",
-        &motions,
-    );
-
-    let vis: Vec<_> = VisualizerStyle::ALL
-        .iter()
-        .map(|&v| (v.label(), cfg.visualizer_style == v, None, Action::SetVisualizer(v)))
-        .collect();
-    b.segmented_row("Visualizer", "Now Playing audio spectrum style", &vis);
 
     let fonts: Vec<_> = FontChoice::ALL
         .iter()
@@ -182,8 +99,6 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .collect();
     b.segmented_row("Font", "DirectWrite UI typeface (falls back cleanly if uninstalled)", &fonts);
 
-    b.spacer(8.0);
-    b.group_title("SURFACE MATERIAL");
     let surfaces: Vec<_> = SurfaceStyle::ALL
         .iter()
         .map(|&st| {
@@ -203,8 +118,170 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         &settings_themes,
     );
 
-    b.spacer(8.0);
-    b.group_title("MUSIC CARD");
+    b.group_title("MOTION");
+    let motions: Vec<_> = MotionMode::ALL
+        .iter()
+        .map(|&m| (m.label(), cfg.motion_mode == m, None, Action::SetMotion(m)))
+        .collect();
+    b.segmented_row("Motion", "Refresh cadence while animating", &motions);
+}
+
+pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
+    let cfg = &snap.cfg;
+    b.group_title("NOTCH & ISLAND");
+    b.switch_row(
+        "Enable Notch / Dynamic Island",
+        "Turn the top-center NotchMonard Island on or off",
+        cfg.island_enabled,
+        BoolField::IslandEnabled,
+    );
+
+    b.group_title("SILHOUETTE & RESTING STATE");
+    let shapes: Vec<_> = IslandShape::ALL
+        .iter()
+        .map(|&s| (s.label(), cfg.shape == s, None, Action::SetShape(s)))
+        .collect();
+    b.segmented_row("Shape", "Floating rounded pill or edge-hugging concave notch", &shapes);
+
+    b.slider_row(
+        "Distance from top",
+        "Vertical inset when using Island shape",
+        cfg.distance_from_top as f32 / 40.0,
+        &format!("{} px", cfg.distance_from_top),
+        SliderId::DistanceFromTop,
+    );
+    b.slider_row(
+        "Size",
+        "Compact resting scale factor",
+        (cfg.size_percent as f32 - 75.0) / 65.0,
+        &format!("{}%", cfg.size_percent),
+        SliderId::SizePercent,
+    );
+    b.slider_row(
+        "Open size",
+        "Expanded panel scale (100–200%)",
+        ((cfg.open_size_percent as f32 - 100.0) / 100.0).clamp(0.0, 1.0),
+        &format!("{}%", cfg.open_size_percent),
+        SliderId::OpenSizePercent,
+    );
+
+    let rest_opts: Vec<_> = RestingMode::ALL
+        .iter()
+        .map(|&m| (m.label(), cfg.resting_mode == m, None, Action::SetRestingMode(m)))
+        .collect();
+    b.segmented_row_stacked(
+        "When resting show",
+        "Idle indicator displayed inside the compact island",
+        &rest_opts,
+    );
+
+    let pets: Vec<_> = PetKind::ALL
+        .iter()
+        .map(|&k| (k.label(), cfg.pet == k, None, Action::SetPet(k)))
+        .collect();
+    b.segmented_row("Pet", "Companion shown in Pet resting mode", &pets);
+
+    b.group_title("INTERACTION & BEHAVIOR");
+    let alignments: Vec<_> = IslandAlignment::ALL
+        .iter()
+        .map(|&al| (al.label(), cfg.island_alignment == al, None, Action::SetIslandAlignment(al)))
+        .collect();
+    b.segmented_row(
+        "Alignment",
+        "Horizontal anchor along the top edge",
+        &alignments,
+    );
+    let hover_locked = cfg.taskbar_enabled;
+    let hover_sub = if hover_locked {
+        "Inactive while the Win11Notch Taskbar is enabled — disable the Taskbar to use hover-only hiding"
+    } else {
+        "Desktop: hide until your cursor touches the top edge; fullscreen collapses to the mini pill"
+    };
+    b.switch_row_locked(
+        "Hidden until hover",
+        hover_sub,
+        cfg.hidden_until_hover,
+        BoolField::HiddenUntilHover,
+        hover_locked,
+    );
+    b.switch_row(
+        "Orbiting quick access buttons",
+        "Show circular frosted quick-action buttons orbiting the expanded Island",
+        cfg.orbit_buttons,
+        BoolField::OrbitButtons,
+    );
+    b.slider_row(
+        "Open delay",
+        "Dwell before opening (50–300 ms)",
+        ((cfg.open_delay_ms as f32 - 50.0) / 250.0).clamp(0.0, 1.0),
+        &format!("{} ms", cfg.open_delay_ms),
+        SliderId::OpenDelayMs,
+    );
+    b.slider_row(
+        "Close delay",
+        "Grace delay before collapse (80–600 ms)",
+        ((cfg.hover_close_delay_ms as f32 - 80.0) / 520.0).clamp(0.0, 1.0),
+        &format!("{} ms", cfg.hover_close_delay_ms),
+        SliderId::HoverCloseDelayMs,
+    );
+    b.switch_row(
+        "Reverse scrolling on island",
+        "Invert mouse wheel tab cycling direction over the island",
+        cfg.reverse_scroll,
+        BoolField::ReverseScroll,
+    );
+    b.slider_row(
+        "Tab scroll hold",
+        "Hold delay per tab when scrolling (50–180 ms)",
+        ((cfg.tab_scroll_delay_ms as f32 - 50.0) / 130.0).clamp(0.0, 1.0),
+        &format!("{} ms", cfg.tab_scroll_delay_ms),
+        SliderId::TabScrollDelayMs,
+    );
+
+    let speeds: Vec<_> = AnimationSpeed::ALL
+        .iter()
+        .map(|&sp| (sp.label(), cfg.animation_speed == sp, None, Action::SetAnimSpeed(sp)))
+        .collect();
+    b.segmented_row("Animation speed", "Spring stiffness when expanding and collapsing", &speeds);
+
+    b.switch_row(
+        "Hide in fullscreen / maximized (Detached taskbar)",
+        "Collapse to the mini pill over fullscreen apps (detached dock)",
+        cfg.hide_in_fullscreen,
+        BoolField::HideInFullscreen,
+    );
+    b.switch_row(
+        "Hide in fullscreen / maximized (Attached top bar)",
+        "Collapse to the mini pill over fullscreen apps (top bar)",
+        cfg.hide_in_fullscreen_attached,
+        BoolField::HideInFullscreenAttached,
+    );
+    b.switch_row(
+        "Disable Notch while gaming",
+        "Hide the Island completely while a fullscreen game is running (pauses its render loop and releases the 1ms timer)",
+        cfg.disable_island_while_gaming,
+        BoolField::DisableIslandWhileGaming,
+    );
+    b.info_banner(
+        "Hidden until hover vs. fullscreen hiding",
+        "Hidden until hover applies only while the Taskbar is off. On the desktop it hides the island; in fullscreen or maximized apps it collapses to the mini pill — the same result as the switches above, so they never fight.",
+        Rgba::from_hex(0x60A5FA),
+    );
+
+    b.group_title("NOW PLAYING & LYRICS");
+    b.switch_row(
+        "Show the song title in the closed island",
+        "While music plays (non-fullscreen), show song title and artist between cover and bars",
+        cfg.show_song_title_closed,
+        BoolField::ShowSongTitleClosed,
+    );
+    b.switch_row(
+        "Live Lyrics (LRCLIB)",
+        "Look up synced lyrics from lrclib.net when a song is playing (no requests when off)",
+        cfg.lyrics_enabled,
+        BoolField::LyricsEnabled,
+    );
+
     let music_bgs: Vec<_> = MusicBackgroundStyle::ALL
         .iter()
         .map(|&bg| {
@@ -217,8 +294,8 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         })
         .collect();
     b.segmented_row(
-        "Background",
-        "Behind the music card: album cover's colours in soft streaks, or plain dark surface",
+        "Card background",
+        "Album colours or a plain dark surface",
         &music_bgs,
     );
 
@@ -234,103 +311,16 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         })
         .collect();
     b.segmented_row(
-        "Progress bar",
-        "YouTube One UI layered wave + ring; Wave ripples; Pixels shimmer; Comet sparks; Song shape; Simple; Hearts",
+        "Music progress bar",
+        "One UI wave, ripples, pixels, comet, song shape, simple, hearts",
         &progress_styles,
     );
-}
 
-pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
-    let cfg = &snap.cfg;
-    b.group_title("INTERACTION & BEHAVIOR");
-    b.switch_row(
-        "Enable Notch / Dynamic Island",
-        "Turn the top-center NotchMonard Island on or off",
-        cfg.island_enabled,
-        BoolField::IslandEnabled,
-    );
-    let alignments: Vec<_> = IslandAlignment::ALL
+    let vis: Vec<_> = VisualizerStyle::ALL
         .iter()
-        .map(|&al| (al.label(), cfg.island_alignment == al, None, Action::SetIslandAlignment(al)))
+        .map(|&v| (v.label(), cfg.visualizer_style == v, None, Action::SetVisualizer(v)))
         .collect();
-    b.segmented_row(
-        "Alignment",
-        "Horizontal anchor along the top edge of your screen",
-        &alignments,
-    );
-    b.switch_row(
-        "Hidden until hover",
-        "Keep the island invisible until your cursor touches the top center edge",
-        cfg.hidden_until_hover,
-        BoolField::HiddenUntilHover,
-    );
-    b.switch_row(
-        "Orbiting quick access buttons",
-        "Show circular frosted quick-action buttons orbiting the expanded Island",
-        cfg.orbit_buttons,
-        BoolField::OrbitButtons,
-    );
-    b.slider_row(
-        "Open delay",
-        "Hover dwell duration over the Notch before opening (50–300 ms)",
-        ((cfg.open_delay_ms as f32 - 50.0) / 250.0).clamp(0.0, 1.0),
-        &format!("{} ms", cfg.open_delay_ms),
-        SliderId::OpenDelayMs,
-    );
-    b.slider_row(
-        "Close delay",
-        "Grace delay after pointer leaves the Notch before collapsing (80–600 ms)",
-        ((cfg.hover_close_delay_ms as f32 - 80.0) / 520.0).clamp(0.0, 1.0),
-        &format!("{} ms", cfg.hover_close_delay_ms),
-        SliderId::HoverCloseDelayMs,
-    );
-    b.switch_row(
-        "Reverse scrolling on island",
-        "Invert mouse wheel tab cycling direction over the island",
-        cfg.reverse_scroll,
-        BoolField::ReverseScroll,
-    );
-    b.slider_row(
-        "Tab scroll hold",
-        "Hold delay per section when scrolling tabs with touchpad or wheel (50–180 ms)",
-        ((cfg.tab_scroll_delay_ms as f32 - 50.0) / 130.0).clamp(0.0, 1.0),
-        &format!("{} ms", cfg.tab_scroll_delay_ms),
-        SliderId::TabScrollDelayMs,
-    );
-
-    let speeds: Vec<_> = AnimationSpeed::ALL
-        .iter()
-        .map(|&sp| (sp.label(), cfg.animation_speed == sp, None, Action::SetAnimSpeed(sp)))
-        .collect();
-    b.segmented_row("Animation speed", "Spring stiffness when expanding and collapsing", &speeds);
-
-    b.switch_row(
-        "Hide in fullscreen / maximized (Detached taskbar)",
-        "When taskbar is detached (Left/Right/Bottom/Floating), collapse Notch into the mini black pill over fullscreen or maximized apps",
-        cfg.hide_in_fullscreen,
-        BoolField::HideInFullscreen,
-    );
-    b.switch_row(
-        "Hide in fullscreen / maximized (Attached top bar)",
-        "When taskbar is attached at Top, also collapse Notch into the mini black pill over fullscreen or maximized apps",
-        cfg.hide_in_fullscreen_attached,
-        BoolField::HideInFullscreenAttached,
-    );
-
-    b.spacer(8.0);
-    b.group_title("NOW PLAYING & LYRICS");
-    b.switch_row(
-        "Show the song title in the closed island",
-        "While music plays (non-fullscreen), show song title and artist between cover and bars",
-        cfg.show_song_title_closed,
-        BoolField::ShowSongTitleClosed,
-    );
-    b.switch_row(
-        "Live Lyrics (LRCLIB)",
-        "Look up synced lyrics from lrclib.net when a song is playing (no requests when off)",
-        cfg.lyrics_enabled,
-        BoolField::LyricsEnabled,
-    );
+    b.segmented_row("Visualizer", "Now Playing audio spectrum style", &vis);
 }
 
 pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
@@ -364,12 +354,6 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
 
     if cfg.taskbar_enabled {
         b.group_title("PLACEMENT & DETACHABLE DOCKING");
-        b.switch_row(
-            "Enable Win11Notch Taskbar",
-            "Floating glass or concave notch bar with live windows, clock, and widgets",
-            cfg.taskbar_enabled,
-            BoolField::TaskbarEnabled,
-        );
 
     let positions: Vec<_> = TaskbarPosition::ALL
         .iter()
@@ -417,11 +401,11 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
         &orient,
     );
 
-    let hh = cfg.taskbar_horizontal_height.clamp(35, 100);
+    let hh = cfg.taskbar_horizontal_height.clamp(35, 60);
     b.slider_row(
         "Horizontal dock height",
-        "Custom bar height for Top, Bottom, and Detached Horizontal modes (35–100 px)",
-        (hh - 35) as f32 / 65.0,
+        "Custom bar height for Top, Bottom, and Detached Horizontal modes (35–60 px)",
+        (hh - 35) as f32 / 25.0,
         &format!("{} px", hh),
         SliderId::TaskbarHorizHeight,
     );
@@ -474,13 +458,35 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
         BoolField::TaskbarHideOverMax,
     );
 
-    b.spacer(8.0);
     b.group_title("TASKBAR WIDGETS");
     b.switch_row(
         "Show Desktop button",
         "Add a slim Show Desktop strip at the far edge of the taskbar (Win+D)",
         cfg.taskbar_show_desktop_btn,
         BoolField::TaskbarShowDesktopBtn,
+    );
+
+    b.group_title("APP BUTTONS ACROSS DISPLAYS");
+    let apps_modes: Vec<_> = TaskbarAppsMode::ALL
+        .iter()
+        .map(|&m| {
+            (
+                m.label(),
+                cfg.taskbar_apps_mode == m,
+                None,
+                Action::SetTaskbarAppsMode(m),
+            )
+        })
+        .collect();
+    b.segmented_row_stacked(
+        "Taskbar apps on",
+        "Mirror every app on all displays, or keep each app button on the display where its window is open",
+        &apps_modes,
+    );
+    b.info_banner(
+        "Why app icons repeat",
+        "With \"All taskbars\" every running app appears on every taskbar. Pick \"Window's taskbar\" to show each app only on the display where it is open, or \"Main + window\" to keep everything on the main taskbar and only local apps on the others.",
+        Rgba::from_hex(0x60A5FA),
     );
     }
 }
@@ -507,8 +513,13 @@ pub(super) fn build_panels(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         cfg.notifications_clock_times,
         BoolField::NotificationsClockTimes,
     );
+    b.switch_row(
+        "Keep notices longer",
+        "Double the display time of temporary Island alerts",
+        cfg.keep_notices_longer,
+        BoolField::KeepNoticesLonger,
+    );
 
-    b.spacer(6.0);
     b.group_title("NOTIFICATION APP FILTERS");
     let mut filter_apps: Vec<String> = snap.seen_notification_apps.clone();
     for ex in &cfg.excluded_notification_apps {
@@ -537,7 +548,6 @@ pub(super) fn build_panels(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         );
     }
 
-    b.spacer(8.0);
     b.group_title("PRODUCTIVITY PANELS");
     b.switch_row(
         "Files Shelf tab",
@@ -601,7 +611,6 @@ pub(super) fn build_huds_audio(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         BoolField::BrightnessHud,
     );
 
-    b.spacer(8.0);
     b.group_title("LIVE AUDIO CONTROLS");
     b.slider_row(
         "Master Volume",
@@ -644,19 +653,7 @@ pub(super) fn build_huds_audio(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
 
 pub(super) fn build_gaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     let cfg = &snap.cfg;
-    b.group_title("FULLSCREEN & GAMER OVERLAY");
-    b.switch_row(
-        "Hide in fullscreen / maximized (Detached taskbar)",
-        "Collapse Notch into the mini black pill over fullscreen or maximized apps when taskbar is detached",
-        cfg.hide_in_fullscreen,
-        BoolField::HideInFullscreen,
-    );
-    b.switch_row(
-        "Hide in fullscreen / maximized (Attached top bar)",
-        "Collapse Notch into the mini black pill over fullscreen or maximized apps when taskbar is attached at Top",
-        cfg.hide_in_fullscreen_attached,
-        BoolField::HideInFullscreenAttached,
-    );
+    b.group_title("GAMER OVERLAY");
     b.switch_row(
         "Gamer Overlay strip",
         "Ultra-lightweight translucent top-corner telemetry pill",
@@ -670,7 +667,6 @@ pub(super) fn build_gaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         BoolField::GamerShowEverywhere,
     );
 
-    b.spacer(8.0);
     b.group_title("TELEMETRY READOUTS");
     b.switch_row("Show FPS", "Estimated frame pacing readout", cfg.gamer_show_fps, BoolField::GamerShowFps);
     b.switch_row("Show CPU", "Real-time processor load percentage", cfg.gamer_show_cpu, BoolField::GamerShowCpu);
@@ -689,7 +685,6 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
         BoolField::HideFromCapture,
     );
 
-    b.spacer(8.0);
     b.group_title("OBS STUDIO WEBSOCKET");
     b.switch_row(
         "Enable OBS Studio integration",
@@ -725,7 +720,7 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
     // Port display & quick stepper
     let s = b.s;
     let h = 58.0 * s;
-    if !b.is_visible(h) {
+    if !b.is_drawing() || !b.is_visible(h) {
         b.y += h;
         return;
     }
@@ -783,7 +778,6 @@ pub(super) fn build_ai_agents(
         Action::ClearAgentSessions,
     );
 
-    b.spacer(8.0);
     b.group_title("CONNECTED CODING AGENTS");
     for &(id, name, path_hint, status) in statuses {
         let (status_desc, btn_lbl, btn_bg) = match status {
@@ -808,23 +802,7 @@ pub(super) fn build_ai_agents(
 }
 
 pub(super) fn build_utilities(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
-    let cfg = &snap.cfg;
     b.group_title("VORSSAINT QUICK TOOLS");
-    b.action_row(
-        "Keep Awake",
-        if cfg.keep_awake_enabled {
-            "Active — preventing display & system sleep"
-        } else {
-            "Inactive — normal Windows sleep schedule"
-        },
-        if cfg.keep_awake_enabled { "Disable Keep Awake" } else { "Enable Keep Awake" },
-        if cfg.keep_awake_enabled {
-            Some(Rgba::from_hex_alpha(0x10B981, 0.30))
-        } else {
-            None
-        },
-        Action::ToolKeepAwake,
-    );
     b.action_row(
         "Screenshot Snip",
         "Launch Windows 11 native Snipping Tool overlay (Alt+Shift+X)",
@@ -852,7 +830,6 @@ pub(super) fn build_utilities(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
         Action::ToolEmptyRecycleBin,
     );
 
-    b.spacer(8.0);
     b.group_title("LIVE WORKSPACE SUMMARY");
     b.key_value_row("CPU Load", &format!("{:.1}%", snap.cpu_pct));
     b.key_value_row(
@@ -867,8 +844,9 @@ pub(super) fn build_utilities(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
 
 pub(super) fn build_about(b: &mut UiBuilder<'_, '_>) {
     let s = b.s;
+    b.group_title("APPLICATION");
     let hero_h = 114.0 * s;
-    if b.is_visible(hero_h + 14.0 * s) {
+    if b.is_drawing() && b.is_visible(hero_h + 14.0 * s) {
         let r = b.row_card_bg(hero_h);
         let logo_sz = 62.0 * s;
         b.c.fill_vertical_gradient_rounded_rect(

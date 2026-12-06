@@ -10,11 +10,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::PrintWindow;
 
 use crate::config::{AppConfig, IslandAlignment, IslandShape, TaskbarLayout, TaskbarPosition};
+use crate::state::BackgroundApp;
 use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{draw_icon, IconId};
 use crate::win32::d2d::{Canvas, NotchEdge, TextAlign};
 
-use super::geometry::{bar_corner_radius, taskbar_res_scale, HorizDockMetrics, VertDockMetrics};
+use super::geometry::{
+    bar_corner_radius, taskbar_res_scale, HorizDockMetrics, VertDockMetrics, APPS_PANEL_CELL,
+    APPS_PANEL_COLS, APPS_PANEL_GAP, APPS_PANEL_MAX,
+};
 use super::{DisplayApp, HitRegion, HitTarget, RectF, SPLIT_GAP_W};
 
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +40,7 @@ pub(super) fn draw_top_bar(
     time_str: &str,
     date_str: &str,
     island_w: f32,
+    apps_panel_open: bool,
     hover_pos: Option<(f32, f32)>,
     snap_preview: Option<TaskbarPosition>,
     regions: &mut Vec<HitRegion>,
@@ -164,7 +169,7 @@ pub(super) fn draw_top_bar(
     };
     let right_reserve = m.bell_w
         + clock_w
-        + m.btn_sz * 3.0
+        + m.btn_sz * 4.0
         + if cfg.taskbar_show_desktop_btn {
             m.strip_w + 8.0
         } else {
@@ -174,7 +179,6 @@ pub(super) fn draw_top_bar(
     let max_app_right = if is_split {
         left_wing.x + left_wing.w - 14.0
     } else if cfg.island_enabled
-        && !cfg.hidden_until_hover
         && cfg.island_alignment == IslandAlignment::Center
         && bar.w >= 960.0
     {
@@ -244,7 +248,6 @@ pub(super) fn draw_top_bar(
     let min_right_x = if is_split {
         right_wing.x + 12.0
     } else if cfg.island_enabled
-        && !cfg.hidden_until_hover
         && cfg.island_alignment == IslandAlignment::Center
         && bar.w >= 960.0
     {
@@ -327,6 +330,18 @@ pub(super) fn draw_top_bar(
             target: HitTarget::VolumeQuick,
             tooltip: Some("Audio Controls (Right-click: Mute)".to_string()),
         });
+        rx -= btn_sz + 4.0;
+    }
+
+    // 6. Expandable open-apps panel (with the Windows Settings shortcut)
+    let apps_btn = RectF::new(rx - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
+    if apps_btn.x >= min_right_x {
+        draw_apps_button(c, p, apps_btn, apps_panel_open, is_hovered(hover_pos, apps_btn));
+        regions.push(HitRegion {
+            rect: apps_btn,
+            target: HitTarget::ToggleAppsPanel,
+            tooltip: Some("Background apps & Windows Settings".to_string()),
+        });
     }
 }
 
@@ -348,6 +363,7 @@ pub(super) fn draw_horizontal_dock(
     agent_attention: bool,
     time_str: &str,
     date_str: &str,
+    apps_panel_open: bool,
     hover_pos: Option<(f32, f32)>,
     snap_preview: Option<TaskbarPosition>,
     regions: &mut Vec<HitRegion>,
@@ -395,7 +411,7 @@ pub(super) fn draw_horizontal_dock(
         rect: grip,
         target: HitTarget::DragHandle,
         tooltip: Some(if detached {
-            "Drag freely — snap near any edge".to_string()
+            "Drag freely вЂ” snap near any edge".to_string()
         } else {
             "Drag off edge to detach".to_string()
         }),
@@ -433,7 +449,7 @@ pub(super) fn draw_horizontal_dock(
         + 4.0
         + m.clock_w
         + 6.0
-        + (m.btn_sz + 4.0) * 3.0
+        + (m.btn_sz + 4.0) * 4.0
         + if cfg.taskbar_show_desktop_btn {
             m.strip_w + 8.0
         } else {
@@ -570,6 +586,17 @@ pub(super) fn draw_horizontal_dock(
             rect: vol,
             target: HitTarget::VolumeQuick,
             tooltip: Some("Audio Controls".to_string()),
+        });
+        rx -= m.btn_sz + 4.0;
+    }
+
+    let apps_btn = RectF::new(rx - m.btn_sz, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
+    if apps_btn.x >= min_rx {
+        draw_apps_button(c, p, apps_btn, apps_panel_open, is_hovered(hover_pos, apps_btn));
+        regions.push(HitRegion {
+            rect: apps_btn,
+            target: HitTarget::ToggleAppsPanel,
+            tooltip: Some("Background apps & Windows Settings".to_string()),
         });
         rx -= m.btn_sz + 4.0;
     }
@@ -925,7 +952,7 @@ pub(super) fn draw_vertical_dock(
             regions.push(HitRegion {
                 rect: met,
                 target: HitTarget::MetricsPill,
-                tooltip: Some(format!("CPU {:.0}% · RAM {:.0}%", cpu_pct, ram_pct)),
+                tooltip: Some(format!("CPU {:.0}% В· RAM {:.0}%", cpu_pct, ram_pct)),
             });
             by -= m.met_h + 4.0;
         }
@@ -1269,7 +1296,7 @@ fn draw_metrics_pill(
         p.text_secondary,
         1.4,
     );
-    let txt = format!("{:.0}% · {:.0}%", cpu, ram);
+    let txt = format!("{:.0}% В· {:.0}%", cpu, ram);
     let text_x = (r.h * 0.78).clamp(22.0, 36.0);
     let avail_w = (r.w - text_x - 6.0).max(16.0);
     let fs = (r.h * 0.34).clamp(11.5, 16.0).min(avail_w / 5.4);
@@ -1346,6 +1373,259 @@ fn draw_dock_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, detached: bool
     );
 }
 
+fn draw_apps_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, open: bool, hovered: bool) {
+    let rad = (r.w.min(r.h) * 0.26).clamp(6.0, 13.0);
+    if open {
+        c.fill_rounded_rect(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            rad,
+            rad,
+            Rgba::from_hex_alpha(0x3B82F6, 0.30),
+        );
+        c.stroke_rounded_rect(
+            r.x + 0.5,
+            r.y + 0.5,
+            r.w - 1.0,
+            r.h - 1.0,
+            rad,
+            rad,
+            1.0,
+            Rgba::from_hex_alpha(0x60A5FA, 0.75),
+        );
+    } else if hovered {
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
+    }
+    let col = if open || hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let icon_sz = (r.w.min(r.h) * 0.56).clamp(13.0, 32.0);
+    draw_icon(
+        c,
+        IconId::Apps,
+        r.x + r.w * 0.5,
+        r.y + r.h * 0.5,
+        icon_sz,
+        col,
+        1.45,
+    );
+}
+
+/// Expandable "Open apps" flyout anchored to the Taskbar, with a Windows Settings shortcut.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_apps_panel(
+    c: &Canvas<'_>,
+    p: &SurfacePalette,
+    font: &str,
+    panel: RectF,
+    apps: &[BackgroundApp],
+    s: f32,
+    hover_pos: Option<(f32, f32)>,
+    regions: &mut Vec<HitRegion>,
+) {
+    let radius = 14.0 * s;
+    // Depth plate so the flyout reads clearly over any wallpaper/app.
+    c.fill_rounded_rect(
+        panel.x,
+        panel.y + 2.0 * s,
+        panel.w,
+        panel.h,
+        radius,
+        radius,
+        Rgba::from_hex_alpha(0x000000, 0.38),
+    );
+    c.fill_rounded_rect(panel.x, panel.y, panel.w, panel.h, radius, radius, p.bg);
+    c.stroke_rounded_rect(
+        panel.x + 0.5,
+        panel.y + 0.5,
+        panel.w - 1.0,
+        panel.h - 1.0,
+        radius,
+        radius,
+        1.0,
+        p.border,
+    );
+
+    let pad = 12.0 * s;
+    let close_sz = 20.0 * s;
+    let y = panel.y + 9.0 * s;
+
+    let shown = apps.len().min(APPS_PANEL_MAX);
+    let header = format!("BACKGROUND APPS - {}", shown);
+    c.draw_text(
+        &header,
+        panel.x + pad,
+        y,
+        (panel.w - pad * 2.0 - close_sz - 8.0 * s).max(40.0),
+        18.0 * s,
+        font,
+        10.5 * s,
+        true,
+        p.text_muted,
+        TextAlign::Left,
+    );
+
+    let close = RectF::new(
+        panel.x + panel.w - pad - close_sz,
+        y - 2.0 * s,
+        close_sz,
+        close_sz,
+    );
+    let close_hov = is_hovered(hover_pos, close);
+    if close_hov {
+        c.fill_rounded_rect(close.x, close.y, close.w, close.h, 6.0 * s, 6.0 * s, p.card_hover);
+    }
+    draw_icon(
+        c,
+        IconId::Close,
+        close.x + close.w * 0.5,
+        close.y + close.h * 0.5,
+        10.0 * s,
+        if close_hov { p.text_primary } else { p.text_muted },
+        1.5,
+    );
+    regions.push(HitRegion {
+        rect: close,
+        target: HitTarget::CloseAppsPanel,
+        tooltip: None,
+    });
+
+    // Icon grid (5 per row), mirroring the native notification-area overflow.
+    let grid_x = panel.x + pad;
+    let grid_y = panel.y + 40.0 * s;
+    let cell_pitch = (APPS_PANEL_CELL + APPS_PANEL_GAP) * s;
+    let cell_sz = APPS_PANEL_CELL * s;
+    if apps.is_empty() {
+        c.draw_text(
+            "No background apps",
+            panel.x + pad,
+            grid_y,
+            panel.w - pad * 2.0,
+            cell_sz,
+            font,
+            11.0 * s,
+            false,
+            p.text_muted,
+            TextAlign::Left,
+        );
+    }
+    for (idx, app) in apps.iter().take(shown).enumerate() {
+        let col = (idx % APPS_PANEL_COLS) as f32;
+        let row = (idx / APPS_PANEL_COLS) as f32;
+        let cell = RectF::new(
+            grid_x + col * cell_pitch,
+            grid_y + row * cell_pitch,
+            cell_sz,
+            cell_sz,
+        );
+        let hov = is_hovered(hover_pos, cell);
+        if hov {
+            c.fill_rounded_rect(cell.x, cell.y, cell.w, cell.h, 9.0 * s, 9.0 * s, p.card_hover);
+        }
+        let icon_sz = 22.0 * s;
+        let ix = cell.x + (cell.w - icon_sz) * 0.5;
+        let iy = cell.y + (cell.h - icon_sz) * 0.5;
+        if let Some((iw, ih, ref rgba)) = app.icon_rgba {
+            c.draw_rgba_bitmap(rgba, iw, ih, ix, iy, icon_sz, icon_sz, 0.0);
+        } else {
+            let initial = app
+                .name
+                .chars()
+                .find(|ch| ch.is_alphanumeric())
+                .map(|ch| ch.to_uppercase().to_string())
+                .unwrap_or_else(|| "A".to_string());
+            c.fill_rounded_rect(ix, iy, icon_sz, icon_sz, 5.0 * s, 5.0 * s, p.card);
+            c.draw_text(
+                &initial,
+                ix,
+                iy,
+                icon_sz,
+                icon_sz,
+                font,
+                10.0 * s,
+                true,
+                p.text_primary,
+                TextAlign::Center,
+            );
+        }
+        regions.push(HitRegion {
+            rect: cell,
+            target: HitTarget::BackgroundApp {
+                pid: app.pid,
+                exe_path: app.exe_path.clone(),
+                name: app.name.clone(),
+            },
+            tooltip: Some(app.name.clone()),
+        });
+    }
+
+    // Bottom "Windows Settings" shortcut
+    let btn = RectF::new(
+        panel.x + 8.0 * s,
+        panel.y + panel.h - 40.0 * s,
+        panel.w - 16.0 * s,
+        30.0 * s,
+    );
+    let hov = is_hovered(hover_pos, btn);
+    c.fill_rounded_rect(
+        btn.x,
+        btn.y,
+        btn.w,
+        btn.h,
+        8.0 * s,
+        8.0 * s,
+        if hov { p.card_hover } else { p.card },
+    );
+    c.stroke_rounded_rect(
+        btn.x,
+        btn.y,
+        btn.w,
+        btn.h,
+        8.0 * s,
+        8.0 * s,
+        1.0,
+        p.border,
+    );
+    draw_icon(
+        c,
+        IconId::Gear,
+        btn.x + 16.0 * s,
+        btn.y + btn.h * 0.5,
+        13.0 * s,
+        p.text_secondary,
+        1.4,
+    );
+    c.draw_text(
+        "Windows Settings",
+        btn.x + 30.0 * s,
+        btn.y,
+        (btn.w - 46.0 * s).max(40.0),
+        btn.h,
+        font,
+        11.5 * s,
+        true,
+        p.text_primary,
+        TextAlign::Left,
+    );
+    draw_icon(
+        c,
+        IconId::ChevronRight,
+        btn.x + btn.w - 14.0 * s,
+        btn.y + btn.h * 0.5,
+        10.0 * s,
+        p.text_muted,
+        1.4,
+    );
+    regions.push(HitRegion {
+        rect: btn,
+        target: HitTarget::OpenWindowsSettings,
+        tooltip: None,
+    });
+}
 fn draw_rotate_button(
     c: &Canvas<'_>,
     p: &SurfacePalette,
@@ -1445,7 +1725,7 @@ fn draw_clock_pill(
             TextAlign::Center,
         );
     } else {
-        let txt = format!("{time_str} · {date_str}");
+        let txt = format!("{time_str} В· {date_str}");
         let fs = (r.h * 0.45).clamp(12.0, 15.0).min(avail_w / 7.5);
         c.draw_text(
             &txt,

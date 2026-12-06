@@ -52,7 +52,7 @@ use crate::state::{
 use crate::theme::{Rgba, SpringVal, SurfacePalette};
 use crate::ui::icons::IconId;
 use crate::win32::d2d::{extract_album_palette, extract_dominant_color, D2dEngine, LayeredSurface};
-use crate::win32::dpi::{cursor_pos, primary_monitor, MonitorRect};
+use crate::win32::dpi::{cursor_pos, MonitorRect, MonitorTarget};
 use crate::win32::hotkeys::cycle_taskbar_position;
 use crate::win32::set_capture_exclusion;
 
@@ -284,6 +284,10 @@ pub(super) enum HitAction {
     ScratchClear,
     ScratchSave,
     // Agents
+    FocusAgent {
+        source: String,
+        detail: String,
+    },
     ClearAgents,
     OpenAgentSettings,
     // Mixer
@@ -431,6 +435,15 @@ pub(super) fn is_force_stealth(cfg: &AppConfig, fullscreen: bool, maximized: boo
     hide_policy && (fullscreen || maximized)
 }
 
+/// `Hidden until hover` is a desktop-only policy: it applies only while the
+/// Win11Notch Taskbar module is disabled. In fullscreen/maximized apps it
+/// collapses the notch into the same mini stealth pill as the explicit
+/// fullscreen hiding switches, so it can never pop a full island over a game.
+#[inline]
+pub(super) fn hover_hide_active(cfg: &AppConfig) -> bool {
+    cfg.hidden_until_hover && !cfg.taskbar_enabled
+}
+
 #[inline]
 fn should_stealth_collapse(
     cfg: &AppConfig,
@@ -442,7 +455,18 @@ fn should_stealth_collapse(
     if expanded {
         return false;
     }
-    is_force_stealth(cfg, fullscreen, maximized) || (cfg.hidden_until_hover && !has_live_pill)
+    if is_force_stealth(cfg, fullscreen, maximized) {
+        return true;
+    }
+    if hover_hide_active(cfg) {
+        if fullscreen || maximized {
+            // Same mini-pill representation as the fullscreen switches: the two
+            // options cooperate instead of fighting over the notch state.
+            return true;
+        }
+        return !has_live_pill;
+    }
+    false
 }
 
 struct IslandInner {
@@ -468,6 +492,7 @@ struct IslandInner {
     body_local_h: f32,
 
     // Cached monitor geometry (refreshed on WM_DISPLAYCHANGE / WM_DPICHANGED or every ~2s)
+    monitor_target: MonitorTarget,
     cached_mon: MonitorRect,
     mon_cached_at: Instant,
 
@@ -480,6 +505,8 @@ struct IslandInner {
     visible: bool,
     expanded: bool,
     pinned_open: bool,
+    /// Tab shown by this particular display's notch (independent per monitor).
+    local_tab: IslandTab,
     hover_open_timer: f32,
     hover_close_timer: f32,
     tracking_mouse: bool,
@@ -549,9 +576,20 @@ pub struct IslandWindow {
 
 impl IslandWindow {
     pub fn create(state: AppState, engine: Rc<D2dEngine>) -> windows::core::Result<Self> {
+        Self::create_on(state, engine, MonitorTarget::Primary)
+    }
+
+    /// Create an Island bound to a specific display (primary, secondary, or the
+    /// display under the cursor for single-instance "Focused" mode).
+    pub fn create_on(
+        state: AppState,
+        engine: Rc<D2dEngine>,
+        target: MonitorTarget,
+    ) -> windows::core::Result<Self> {
         let hmod = unsafe { GetModuleHandleW(None)? };
         let hinst = HINSTANCE(hmod.0);
         ensure_window_class(hinst);
+        let initial_mon = target.resolve();
 
         let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
@@ -580,10 +618,14 @@ impl IslandWindow {
             .lock()
             .map(|s| s.config.hide_from_capture)
             .unwrap_or(false);
+        let initial_tab = state
+            .lock()
+            .map(|s| s.active_tab)
+            .unwrap_or(IslandTab::Music);
         set_capture_exclusion(hwnd, initial_exclude);
 
         let mut surface = LayeredSurface::new(&engine, 220, 54)?;
-        let sc = primary_monitor().scale();
+        let sc = initial_mon.scale();
         let _ = surface.reserve((830.0 * sc).ceil() as u32, (420.0 * sc).ceil() as u32);
 
         let inner = Rc::new(RefCell::new(IslandInner {
@@ -603,7 +645,8 @@ impl IslandWindow {
             body_local_y: 8.0,
             body_local_w: 190.0,
             body_local_h: 34.0,
-            cached_mon: primary_monitor(),
+            monitor_target: target,
+            cached_mon: initial_mon,
             mon_cached_at: Instant::now(),
             cached_art_key: None,
             cached_art_color: None,
@@ -611,6 +654,7 @@ impl IslandWindow {
             visible: false,
             expanded: false,
             pinned_open: false,
+            local_tab: initial_tab,
             hover_open_timer: 0.0,
             hover_close_timer: 0.0,
             tracking_mouse: false,
@@ -663,7 +707,12 @@ impl IslandWindow {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_userdata as isize);
         }
-        ISLAND_HWND_GLOBAL.store(hwnd.0 as isize, Ordering::Relaxed);
+        ISLAND_HWND_GLOBAL.compare_exchange(
+            0,
+            hwnd.0 as isize,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ).ok();
         let fg_hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -679,7 +728,12 @@ impl IslandWindow {
         unsafe {
             if let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
                 if !tray_hwnd.0.is_null() {
-                    SHELL_TRAY_HWND_GLOBAL.store(tray_hwnd.0 as isize, Ordering::Relaxed);
+                    SHELL_TRAY_HWND_GLOBAL.compare_exchange(
+                        0,
+                        tray_hwnd.0 as isize,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ).ok();
                     let mut tray_pid = 0u32;
                     let tray_tid = GetWindowThreadProcessId(tray_hwnd, Some(&mut tray_pid));
                     if tray_pid != 0 && tray_tid != 0 {
@@ -726,6 +780,33 @@ impl IslandWindow {
         }
     }
 
+    /// Retarget this Island to another display without recreating the window.
+    pub fn set_monitor_target(&mut self, target: MonitorTarget) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            if inner.monitor_target != target {
+                inner.monitor_target = target;
+                inner.mon_cached_at = Instant::now() - Duration::from_secs(30);
+                inner.local_dirty = true;
+                inner.needs_topmost_reassert = true;
+            }
+        }
+    }
+
+    pub fn monitor_target(&self) -> MonitorTarget {
+        self.inner
+            .try_borrow()
+            .map(|inner| inner.monitor_target)
+            .unwrap_or(MonitorTarget::Primary)
+    }
+
+    /// Stable key of the display this Island instance currently lives on.
+    pub fn monitor_key(&self) -> i64 {
+        self.inner
+            .try_borrow()
+            .map(|inner| inner.monitor_key())
+            .unwrap_or(0)
+    }
+
     /// Return `true` while any Island spring, tab transition, or tooltip animation is actively running.
     pub fn is_animating(&self) -> bool {
         if let Ok(inner) = self.inner.try_borrow() {
@@ -758,20 +839,32 @@ impl IslandWindow {
 
 impl Drop for IslandWindow {
     fn drop(&mut self) {
+        let owns_primary_global =
+            ISLAND_HWND_GLOBAL.load(Ordering::Relaxed) == self.hwnd.0 as isize;
+        if let Ok(inner) = self.inner.try_borrow() {
+            let key = inner.monitor_key();
+            if let Ok(mut s) = inner.state.lock() {
+                s.clear_island_presence(key);
+            }
+        }
         if !self.tray_hook.0.is_null() {
             unsafe {
                 let _ = UnhookWinEvent(self.tray_hook);
             }
             self.tray_hook = HWINEVENTHOOK::default();
         }
-        SHELL_TRAY_HWND_GLOBAL.store(0, Ordering::Relaxed);
+        if owns_primary_global {
+            SHELL_TRAY_HWND_GLOBAL.store(0, Ordering::Relaxed);
+        }
         if !self.fg_hook.0.is_null() {
             unsafe {
                 let _ = UnhookWinEvent(self.fg_hook);
             }
             self.fg_hook = HWINEVENTHOOK::default();
         }
-        ISLAND_HWND_GLOBAL.store(0, Ordering::Relaxed);
+        if owns_primary_global {
+            ISLAND_HWND_GLOBAL.store(0, Ordering::Relaxed);
+        }
         if !self.hwnd.0.is_null() {
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -789,17 +882,31 @@ impl Drop for IslandWindow {
 }
 
 impl IslandInner {
+    fn monitor_ttl(&self) -> f32 {
+        match self.monitor_target {
+            // Follow the cursor quickly in single-instance "Focused" mode.
+            MonitorTarget::FollowCursor => 0.25,
+            _ => 2.0,
+        }
+    }
+
     fn monitor(&mut self) -> MonitorRect {
-        if self.mon_cached_at.elapsed().as_secs_f32() >= 2.0 {
-            self.cached_mon = primary_monitor();
+        if self.mon_cached_at.elapsed().as_secs_f32() >= self.monitor_ttl() {
+            // A temporarily missing display (driver reset) must not relocate the
+            // island onto the primary display where it would overlap its twin.
+            if let Some(mon) = self.monitor_target.resolve_existing() {
+                self.cached_mon = mon;
+            }
             self.mon_cached_at = Instant::now();
         }
         self.cached_mon
     }
 
     fn refresh_monitor(&mut self, force: bool) {
-        if force || self.mon_cached_at.elapsed().as_secs_f32() >= 2.0 {
-            self.cached_mon = primary_monitor();
+        if force || self.mon_cached_at.elapsed().as_secs_f32() >= self.monitor_ttl() {
+            if let Some(mon) = self.monitor_target.resolve_existing() {
+                self.cached_mon = mon;
+            }
             self.mon_cached_at = Instant::now();
         }
     }
@@ -902,6 +1009,10 @@ impl IslandInner {
         None
     }
 
+    fn monitor_key(&self) -> i64 {
+        crate::win32::dpi::monitor_key(&self.cached_mon)
+    }
+
     fn set_expanded(&mut self, expand: bool, pin: bool) {
         if self.expanded != expand || self.pinned_open != pin {
             self.expanded = expand;
@@ -916,8 +1027,9 @@ impl IslandInner {
             } else {
                 (false, false)
             };
+            let key = self.monitor_key();
             if let Ok(mut s) = self.state.lock() {
-                s.island_expanded = expand;
+                s.set_island_expanded_for(key, expand);
                 if !expand {
                     s.fullscreen_detected = is_fs;
                     s.maximized_detected = is_max;
@@ -928,12 +1040,12 @@ impl IslandInner {
     }
 
     fn step_tick(&mut self, dt: f32) {
+        let my_key = self.monitor_key();
         // Snapshot minimal decision flags from SharedState without holding lock during Win32 calls
         let (
             cfg,
             fullscreen,
             maximized,
-            state_expanded,
             has_notice,
             has_app_notif,
             timer_running,
@@ -945,6 +1057,7 @@ impl IslandInner {
             send_to_phone_url,
             dirty_island,
             lyric_sync,
+            pending_expand,
         ) = match self.state.lock() {
             Ok(mut s) => {
                 // Keep notice expiry tight on the UI thread as well
@@ -981,11 +1094,20 @@ impl IslandInner {
                 } else {
                     None
                 };
+                // Consume this display's own expand request (taskbar buttons, etc.)
+                let mut pending_expand: Option<(bool, Option<IslandTab>)> = None;
+                if let Some(pos) = s
+                    .island_expand_requests
+                    .iter()
+                    .position(|(key, _, _)| *key == my_key)
+                {
+                    let (_, expand, tab) = s.island_expand_requests.remove(pos);
+                    pending_expand = Some((expand, tab));
+                }
                 (
                     s.config.clone(),
                     s.fullscreen_detected,
                     s.maximized_detected,
-                    s.island_expanded,
                     s.active_notice.is_some(),
                     is_app_notif,
                     s.timer.running,
@@ -993,29 +1115,32 @@ impl IslandInner {
                     agent_urgent,
                     s.media.is_playing,
                     s.media.has_session,
-                    s.active_tab,
+                    self.local_tab,
                     s.send_to_phone_url.clone(),
                     s.dirty_island,
                     lyr_sync,
+                    pending_expand,
                 )
             }
             Err(_) => return,
         };
 
+        // Apply a per-display expand request without touching other monitors.
+        if let Some((expand, tab)) = pending_expand {
+            if let Some(tab) = tab {
+                if self.local_tab != tab {
+                    self.local_tab = tab;
+                    self.snap_cache = None;
+                    self.local_dirty = true;
+                }
+            }
+            self.set_expanded(expand, true);
+        }
+
         // Sync capture exclusion if toggled in Settings
         if cfg.hide_from_capture != self.last_capture_excluded {
             self.last_capture_excluded = cfg.hide_from_capture;
             set_capture_exclusion(self.hwnd, cfg.hide_from_capture);
-        }
-
-        // Respect external expand toggles (e.g., global hotkey or taskbar button)
-        if state_expanded != self.expanded {
-            self.expanded = state_expanded;
-            self.pinned_open = state_expanded;
-            self.openness.set_target(if state_expanded { 1.0 } else { 0.0 });
-            self.hover_open_timer = 0.0;
-            self.hover_close_timer = 0.0;
-            self.local_dirty = true;
         }
 
         // Visibility gate: hide window completely only when the Island module is disabled.
@@ -1028,6 +1153,26 @@ impl IslandInner {
                 self.visible = false;
                 diag_log("SW_HIDE island_enabled=false");
             }
+            return;
+        }
+
+        // Optional gaming blackout: fully hide the Island while a fullscreen game
+        // runs. Returning here also skips rendering, so the render loop and its
+        // high-frequency timer stay out of the game's way.
+        if cfg.disable_island_while_gaming && fullscreen {
+            if self.expanded {
+                self.expanded = false;
+                self.openness.snap(0.0);
+                self.local_dirty = true;
+            }
+            if self.visible {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.visible = false;
+                diag_log("SW_HIDE disable_island_while_gaming");
+            }
+            self.snap_cache = None;
             return;
         }
 
@@ -1160,15 +1305,7 @@ impl IslandInner {
                     cfg.open_delay_ms
                 };
                 if self.hover_open_timer * 1000.0 >= eff_delay_ms as f32 {
-                    if let Ok(mut s) = self.state.lock() {
-                        if !force_stealth
-                            && s.active_notice
-                                .as_ref()
-                                .is_some_and(|n| n.kind == NoticeKind::Notification)
-                        {
-                            s.active_tab = IslandTab::Notifications;
-                        }
-                    }
+                    self.select_tab_for_collapsed_event(force_stealth);
                     self.set_expanded(true, false);
                 }
             } else {
@@ -1210,9 +1347,11 @@ impl IslandInner {
             && cfg.taskbar_enabled
             && cfg.taskbar_position == TaskbarPosition::Top
         {
-            // Keep collapsed/utility Notch extending cleanly ~6px below the Top Bar
-            // inside the (bar_h + 10px) AppBar zone.
-            let max_top_h = cfg.taskbar_horizontal_height.clamp(35, 100) as f32 + 6.0;
+            // Keep collapsed/utility Notch extending cleanly below the Top Bar
+            // inside the (bar_h + open zone) AppBar strip. Both terms are in
+            // physical pixels, so the overhang stays identical on every DPI.
+            let max_top_h = (cfg.taskbar_horizontal_height.clamp(35, 60) as f32 + 8.0)
+                * dpi_scale;
             target_h = target_h.min(max_top_h);
         }
 
@@ -1246,8 +1385,8 @@ impl IslandInner {
             .step_eps(dt, cfg.animation_speed, cfg.reduce_motion, 0.25, 1.5);
         let springs_moving = moved_o || moved_w || moved_h;
 
-        // Publish live Notch width ONLY when Split Top Taskbar actually reads it,
-        // and throttle intermediate updates during spring animation to avoid 240Hz full-bar redraws.
+        // Publish the live Notch width every animation frame so the Split Top
+        // Taskbar gap follows the spring smoothly instead of jumping in 18px steps.
         let uses_split_gap = cfg.taskbar_enabled
             && cfg.taskbar_position == TaskbarPosition::Top
             && cfg.taskbar_layout == TaskbarLayout::Split;
@@ -1257,12 +1396,8 @@ impl IslandInner {
             } else {
                 self.cur_w.value
             };
-            let min_delta = if springs_moving { 18.0 } else { 1.5 };
             if let Ok(mut s) = self.state.lock() {
-                if (s.island_current_width - live_gap_w).abs() > min_delta {
-                    s.island_current_width = live_gap_w;
-                    s.dirty_taskbar = true;
-                }
+                s.set_island_width(my_key, live_gap_w);
             }
         }
 
@@ -1498,8 +1633,10 @@ impl IslandInner {
             };
             let final_w = (bw + notch_extra_w) * size_scale;
             let final_h = if top_docked && !has_app_notif {
-                let hh = cfg.taskbar_horizontal_height.clamp(35, 100) as f32;
-                (bh * size_scale).max(hh + 4.0).min(hh + 6.0)
+                // The resting notch must always read as slightly taller than the
+                // top bar. Keep a DPI-independent 6-7px overhang below it.
+                let hh = cfg.taskbar_horizontal_height.clamp(35, 60) as f32;
+                (bh * size_scale).clamp(hh + 6.0, hh + 7.0)
             } else {
                 bh * size_scale
             };
@@ -1515,7 +1652,7 @@ impl IslandInner {
             animating || self.tab_t < 1.0 || (self.orbit_tooltip_t > 0.0 && self.orbit_tooltip_t < 1.0);
 
         let snap: Rc<RenderSnapshot> = {
-            let Ok(mut state_guard) = self.state.lock() else {
+            let Ok(state_guard) = self.state.lock() else {
                 return;
             };
 
@@ -1531,11 +1668,15 @@ impl IslandInner {
             }
 
             let was_dirty = state_guard.dirty_island;
-            state_guard.dirty_island = false;
+            // NOTE: the shared dirty flag is cleared by the main loop after *all*
+            // Island instances ticked, so every display sees the same update.
             match (&self.snap_cache, was_dirty, animating) {
                 (Some(c), false, true) => Rc::clone(c),
                 _ => {
-                    let fresh = Rc::new(RenderSnapshot::from_shared(&state_guard));
+                    let mut fresh = RenderSnapshot::from_shared(&state_guard);
+                    // This display's notch keeps its own active tab.
+                    fresh.active_tab = self.local_tab;
+                    let fresh = Rc::new(fresh);
                     self.snap_cache = Some(Rc::clone(&fresh));
                     fresh
                 }
@@ -2074,8 +2215,8 @@ impl IslandInner {
                     IslandTab::Agents => {
                         if let Some(next) = scroll_list_offset(
                             self.agents_offset,
-                            agents_len,
-                            3,
+                            agents_len.saturating_sub(1),
+                            2,
                             delta,
                             reverse_scroll,
                             1,
@@ -2141,6 +2282,8 @@ impl IslandInner {
                     s.active_tab = next_tab;
                     s.dirty_island = true;
                 }
+                self.local_tab = next_tab;
+                self.snap_cache = None;
                 self.local_dirty = true;
             }
         }
@@ -2211,6 +2354,8 @@ impl IslandInner {
                 s.active_tab = IslandTab::Files;
                 s.dirty_island = true;
             }
+            self.local_tab = IslandTab::Files;
+            self.snap_cache = None;
             self.show_qr = false;
             self.set_expanded(true, false);
             self.render_now();
@@ -2269,6 +2414,14 @@ impl IslandInner {
     fn execute_action(&mut self, action: HitAction) {
         match action {
             HitAction::ExpandIsland => {
+                let force_stealth = self
+                    .state
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| {
+                        is_force_stealth(&s.config, s.fullscreen_detected, s.maximized_detected)
+                    });
+                self.select_tab_for_collapsed_event(force_stealth);
                 self.set_expanded(true, false);
             }
             HitAction::InteractPet => {
@@ -2282,6 +2435,8 @@ impl IslandInner {
                     s.active_tab = tab;
                     s.dirty_island = true;
                 }
+                self.local_tab = tab;
+                self.snap_cache = None;
             }
             HitAction::OpenSettings | HitAction::OpenAgentSettings => {
                 if let Ok(mut s) = self.state.lock() {
@@ -2742,6 +2897,18 @@ impl IslandInner {
                     }
                     None => {}
                 }
+            }
+            HitAction::FocusAgent { source, detail } => {
+                let running_apps = self
+                    .state
+                    .lock()
+                    .ok()
+                    .map(|s| s.running_apps.clone())
+                    .unwrap_or_default();
+                if !wpn_activate::focus_agent_app(&source, &detail, &running_apps) {
+                    launch_app_by_name(&source);
+                }
+                self.set_expanded(false, false);
             }
             HitAction::ClearAgents => {
                 self.agents_offset = 0;
@@ -3285,6 +3452,116 @@ fn scroll_list_offset(
     }
 }
 
+impl IslandInner {
+    fn select_tab_for_collapsed_event(&mut self, force_stealth: bool) {
+        if force_stealth {
+            return;
+        }
+        let target = self.state.lock().ok().and_then(|mut s| {
+            let tab = target_tab_for_collapsed_state(&s)?;
+            if s.active_tab != tab {
+                s.active_tab = tab;
+                s.dirty_island = true;
+            }
+            Some(tab)
+        });
+        if let Some(tab) = target {
+            if self.local_tab != tab {
+                self.local_tab = tab;
+                self.snap_cache = None;
+            }
+        }
+    }
+}
+
+/// Determine which tab matches the event currently displayed in the collapsed Island,
+/// mirroring `surface::render_collapsed_content` priority order.
+fn target_tab_for_collapsed_state(s: &SharedState) -> Option<IslandTab> {
+    let now = Instant::now();
+    // Priority 1: Live notice / toast / HUD
+    if let Some(ref notice) = s.active_notice {
+        if notice.expires_at > now {
+            match notice.kind {
+                NoticeKind::Notification => return Some(IslandTab::Notifications),
+                NoticeKind::Agent => return Some(IslandTab::Agents),
+                NoticeKind::Timer => return Some(IslandTab::Timer),
+                NoticeKind::Media => return Some(IslandTab::Music),
+                NoticeKind::Clipboard => return Some(IslandTab::Clipboard),
+                NoticeKind::Volume | NoticeKind::Brightness | NoticeKind::Power => {
+                    return Some(IslandTab::Controls);
+                }
+                NoticeKind::Obs => return Some(IslandTab::Tools),
+                NoticeKind::Info | NoticeKind::Success | NoticeKind::Warning => {
+                    let t_low = notice.title.to_ascii_lowercase();
+                    if t_low.contains("download") {
+                        return Some(IslandTab::Downloads);
+                    }
+                    if t_low.contains("shelf") || t_low.contains("phone") || t_low.contains("file")
+                    {
+                        return Some(IslandTab::Files);
+                    }
+                    if t_low.contains("scratchpad") || t_low.contains("note") {
+                        return Some(IslandTab::Scratchpad);
+                    }
+                    if t_low.contains("music") || t_low.contains("lyric") {
+                        return Some(IslandTab::Music);
+                    }
+                    if t_low.contains("agent") {
+                        return Some(IslandTab::Agents);
+                    }
+                    if t_low.contains("power") || t_low.contains("snip") || t_low.contains("awake")
+                    {
+                        return Some(IslandTab::Controls);
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 2: Running Timer
+    if s.timer.running {
+        return Some(IslandTab::Timer);
+    }
+
+    let recent_agent = if s.config.ai_agents_enabled {
+        s.agents
+            .iter()
+            .find(|a| a.updated_at.elapsed().as_secs() < 30)
+    } else {
+        None
+    };
+    let urgent_agent = if s.config.ai_agents_enabled {
+        s.agents.iter().find(|a| {
+            a.updated_at.elapsed().as_secs() < 30
+                && (a.needs_attention || a.status.eq_ignore_ascii_case("error"))
+        })
+    } else {
+        None
+    };
+
+    // Priority 3: Urgent AI Agent alert
+    if urgent_agent.is_some() {
+        return Some(IslandTab::Agents);
+    }
+
+    // Priority 4: Playing Media
+    if s.media.has_session && s.media.is_playing {
+        return Some(IslandTab::Music);
+    }
+
+    // Priority 5: Routine Active AI Agent (< 30s)
+    if recent_agent.is_some() {
+        return Some(IslandTab::Agents);
+    }
+
+    // Priority 6: Contextual resting modes
+    match s.config.resting_mode {
+        RestingMode::MusicMini if s.media.has_session => Some(IslandTab::Music),
+        RestingMode::Metrics => Some(IslandTab::System),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3332,5 +3609,81 @@ mod tests {
         cfg.hide_in_fullscreen = true;
         assert!(is_force_stealth(&cfg, true, false));
         assert!(should_stealth_collapse(&cfg, true, false, false, false));
+
+        // "Hidden until hover" is a desktop-only policy and only while the Taskbar is off.
+        let mut hover_cfg = AppConfig::default();
+        hover_cfg.hidden_until_hover = true;
+        hover_cfg.hide_in_fullscreen = false;
+        hover_cfg.hide_in_fullscreen_attached = false;
+        hover_cfg.taskbar_enabled = true;
+        assert!(!should_stealth_collapse(&hover_cfg, false, false, false, false));
+        hover_cfg.taskbar_enabled = false;
+        assert!(should_stealth_collapse(&hover_cfg, false, false, false, false));
+        // Fullscreen state cooperates with hover hiding: either policy collapses
+        // the notch into the mini pill, so it never floats over a game.
+        assert!(should_stealth_collapse(&hover_cfg, false, true, false, false));
+        hover_cfg.hide_in_fullscreen = true;
+        assert!(should_stealth_collapse(&hover_cfg, false, true, false, false));
+    }
+
+    #[test]
+    fn hover_open_maps_active_collapsed_event_to_matching_tab() {
+        let mut s = SharedState::new(AppConfig::default());
+        s.config.ai_agents_enabled = true;
+        s.config.resting_mode = RestingMode::Clock;
+        assert_eq!(target_tab_for_collapsed_state(&s), None);
+
+        // Resting Metrics -> System
+        s.config.resting_mode = RestingMode::Metrics;
+        assert_eq!(target_tab_for_collapsed_state(&s), Some(IslandTab::System));
+        s.config.resting_mode = RestingMode::Clock;
+
+        // Active AI Agent (<30s) -> Agents
+        s.upsert_agent_session(
+            "Antigravity".to_string(),
+            "running".to_string(),
+            "Working".to_string(),
+            "PreInvocation".to_string(),
+            false,
+        );
+        assert_eq!(target_tab_for_collapsed_state(&s), Some(IslandTab::Agents));
+
+        // Playing Media overrides routine AI Agent -> Music
+        s.media.has_session = true;
+        s.media.is_playing = true;
+        assert_eq!(target_tab_for_collapsed_state(&s), Some(IslandTab::Music));
+
+        // Urgent AI Agent overrides Playing Media -> Agents
+        s.upsert_agent_session(
+            "Antigravity".to_string(),
+            "waiting".to_string(),
+            "Needs approval".to_string(),
+            "Permission".to_string(),
+            true,
+        );
+        // Clear toast notice first to test Priority 3 directly
+        s.active_notice = None;
+        assert_eq!(target_tab_for_collapsed_state(&s), Some(IslandTab::Agents));
+
+        // Running Timer overrides Agents & Media -> Timer
+        s.timer.running = true;
+        assert_eq!(target_tab_for_collapsed_state(&s), Some(IslandTab::Timer));
+
+        // Active Notice overrides everything -> matching notice tab
+        s.push_notice("Clipped", "Text", None, NoticeKind::Clipboard);
+        assert_eq!(
+            target_tab_for_collapsed_state(&s),
+            Some(IslandTab::Clipboard)
+        );
+        s.push_notice("Volume", "50%", Some(0.5), NoticeKind::Volume);
+        assert_eq!(
+            target_tab_for_collapsed_state(&s),
+            Some(IslandTab::Controls)
+        );
+        s.push_notification("Telegram", "Chat", "Hello", NoticeKind::Notification);
+        assert_eq!(
+            target_tab_for_collapsed_state(&s),
+            Some(IslandTab::Notifications)
+        );
     }
 }

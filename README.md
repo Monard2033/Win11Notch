@@ -6,8 +6,9 @@ Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Det
 
 - **Dynamic Island / MacBook Notch (`src/ui/island/`)**
   - Spring-physics pill/notch expansion with **3 Motion cadence tiers** (`Fluid` up to 240Hz via high-res waitable timer, `Balanced` 60/120Hz, `Battery Saver` 30fps), 9 surface materials (`Glass`, `Graphite`, `Acrylic`, `Pure Black`, `Rose`, `Lavender`, `Peach`, `Sakura`, `Candy`), and 7 font families.
-  - Strict fullscreen/maximized stealth capsule mode (`88×5 px` trigger bar, hover-only expansion) with seamless `left`/`bottom`/`right` notch stroke.
-  - 5 resting modes (`Clock`, `Pet` with Cat/Dog/Bunny, `Metrics`, `Music Mini`, `Nothing`) and 12 interactive tabs: **Music**, **Controls**, **Alerts**, **Files**, **Clip**, **Timer**, **System**, **Notes**, **Agents**, **Mixer**, **Downloads**, **Tools**.
+  - Strict fullscreen/maximized stealth capsule mode (`88×5 px` trigger bar, hover-only expansion) with seamless `left`/`bottom`/`right` notch stroke, popup-safe parent window resolution (context menus, reaction bars, and modals inside fullscreen/maximized apps keep stealth active), and optional **Disable Notch while gaming** full blackout mode (**Settings → Island**).
+  - **Game-Safe Performance & Multi-Monitor Watchdog:** Dynamic `timeBeginPeriod(1)` held only during active animations (released when idle or in fullscreen games alongside a `30Hz` tick, skipped hidden rendering, cached foreground signatures, and gated background pollers for Taskbar, System Monitor, SMTC, and WASAPI), plus per-monitor instance deduplication and a 2-second physical display watchdog to prevent overlapping Islands after GPU driver resets/reconnects.
+  - 5 resting modes (`Clock`, `Pet` with Cat/Dog/Bunny, `Metrics`, `Music Mini`, `Nothing`), **Contextual Hover-Open** (hovering or clicking the closed Island automatically opens the tab matching the active event — `Music`, `AI Agents`, `Timer`, `Alerts`, `Clip`, `Controls`, etc.), and 12 interactive tabs: **Music**, **Controls**, **Alerts**, **Files**, **Clip**, **Timer**, **System**, **Notes**, **Agents**, **Mixer**, **Downloads**, **Tools**.
   - **2-Zone Wheel Navigation & Controls Center:** Scroll over the top icon strip to switch tabs, or scroll inside any section body to scroll its list without losing tab focus (including vertical **Monitor Brightness** via WMI/DDC-CI and **Master Volume** sliders, plus live Windows/OEM **Power Plan** syncing across `Battery`, `Balanced`, and `Performance`).
   - **Rich Music Card & Synced Rolling Lyrics:** `Album Colours` aurora streaks or `Plain` dark backdrop, 7 progress bar styles (**`YouTube`** Samsung One UI 9 layered red wave + white-ringed red thumb, `Wave`, `Pixels`, `Comet`, `Song shape`, `Simple`, `Hearts`), optional song title in the closed island, live SMTC timeline extrapolation, and Spotify-style containerless **LRCLIB** rolling lyrics with active-line glow.
   - **Deep-Link Notifications (`src/services/wpn_activate.rs`):** Captures **Telegram**, **Outlook** (`ms-outlook:` deep-link), **Viber**, **Microsoft Teams**, **Steam**, and other Windows toast notifications with per-app brand colors, filters, and direct chat/message activation via `wpndatabase.db` + `INotificationActivationCallback`.
@@ -25,7 +26,7 @@ Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Det
 - **Capture Privacy & Streaming**
   - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` toggle across all 4 windows + OBS WebSocket probe.
 - **Live AI Coding Agent Hooks (`127.0.0.1:47824`)**
-  - Local HTTP JSON hook server (`POST /hook`, `GET /health`) for Claude Code, Codex, Cursor, and Gemini CLI with real-time status & completion alerts on the Island.
+  - Local HTTP JSON hook server (`POST /agent`, `GET /health`) for Antigravity, Claude Code, Codex, and Hermes, featuring a full-width active app spotlight card, workspace-aware click-to-focus on agent cards and banners, and a compact header hooks badge.
 
 ## Architecture
 

@@ -1,9 +1,4 @@
-use std::ffi::c_void;
-
-use windows::Win32::Foundation::RECT;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::config::{AppConfig, IslandShape, TaskbarLayout, TaskbarPosition};
 use crate::win32::dpi::{self, MonitorRect};
@@ -12,7 +7,7 @@ use super::{DisplayApp, RectF, SNAP_THRESHOLD_PX, TOOLTIP_MARGIN_H, TOOLTIP_MARG
 
 #[inline]
 pub(super) fn horiz_bar_h(cfg: &AppConfig) -> f32 {
-    cfg.taskbar_horizontal_height.clamp(35, 100) as f32
+    cfg.taskbar_horizontal_height.clamp(35, 60) as f32
 }
 
 #[inline]
@@ -126,49 +121,143 @@ impl VertDockMetrics {
     }
 }
 
+/// Render scale for the Taskbar instance that is currently drawing.
+/// The UI is single-threaded, so each instance publishes its own display scale
+/// right before `draw()` and all `taskbar_res_scale()` callers pick it up.
+static ACTIVE_RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+/// DPI scale of the display currently being rendered (1.0 at 96 DPI, 1.25 at 120).
+/// Kept separate from the resolution render scale so rounded corners keep the
+/// same apparent size on every monitor instead of growing with resolution.
+static ACTIVE_DPI_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn set_active_render_scale(scale: f32) {
+    ACTIVE_RENDER_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+pub(super) fn set_active_dpi_scale(scale: f32) {
+    ACTIVE_DPI_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+pub(super) fn taskbar_dpi_scale() -> f32 {
+    let bits = ACTIVE_DPI_SCALE_BITS.load(Ordering::Relaxed);
+    if bits == 0 {
+        (dpi::primary_monitor().dpi as f32 / 96.0).clamp(0.85, 2.0)
+    } else {
+        f32::from_bits(bits)
+    }
+}
+
+/// Per-display layout scale. True DPI awareness: physical sizes grow exactly
+/// with the monitor DPI, so the dock, clock, icons and flyouts look identical
+/// on a 1080p@100% and a 2K@125% display. Resolution is intentionally not
+/// part of the formula - mixing it in made the same UI render smaller on
+/// high-DPI screens.
+pub(super) fn taskbar_res_scale_for(mon: &MonitorRect) -> f32 {
+    (mon.dpi as f32 / 96.0).clamp(0.85, 2.0)
+}
+
 pub(super) fn taskbar_res_scale() -> f32 {
-    let mon = dpi::primary_monitor();
-    ((mon.height() as f32 / 1080.0) * 0.95).clamp(0.95, 1.45)
+    let bits = ACTIVE_RENDER_SCALE_BITS.load(Ordering::Relaxed);
+    if bits == 0 {
+        taskbar_res_scale_for(&dpi::primary_monitor())
+    } else {
+        f32::from_bits(bits)
+    }
+}
+
+/// Background-app icon grid: 5 columns, up to 3 rows.
+pub(super) const APPS_PANEL_COLS: usize = 5;
+pub(super) const APPS_PANEL_MAX: usize = 15;
+pub(super) const APPS_PANEL_CELL: f32 = 40.0;
+pub(super) const APPS_PANEL_GAP: f32 = 6.0;
+
+/// Whether the expandable "Background apps" panel is supported for the dock edge.
+pub(super) fn apps_panel_supported(cfg: &AppConfig) -> bool {
+    match cfg.taskbar_position {
+        TaskbarPosition::Top | TaskbarPosition::Bottom => true,
+        TaskbarPosition::Detached => !cfg.taskbar_detached_vertical,
+        TaskbarPosition::Left | TaskbarPosition::Right => false,
+    }
+}
+
+pub(super) fn apps_panel_width(s: f32) -> f32 {
+    (24.0 + APPS_PANEL_COLS as f32 * APPS_PANEL_CELL
+        + (APPS_PANEL_COLS as f32 - 1.0) * APPS_PANEL_GAP)
+        * s
+}
+
+/// Rows needed by the background-app icon grid.
+pub(super) fn apps_panel_rows(count: usize) -> usize {
+    let count = count.clamp(1, APPS_PANEL_MAX);
+    (count + APPS_PANEL_COLS - 1) / APPS_PANEL_COLS
+}
+
+/// Height of the background-apps panel: header + icon grid + settings shortcut.
+pub(super) fn apps_panel_height(count: usize, s: f32) -> f32 {
+    let rows = apps_panel_rows(count);
+    let grid_h = rows as f32 * APPS_PANEL_CELL + (rows as f32 - 1.0) * APPS_PANEL_GAP;
+    // 12 pad + 20 header + 8 gap + grid + 10 gap + 34 settings + 12 pad
+    (96.0 + grid_h) * s
 }
 
 pub(super) fn work_area_drifted(
     pos: TaskbarPosition,
     thickness: i32,
-    mon_left: i32,
-    mon_top: i32,
-    windows_tray_hidden: bool,
+    mon: &MonitorRect,
+    _windows_tray_hidden: bool,
 ) -> bool {
-    let mut rc_work = RECT::default();
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut rc_work as *mut RECT as *mut c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-    };
-    if !ok {
+    let Some(rc_work) = dpi::monitor_work_area(mon) else {
         return false;
+    };
+    // Windows keeps the hidden native taskbar strip in secondary-display work
+    // areas even after its AppBar entry is removed, so the effective edge is
+    // the larger reservation between ours and the native strip on that edge.
+    let mut top_target = mon.top + thickness;
+    let mut bottom_target = mon.bottom - thickness;
+    let mut left_target = mon.left + thickness;
+    let mut right_target = mon.right - thickness;
+    if let Some(tray) = dpi::native_tray_rect(mon) {
+        if tray.top <= mon.top + 4 {
+            top_target = top_target.max(tray.bottom);
+        }
+        if tray.bottom >= mon.bottom - 4 {
+            bottom_target = bottom_target.min(tray.top);
+        }
+        if tray.left <= mon.left + 4 {
+            left_target = left_target.max(tray.right);
+        }
+        if tray.right >= mon.right - 4 {
+            right_target = right_target.min(tray.left);
+        }
     }
-    let mon = dpi::primary_monitor();
     match pos {
-        TaskbarPosition::Top => {
-            let target = mon_top + thickness;
-            rc_work.top < target - 2 || (windows_tray_hidden && rc_work.top > target + 2)
-        }
-        TaskbarPosition::Bottom => {
-            let target = mon.bottom - thickness;
-            rc_work.bottom > target + 2 || (windows_tray_hidden && rc_work.bottom < target - 2)
-        }
-        TaskbarPosition::Left => {
-            let target = mon_left + thickness;
-            rc_work.left < target - 2 || (windows_tray_hidden && rc_work.left > target + 2)
-        }
-        TaskbarPosition::Right => {
-            let target = mon.right - thickness;
-            rc_work.right > target + 2 || (windows_tray_hidden && rc_work.right < target - 2)
-        }
+        TaskbarPosition::Top => (rc_work.top - top_target).abs() > 2,
+        TaskbarPosition::Bottom => (rc_work.bottom - bottom_target).abs() > 2,
+        TaskbarPosition::Left => (rc_work.left - left_target).abs() > 2,
+        TaskbarPosition::Right => (rc_work.right - right_target).abs() > 2,
+        TaskbarPosition::Detached => false,
+    }
+}
+
+/// Secondary-display watchdog: the native taskbar strip Windows keeps on those
+/// monitors means we cannot force an exact work-area size there. Only flag a
+/// real overlap between the reserved work area and our docked bar.
+pub(super) fn work_area_overlaps_bar(
+    pos: TaskbarPosition,
+    mon: &MonitorRect,
+    bar_x: i32,
+    bar_y: i32,
+    bar_w: i32,
+    bar_h: i32,
+) -> bool {
+    let Some(rc_work) = dpi::monitor_work_area(mon) else {
+        return false;
+    };
+    match pos {
+        TaskbarPosition::Top => rc_work.top < bar_y + bar_h - 2,
+        TaskbarPosition::Bottom => rc_work.bottom > bar_y + 2,
+        TaskbarPosition::Left => rc_work.left < bar_x + bar_w - 2,
+        TaskbarPosition::Right => rc_work.right > bar_x + 2,
         TaskbarPosition::Detached => false,
     }
 }
@@ -179,12 +268,25 @@ pub(super) fn compute_window_geometry(
     media_has_session: bool,
     is_dragging: bool,
     dyn_bar_h: f32,
+    primary: &MonitorRect,
+    s: f32,
+    apps_panel_extra: f32,
 ) -> (i32, i32, u32, u32, RectF, bool) {
-    let primary = dpi::primary_monitor();
-    let s = taskbar_res_scale();
     let is_notch = cfg.taskbar_style == IslandShape::Notch;
-    let custom_h = horiz_bar_h(cfg);
-    let custom_w = vert_bar_w(cfg);
+    let panel_extra = if apps_panel_extra > 0.0 && apps_panel_supported(cfg) {
+        // Attached directly under/above the bar so the cursor never crosses a
+        // transparent gap (which would fire WM_MOUSELEAVE and close the flyout).
+        apps_panel_extra + 2.0 * s
+    } else {
+        0.0
+    };
+    let margin_v = TOOLTIP_MARGIN_V * s;
+    let expanded_margin = margin_v.max(panel_extra);
+    // DPI-scale the dock's physical thickness so it keeps the same apparent
+    // size on every display (a 45px bar becomes 56px at 125% scaling).
+    let custom_h = horiz_bar_h(cfg) * s;
+    let custom_w = vert_bar_w(cfg) * s;
+    let dyn_bar_h = dyn_bar_h * s;
 
     match cfg.taskbar_position {
         TaskbarPosition::Top => {
@@ -193,7 +295,7 @@ pub(super) fn compute_window_geometry(
             let margin_y = if is_split { 1 } else { 0 };
             let w = (primary.width() - margin_x * 2).max(480) as u32;
             let bar_h = dyn_bar_h.max(custom_h);
-            let h = (bar_h + TOOLTIP_MARGIN_V * s).ceil() as u32;
+            let h = (bar_h + expanded_margin).ceil() as u32;
             (
                 primary.left + margin_x,
                 primary.top + margin_y,
@@ -210,17 +312,17 @@ pub(super) fn compute_window_geometry(
             let max_w = (primary.width() - if is_notch { 0 } else { 16 }).max(480) as f32;
             let bar_w = desired_w.min(max_w);
             let win_w = bar_w.ceil() as u32;
-            let margin_v = TOOLTIP_MARGIN_V * s;
-            let win_h = (bar_h + margin_v).ceil() as u32;
+            let win_h = (bar_h + expanded_margin).ceil() as u32;
             let edge_gap = if is_notch { 0 } else { (6.0 * s).round() as i32 };
             let x = primary.left + (primary.width() - win_w as i32) / 2;
             let y = primary.bottom - win_h as i32 - edge_gap;
+            let bar_y = (win_h as f32 - bar_h).max(0.0);
             (
                 x,
                 y,
                 win_w,
                 win_h,
-                RectF::new(0.0, margin_v, bar_w, bar_h),
+                RectF::new(0.0, bar_y, bar_w, bar_h),
                 false,
             )
         }
@@ -310,7 +412,7 @@ pub(super) fn compute_window_geometry(
                 let max_w = (mon.width() - 40).max(400) as f32;
                 let bar_w = desired_w.min(max_w);
                 let win_w = bar_w.ceil() as u32;
-                let win_h = (bar_h + TOOLTIP_MARGIN_V).ceil() as u32;
+                let win_h = (bar_h + expanded_margin).ceil() as u32;
                 let (x, y) = if is_dragging {
                     (cfg.taskbar_detached_x, cfg.taskbar_detached_y)
                 } else {
@@ -358,7 +460,7 @@ pub(super) fn estimate_horizontal_dock_width(
     if cfg.taskbar_show_metrics {
         w += m.metrics_w + 6.0;
     }
-    w += (m.btn_sz + 4.0) * 3.0; // volume, dock, settings
+    w += (m.btn_sz + 4.0) * 4.0; // volume, apps panel, dock, settings
     w += m.clock_w + 6.0; // clock + date
     w += m.bell_w + 4.0; // notification bell
     if cfg.taskbar_show_desktop_btn {
@@ -423,6 +525,7 @@ pub(super) fn detect_edge_snap(cx: i32, cy: i32, mon: &MonitorRect) -> Option<Ta
 
 pub(super) fn bar_corner_radius(cfg: &AppConfig, max_r: f32) -> f32 {
     let pct = (cfg.corner_percent as f32 / 100.0).clamp(0.0, 1.0);
-    let s = taskbar_res_scale();
-    (4.0 + pct * (10.0 * s - 4.0)).clamp(4.0, max_r)
+    // 4..10 logical px, DPI-scaled so 1080p@100% and 2K@125% look identical.
+    let dpi = taskbar_dpi_scale();
+    ((4.0 + pct * 6.0) * dpi).clamp(4.0, max_r)
 }

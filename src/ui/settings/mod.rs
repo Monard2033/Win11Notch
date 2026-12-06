@@ -21,17 +21,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
     GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW,
-    IDC_HAND, MINMAXINFO, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, WINDOW_EX_STYLE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    IDC_ARROW, IDC_HAND, MINMAXINFO, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
+    SWP_NOZORDER, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
     AnimationSpeed, AppConfig, ClipboardViewMode, FontChoice, IslandAlignment, IslandShape,
-    MotionMode, MusicBackgroundStyle, MusicProgressStyle, PetKind, RestingMode, SettingsTheme,
-    SurfaceStyle, TaskbarLayout, TaskbarPosition, VisualizerStyle,
+    MonitorMode, MotionMode, MusicBackgroundStyle, MusicProgressStyle, PetKind, RestingMode,
+    SettingsTheme, SurfaceStyle, TaskbarAppsMode, TaskbarLayout, TaskbarPosition, VisualizerStyle,
 };
 use crate::services::{ai_agents, quick_tools};
 use crate::state::{AppState, AudioCommand, NoticeKind};
@@ -45,8 +45,8 @@ use crate::win32::{enable_dark_titlebar, set_capture_exclusion};
 use controls::{draw_live_preview_banner, draw_section_banner, draw_sidebar, UiBuilder};
 use sections::*;
 
-const INITIAL_W: i32 = 960;
-const INITIAL_H: i32 = 680;
+const INITIAL_W: i32 = 1020;
+const INITIAL_H: i32 = 720;
 const MIN_W: i32 = 760;
 const MIN_H: i32 = 520;
 const SETTINGS_ANIM_TIMER_ID: usize = 77;
@@ -76,15 +76,20 @@ fn active_section_for_scroll(
     current
 }
 
-fn compute_res_scale() -> f32 {
-    let mon = dpi::primary_monitor();
-    ((mon.height() as f32 / 900.0) * 0.70).clamp(0.75, 1.60)
+fn compute_res_scale(mon: &dpi::MonitorRect) -> f32 {
+    // Resolution-aware base scale, softened by the monitor's effective DPI so a
+    // 2K display at 150% no longer renders the Settings text visibly smaller than
+    // the same window on a 1080p display. The extra 10% boosts legibility.
+    let res_factor = (mon.height() as f32 / 900.0) * 0.70;
+    let dpi_factor = (mon.dpi as f32 / 96.0).clamp(0.85, 1.75).sqrt();
+    (res_factor * dpi_factor * 1.10).clamp(0.85, 1.95)
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SettingsPalette {
     pub(super) is_light: bool,
     pub(super) bg_app: Rgba,
+    pub(super) bg_backdrop: Rgba,
     pub(super) bg_sidebar: Rgba,
     pub(super) bg_card: Rgba,
     pub(super) bg_control: Rgba,
@@ -94,6 +99,7 @@ pub(super) struct SettingsPalette {
     pub(super) text_body: Rgba,
     pub(super) text_muted: Rgba,
     pub(super) border_hairline: Rgba,
+    pub(super) border_card: Rgba,
     pub(super) border_control: Rgba,
     pub(super) border_control_hover: Rgba,
     pub(super) sidebar_badge_bg: Rgba,
@@ -131,15 +137,17 @@ impl SettingsPalette {
             Self {
                 is_light: true,
                 bg_app: Rgba::from_hex(0xFFFFFF),
-                bg_sidebar: Rgba::from_hex(0xF7F7F9),
-                bg_card: Rgba::from_hex(0xF9FAFB),
-                bg_control: Rgba::from_hex(0xF3F4F6),
-                bg_control_hover: Rgba::from_hex(0xE5E7EB),
+                bg_backdrop: Rgba::from_hex(0xF1F2F5),
+                bg_sidebar: Rgba::from_hex(0xE9EBEF),
+                bg_card: Rgba::from_hex(0xFFFFFF),
+                bg_control: Rgba::from_hex(0xEDEFF3),
+                bg_control_hover: Rgba::from_hex(0xE2E5EA),
                 text_primary: Rgba::from_hex(0x111827),
-                text_secondary: Rgba::from_hex(0x6B7280),
+                text_secondary: Rgba::from_hex(0x5B6472),
                 text_body: Rgba::from_hex(0x374151),
                 text_muted: Rgba::from_hex(0x6B7280),
-                border_hairline: Rgba::from_hex(0xE5E7EB),
+                border_hairline: Rgba::from_hex(0xE3E6EB),
+                border_card: Rgba::from_hex(0xD8DCE3),
                 border_control: Rgba::from_hex(0xD1D5DB),
                 border_control_hover: Rgba::from_hex(0x9CA3AF),
                 sidebar_badge_bg: Rgba::from_hex(0x111827),
@@ -173,17 +181,19 @@ impl SettingsPalette {
         } else {
             Self {
                 is_light: false,
-                bg_app: Rgba::from_hex(0x060608),
-                bg_sidebar: Rgba::from_hex(0x050507),
-                bg_card: Rgba::from_hex(0x0D0D11),
-                bg_control: Rgba::from_hex(0x16161C),
-                bg_control_hover: Rgba::from_hex(0x22222A),
+                bg_app: Rgba::from_hex(0x050507),
+                bg_backdrop: Rgba::from_hex(0x0B0B10),
+                bg_sidebar: Rgba::from_hex(0x07070A),
+                bg_card: Rgba::from_hex(0x15151D),
+                bg_control: Rgba::from_hex(0x1D1D27),
+                bg_control_hover: Rgba::from_hex(0x272733),
                 text_primary: Rgba::from_hex(0xF8FAFC),
-                text_secondary: Rgba::from_hex(0x94A3B8),
+                text_secondary: Rgba::from_hex(0x9AA7BA),
                 text_body: Rgba::from_hex(0xCBD5E1),
-                text_muted: Rgba::from_hex_alpha(0xFFFFFF, 0.45),
-                border_hairline: Rgba::from_hex_alpha(0xFFFFFF, 0.06),
-                border_control: Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                text_muted: Rgba::from_hex_alpha(0xFFFFFF, 0.52),
+                border_hairline: Rgba::from_hex_alpha(0xFFFFFF, 0.07),
+                border_card: Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                border_control: Rgba::from_hex_alpha(0xFFFFFF, 0.14),
                 border_control_hover: Rgba::from_hex_alpha(0xFFFFFF, 0.22),
                 sidebar_badge_bg: Rgba::from_hex_alpha(0xFFFFFF, 0.09),
                 sidebar_badge_border: Rgba::from_hex_alpha(0xFFFFFF, 0.14),
@@ -265,13 +275,13 @@ impl SettingsSection {
 
     pub(super) fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Core modules, accessibility, hotkeys, and configuration",
-            Self::Appearance => "Shape, surface material, typography, pet, and sizing",
-            Self::Island => "Hover behavior, opening delay, scroll direction, and animations",
+            Self::General => "App behavior, multi-display layout, accessibility, hotkeys, and configuration",
+            Self::Appearance => "Global design shared by Notch and Island: corners, font, surface material, theme, and motion",
+            Self::Island => "Notch shape, resting state, behavior, fullscreen hiding, and Now Playing",
             Self::Taskbar => "Detachable & top-bar dockable taskbar placement and desktop behavior",
             Self::Panels => "Notifications, Files Shelf, Send to Phone, Clipboard, and Downloads",
             Self::HudsAudio => "On-screen Volume & Brightness HUDs and live audio controls",
-            Self::Gaming => "Fullscreen hiding and lightweight real-time telemetry strip",
+            Self::Gaming => "Gamer overlay strip and lightweight real-time telemetry readouts",
             Self::Streaming => "Capture exclusion privacy and OBS Studio WebSocket integration",
             Self::AiAgents => "Live AI coding agent hooks and completion alerts",
             Self::Utilities => "Vorssaint-style quick desktop utilities and live workspace stats",
@@ -354,9 +364,11 @@ pub(super) enum Action {
     SetSurface(SurfaceStyle),
     SetAnimSpeed(AnimationSpeed),
     SetSettingsTheme(SettingsTheme),
+    SetMonitorMode(MonitorMode),
     SetTaskbarPosition(TaskbarPosition),
     SetTaskbarStyle(IslandShape),
     SetTaskbarLayout(TaskbarLayout),
+    SetTaskbarAppsMode(TaskbarAppsMode),
     SetTaskbarDetachedVertical(bool),
     SetTaskbarMode(bool, bool),
     RestoreWindowsTaskbar,
@@ -397,6 +409,7 @@ pub(super) enum BoolField {
     ReverseScroll,
     HideInFullscreen,
     HideInFullscreenAttached,
+    DisableIslandWhileGaming,
     TaskbarReplaceWindows,
     TaskbarReserveSpace,
     TaskbarHideOverMax,
@@ -495,6 +508,7 @@ struct SettingsInner {
     anim_active: bool,
     local_dirty: bool,
     last_light_theme: Option<bool>,
+    last_monitor_key: Option<(i32, i32, i32, u32)>,
 }
 
 /// Native dark Windows 11 Settings Window for NotchMonard.
@@ -507,8 +521,11 @@ impl SettingsWindow {
         register_settings_class()?;
 
         let hinstance = unsafe { GetModuleHandleW(None)? };
-        let mon = dpi::primary_monitor();
-        let res_scale = compute_res_scale();
+        // Open Settings on the display the user is actually looking at (the same
+        // one that usually hosts the Island) instead of always the primary screen.
+        let (cur_x, cur_y) = dpi::cursor_pos();
+        let mon = dpi::monitor_from_point(cur_x, cur_y);
+        let res_scale = compute_res_scale(&mon);
         let win_w = ((INITIAL_W as f32 * res_scale).round() as i32)
             .min(mon.work_width() - 40)
             .max(MIN_W);
@@ -575,6 +592,7 @@ impl SettingsWindow {
             anim_active: false,
             local_dirty: true,
             last_light_theme: None,
+            last_monitor_key: None,
         }));
 
         unsafe {
@@ -593,6 +611,8 @@ impl SettingsWindow {
             let mut inner = self.inner.borrow_mut();
             inner.visible = true;
             inner.agent_statuses = fetch_agent_statuses();
+            // Re-evaluate DPI in case the window was dragged to another display while hidden.
+            inner.res_scale = compute_res_scale(&dpi::monitor_from_window(inner.hwnd));
             inner.local_dirty = true;
             inner.hwnd
         };
@@ -644,6 +664,20 @@ impl SettingsWindow {
 
         if want_open {
             self.show();
+        }
+
+        // Detect a move to another display even when the effective DPI is identical
+        // (e.g. 1080p@100% -> 2K@100%): recompute the UI scale for the new screen.
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            if inner.visible {
+                let mon = dpi::monitor_from_window(inner.hwnd);
+                let key = (mon.left, mon.top, mon.right, mon.dpi);
+                if inner.last_monitor_key != Some(key) {
+                    inner.last_monitor_key = Some(key);
+                    inner.res_scale = compute_res_scale(&mon);
+                    inner.local_dirty = true;
+                }
+            }
         }
 
         let should_render = {
@@ -845,24 +879,16 @@ impl SettingsInner {
             let content_w = (w - sidebar_w).max(200.0);
             c.push_clip(content_x, 0.0, content_w, h);
 
-            let pad = 32.0 * s;
+            // Dedicated backdrop so the scrolling settings column is clearly
+            // separated from the window chrome and the sidebar.
+            c.fill_rect(content_x, 0.0, content_w, h, pal.bg_backdrop);
+
+            let pad = 16.0 * s;
             let inner_x = content_x + pad;
+            // Stretch with the window so a fullscreen/maximized Settings window
+            // does not leave half of the content area empty.
             let inner_w = (content_w - pad * 2.0 - 10.0 * s).max(240.0);
-            let mut b = UiBuilder {
-                c,
-                font,
-                pal: &pal,
-                s,
-                x: inner_x,
-                w: inner_w,
-                y: 26.0 * s - scroll_y,
-                view_h: h,
-                hover,
-                targets: &mut targets,
-                toggles,
-                dt,
-                animating: &mut animating,
-            };
+            let mut y = 26.0 * s - scroll_y;
 
             let total_secs = SettingsSection::ALL.len();
             for (idx, &sec) in SettingsSection::ALL.iter().enumerate() {
@@ -870,14 +896,14 @@ impl SettingsInner {
                 let sec_scroll = if idx == 0 {
                     0.0
                 } else {
-                    (b.y + scroll_y + 18.0 * s).max(0.0)
+                    (y + scroll_y + 18.0 * s).max(0.0)
                 };
                 next_offsets[idx] = (sec, sec_scroll);
 
                 draw_section_banner(
-                    b.c,
+                    c,
                     inner_x,
-                    &mut b.y,
+                    &mut y,
                     inner_w,
                     h,
                     s,
@@ -891,10 +917,10 @@ impl SettingsInner {
 
                 if sec.has_preview() {
                     let banner_h = 176.0 * s;
-                    if b.y + banner_h >= -20.0 && b.y <= h + 20.0 {
+                    if y + banner_h >= -20.0 && y <= h + 20.0 {
                         draw_live_preview_banner(
-                            b.c,
-                            RectF::new(inner_x, b.y, inner_w, banner_h),
+                            c,
+                            RectF::new(inner_x, y, inner_w, banner_h),
                             s,
                             &snap,
                             font,
@@ -902,28 +928,75 @@ impl SettingsInner {
                             sec == SettingsSection::Taskbar,
                             preview_open,
                             hover,
-                            b.targets,
+                            &mut targets,
                         );
                     }
-                    b.y += banner_h + 20.0 * s;
+                    y += banner_h + 20.0 * s;
                 }
 
-                match sec {
-                    SettingsSection::General => build_general(&mut b, &snap),
-                    SettingsSection::Appearance => build_appearance(&mut b, &snap),
-                    SettingsSection::Island => build_island(&mut b, &snap),
-                    SettingsSection::Taskbar => build_taskbar(&mut b, &snap),
-                    SettingsSection::Panels => build_panels(&mut b, &snap),
-                    SettingsSection::HudsAudio => build_huds_audio(&mut b, &snap),
-                    SettingsSection::Gaming => build_gaming(&mut b, &snap),
-                    SettingsSection::Streaming => build_streaming(&mut b, &snap),
-                    SettingsSection::AiAgents => build_ai_agents(&mut b, &snap, &agent_statuses),
-                    SettingsSection::Utilities => build_utilities(&mut b, &snap),
-                    SettingsSection::About => build_about(&mut b),
+                // Pass 1: measure each settings group card (no drawing) so the
+                // draw pass can paint a high-contrast card behind the rows.
+                let mut groups: Vec<RectF> = Vec::with_capacity(8);
+                {
+                    let mut mb = UiBuilder {
+                        c,
+                        font,
+                        pal: &pal,
+                        s,
+                        x: inner_x,
+                        w: inner_w,
+                        y: 0.0,
+                        view_h: h,
+                        hover,
+                        targets: &mut targets,
+                        toggles: &mut *toggles,
+                        dt,
+                        animating: &mut animating,
+                        draw: false,
+                        origin_y: 0.0,
+                        groups_out: Some(&mut groups),
+                        group_rects: &[],
+                        group_idx: 0,
+                        group_open: false,
+                        group_x0: 0.0,
+                        group_w0: 0.0,
+                        group_y0: 0.0,
+                    };
+                    build_section(sec, &mut mb, &snap, &agent_statuses);
+                    mb.close_group();
                 }
+
+                // Pass 2: draw the section inside its measured cards.
+                let mut b = UiBuilder {
+                    c,
+                    font,
+                    pal: &pal,
+                    s,
+                    x: inner_x,
+                    w: inner_w,
+                    y,
+                    view_h: h,
+                    hover,
+                    targets: &mut targets,
+                    toggles: &mut *toggles,
+                    dt,
+                    animating: &mut animating,
+                    draw: true,
+                    origin_y: y,
+                    groups_out: None,
+                    group_rects: &groups,
+                    group_idx: 0,
+                    group_open: false,
+                    group_x0: 0.0,
+                    group_w0: 0.0,
+                    group_y0: 0.0,
+                };
+                build_section(sec, &mut b, &snap, &agent_statuses);
+                b.close_group();
+                y = b.y;
             }
 
-            content_total_h = (b.y + scroll_y) + 32.0;
+            content_total_h = (y + scroll_y) + 32.0;
 
             // Interactive draggable scrollbar thumb
             if content_total_h > h + 4.0 {
@@ -977,7 +1050,30 @@ impl SettingsInner {
         self.targets = targets;
         self.sync_anim_timer();
     }
+}
 
+fn build_section(
+    sec: SettingsSection,
+    b: &mut UiBuilder<'_, '_>,
+    snap: &SettingsSnapshot,
+    agent_statuses: &[(&'static str, &'static str, &'static str, ai_agents::AgentHookStatus); 4],
+) {
+    match sec {
+        SettingsSection::General => build_general(b, snap),
+        SettingsSection::Appearance => build_appearance(b, snap),
+        SettingsSection::Island => build_island(b, snap),
+        SettingsSection::Taskbar => build_taskbar(b, snap),
+        SettingsSection::Panels => build_panels(b, snap),
+        SettingsSection::HudsAudio => build_huds_audio(b, snap),
+        SettingsSection::Gaming => build_gaming(b, snap),
+        SettingsSection::Streaming => build_streaming(b, snap),
+        SettingsSection::AiAgents => build_ai_agents(b, snap, agent_statuses),
+        SettingsSection::Utilities => build_utilities(b, snap),
+        SettingsSection::About => build_about(b),
+    }
+}
+
+impl SettingsInner {
     fn sync_anim_timer(&mut self) {
         let want = self.visible && (self.anim_active || self.scroll_target.is_some());
         if want != self.scroll_timer_active {
@@ -1010,7 +1106,7 @@ impl SettingsInner {
         let h = h.max(1);
         self.width = w;
         self.height = h;
-        self.res_scale = compute_res_scale();
+        self.res_scale = compute_res_scale(&dpi::monitor_from_window(self.hwnd));
         if let Some(ref mut surf) = self.surface {
             let _ = surf.resize(w, h);
         }
@@ -1219,7 +1315,7 @@ impl SettingsInner {
                 }
                 SliderId::TaskbarHorizHeight => {
                     s.config.taskbar_horizontal_height =
-                        (35.0 + ratio * 65.0).round().clamp(35.0, 100.0) as u32;
+                        (35.0 + ratio * 25.0).round().clamp(35.0, 60.0) as u32;
                 }
                 SliderId::TaskbarVertWidth => {
                     s.config.taskbar_vertical_width =
@@ -1302,6 +1398,10 @@ impl SettingsInner {
                         BoolField::HideInFullscreenAttached => {
                             s.config.hide_in_fullscreen_attached =
                                 !s.config.hide_in_fullscreen_attached;
+                        }
+                        BoolField::DisableIslandWhileGaming => {
+                            s.config.disable_island_while_gaming =
+                                !s.config.disable_island_while_gaming;
                         }
                         BoolField::TaskbarReplaceWindows => {
                             if s.config.taskbar_enabled && s.config.taskbar_replace_windows {
@@ -1413,9 +1513,11 @@ impl SettingsInner {
             Action::SetSurface(v) => self.mutate_cfg(|c| c.surface = v),
             Action::SetAnimSpeed(v) => self.mutate_cfg(|c| c.animation_speed = v),
             Action::SetSettingsTheme(t) => self.mutate_cfg(|c| c.settings_theme = t),
+            Action::SetMonitorMode(m) => self.mutate_cfg(|c| c.monitor_mode = m),
             Action::SetTaskbarPosition(v) => self.mutate_cfg(|c| c.taskbar_position = v),
             Action::SetTaskbarStyle(v) => self.mutate_cfg(|c| c.taskbar_style = v),
             Action::SetTaskbarLayout(v) => self.mutate_cfg(|c| c.taskbar_layout = v),
+            Action::SetTaskbarAppsMode(v) => self.mutate_cfg(|c| c.taskbar_apps_mode = v),
             Action::SetTaskbarDetachedVertical(v) => {
                 self.mutate_cfg(|c| c.taskbar_detached_vertical = v);
             }
@@ -1675,8 +1777,9 @@ unsafe extern "system" fn settings_wndproc(
     if msg == WM_GETMINMAXINFO {
         let mmi = lparam.0 as *mut MINMAXINFO;
         if !mmi.is_null() {
-            (*mmi).ptMinTrackSize.x = MIN_W;
-            (*mmi).ptMinTrackSize.y = MIN_H;
+            let scale = compute_res_scale(&dpi::monitor_from_window(hwnd));
+            (*mmi).ptMinTrackSize.x = (MIN_W as f32 * scale) as i32;
+            (*mmi).ptMinTrackSize.y = (MIN_H as f32 * scale) as i32;
         }
         return LRESULT(0);
     }
@@ -1717,6 +1820,37 @@ unsafe extern "system" fn settings_wndproc(
             if w > 0 && h > 0 {
                 if let Ok(mut inner) = cell.try_borrow_mut() {
                     inner.handle_resize(w, h);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Per-monitor v2: apply the suggested physical frame, then re-scale the
+            // whole Settings UI (fonts, paddings, controls) for the new display DPI.
+            let rect_ptr = lparam.0 as *const RECT;
+            if !rect_ptr.is_null() {
+                let rc = *rect_ptr;
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        rc.left,
+                        rc.top,
+                        (rc.right - rc.left).max(MIN_W),
+                        (rc.bottom - rc.top).max(MIN_H),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if let Ok(mut inner) = cell.try_borrow_mut() {
+                    let mut cr = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut cr);
+                    }
+                    inner.res_scale = compute_res_scale(&dpi::monitor_from_window(hwnd));
+                    inner.handle_resize(
+                        (cr.right - cr.left).max(1) as u32,
+                        (cr.bottom - cr.top).max(1) as u32,
+                    );
                 }
             }
             LRESULT(0)

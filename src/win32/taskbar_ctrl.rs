@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
@@ -20,9 +21,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A, VK_LWIN, VK_N,
 };
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, SHAppBarMessage, ShellExecuteW, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP,
-    ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
+    ExtractIconExW, SHAppBarMessage, SHGetFileInfoW, ShellExecuteW, ABE_BOTTOM, ABE_LEFT,
+    ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DestroyIcon, EnumWindows, FindWindowExW, FindWindowW, GetClassLongPtrW,
     GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect,
@@ -38,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::TaskbarPosition;
-use crate::state::RunningApp;
+use crate::state::{BackgroundApp, RunningApp};
 use crate::win32::dpi::{primary_monitor, MonitorRect};
 use crate::win32::{from_wide_null, to_wide};
 
@@ -163,6 +166,19 @@ fn hide_windows_taskbar_and_reclaim_work_area() -> (Option<RECT>, Option<RECT>) 
 
         let original = get_work_area();
         apply_windows_taskbar_visibility(false);
+        // Hidden secondary taskbars keep their Explorer AppBar reservation alive;
+        // drop those dead strips so no empty space remains on secondary displays.
+        for hwnd in secondary_tray_windows() {
+            if IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                ..Default::default()
+            };
+            let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
 
         let Some(work_area) = original else {
             return (None, None);
@@ -249,8 +265,285 @@ pub fn reclaim_work_area_if_replaced(monitor: &MonitorRect) {
     }
 }
 
+/// All secondary (non-primary) native taskbar windows.
+fn secondary_tray_windows() -> Vec<HWND> {
+    let mut out = Vec::new();
+    let mut prev = HWND::default();
+    loop {
+        match unsafe {
+            FindWindowExW(
+                HWND::default(),
+                prev,
+                w!("Shell_SecondaryTrayWnd"),
+                PCWSTR::null(),
+            )
+        } {
+            Ok(sec) if !sec.0.is_null() => {
+                out.push(sec);
+                prev = sec;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// When the native taskbar is replaced/hidden, Explorer keeps its AppBar
+/// registration alive on secondary displays. That dead reservation pushes our
+/// own docked bar (and the monitor work area) below an empty strip, leaving a
+/// visible wallpaper gap under the taskbar. Drop the hidden tray's AppBar entry
+/// so our reservation can sit flush against the monitor edge.
+pub fn reclaim_hidden_secondary_appbars(monitor: &MonitorRect) {
+    for hwnd in secondary_tray_windows() {
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            continue;
+        }
+        let tray_mon = crate::win32::dpi::monitor_from_window(hwnd);
+        if tray_mon.left != monitor.left || tray_mon.top != monitor.top {
+            continue;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+}
+
+/// Re-register the native secondary taskbars' AppBar reservations that were
+/// dropped by [`reclaim_hidden_secondary_appbars`], restoring their work area
+/// strips when the native taskbar is shown again.
+/// Drop AppBar registrations owned by our own docked bars. Called before the
+/// native taskbar is restored so Explorer does not have to stack/shrink the
+/// native secondary bar into whatever strip is left.
+fn release_own_taskbar_appbars() {
+    unsafe {
+        let mut prev = HWND::default();
+        loop {
+            match FindWindowExW(
+                HWND::default(),
+                prev,
+                w!("NotchMonardTaskbarClass"),
+                PCWSTR::null(),
+            ) {
+                Ok(bar) if !bar.0.is_null() => {
+                    prev = bar;
+                    let mut abd = APPBARDATA {
+                        cbSize: size_of::<APPBARDATA>() as u32,
+                        hWnd: bar,
+                        ..Default::default()
+                    };
+                    let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+fn restore_secondary_tray_appbars() {
+    release_own_taskbar_appbars();
+    for hwnd in secondary_tray_windows() {
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+            continue;
+        }
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            continue;
+        }
+        let tray_mon = crate::win32::dpi::monitor_from_window(hwnd);
+        let u_edge = if rc.top <= tray_mon.top + 4 {
+            ABE_TOP
+        } else if rc.bottom >= tray_mon.bottom - 4 {
+            ABE_BOTTOM
+        } else if rc.left <= tray_mon.left + 4 {
+            ABE_LEFT
+        } else {
+            ABE_RIGHT
+        };
+        let mut abd = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uCallbackMessage: 0,
+            uEdge: u_edge,
+            rc,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_NEW, &mut abd);
+            abd.rc = rc;
+            let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+    }
+    // Ask Explorer to recompute the per-monitor work areas now that the native
+    // taskbar reservations exist again.
+    unsafe {
+        let _ = SendNotifyMessageW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(SPI_SETWORKAREA.0 as usize),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Clamp already-maximized windows on a display to the strip left free by our
+/// docked bar. Windows only honors third-party AppBar work-area reservations on
+/// the primary monitor, so on secondary displays the maximized windows have to
+/// be nudged below/next to the bar manually.
+pub fn clamp_maximized_around_bar(pos: TaskbarPosition, mon: &MonitorRect, bar: RECT) {
+    let work = match pos {
+        TaskbarPosition::Top => RECT {
+            left: mon.left,
+            top: bar.bottom,
+            right: mon.right,
+            bottom: mon.bottom,
+        },
+        TaskbarPosition::Bottom => RECT {
+            left: mon.left,
+            top: mon.top,
+            right: mon.right,
+            bottom: bar.top,
+        },
+        TaskbarPosition::Left => RECT {
+            left: bar.right,
+            top: mon.top,
+            right: mon.right,
+            bottom: mon.bottom,
+        },
+        TaskbarPosition::Right => RECT {
+            left: mon.left,
+            top: mon.top,
+            right: bar.left,
+            bottom: mon.bottom,
+        },
+        TaskbarPosition::Detached => return,
+    };
+    clamp_maximized_windows_to_work(work, mon, true);
+}
+
+/// Self-heal the native secondary taskbars after switching back to "Windows
+/// Only": Explorer can shrink/reposition a secondary bar into the strip our own
+/// docked bar used to reserve (leaving a thin black line at the top). When the
+/// native taskbar is visible, restore its full strip and AppBar registration.
+pub fn repair_native_taskbar_layout() {
+    unsafe {
+        let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else {
+            return;
+        };
+        if primary.0.is_null() || !IsWindowVisible(primary).as_bool() {
+            return;
+        }
+        let mut pr = RECT::default();
+        if GetWindowRect(primary, &mut pr).is_err() {
+            return;
+        }
+        let pmon = crate::win32::dpi::monitor_from_window(primary);
+        if pr.right <= pr.left || pr.bottom <= pr.top {
+            return;
+        }
+        let horizontal = (pr.right - pr.left) > (pr.bottom - pr.top) * 4;
+        let primary_bottom = pr.bottom >= pmon.bottom - 8;
+        let primary_left = !horizontal && pr.left <= pmon.left + 8;
+        for hwnd in secondary_tray_windows() {
+            if !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            let mon = crate::win32::dpi::monitor_from_window(hwnd);
+            let dpi_ratio = mon.dpi as f32 / pmon.dpi.max(1) as f32;
+            let expected = if horizontal {
+                let th = (((pr.bottom - pr.top) as f32) * dpi_ratio)
+                    .round()
+                    .max(24.0) as i32;
+                if primary_bottom {
+                    RECT {
+                        left: mon.left,
+                        top: mon.bottom - th,
+                        right: mon.right,
+                        bottom: mon.bottom,
+                    }
+                } else {
+                    RECT {
+                        left: mon.left,
+                        top: mon.top,
+                        right: mon.right,
+                        bottom: mon.top + th,
+                    }
+                }
+            } else {
+                let tw = (((pr.right - pr.left) as f32) * dpi_ratio)
+                    .round()
+                    .max(24.0) as i32;
+                if primary_left {
+                    RECT {
+                        left: mon.left,
+                        top: mon.top,
+                        right: mon.left + tw,
+                        bottom: mon.bottom,
+                    }
+                } else {
+                    RECT {
+                        left: mon.right - tw,
+                        top: mon.top,
+                        right: mon.right,
+                        bottom: mon.bottom,
+                    }
+                }
+            };
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_err() {
+                continue;
+            }
+            let matches = (wr.left - expected.left).abs() <= 2
+                && (wr.top - expected.top).abs() <= 2
+                && (wr.right - expected.right).abs() <= 2
+                && (wr.bottom - expected.bottom).abs() <= 2;
+            if matches {
+                continue;
+            }
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                expected.left,
+                expected.top,
+                expected.right - expected.left,
+                expected.bottom - expected.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let u_edge = if horizontal {
+                if primary_bottom {
+                    ABE_BOTTOM
+                } else {
+                    ABE_TOP
+                }
+            } else if primary_left {
+                ABE_LEFT
+            } else {
+                ABE_RIGHT
+            };
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                uEdge: u_edge,
+                rc: expected,
+                ..Default::default()
+            };
+            let _ = SHAppBarMessage(ABM_NEW, &mut abd);
+            abd.rc = expected;
+            let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+    }
+}
+
 fn restore_windows_taskbar_and_state(original: Option<RECT>, _reclaimed: Option<RECT>) {
     apply_windows_taskbar_visibility(true);
+    // Rebuild the per-monitor work-area reservations we reclaimed while the
+    // native taskbar was hidden/replaced.
+    restore_secondary_tray_appbars();
 
     let mon = primary_monitor();
     let mut target_work = if let Some(orig) = original {
@@ -569,6 +862,7 @@ impl AppBarGuard {
         thickness: i32,
         monitor: &MonitorRect,
         replace_windows_taskbar: bool,
+        reclaim_hidden_tray: bool,
     ) -> Option<RECT> {
         if self.hwnd.0.is_null() {
             return None;
@@ -598,6 +892,12 @@ impl AppBarGuard {
                 right: monitor.right,
                 bottom: monitor.bottom,
             });
+        }
+
+        // Explorer keeps the hidden native secondary taskbar's AppBar entry alive;
+        // drop it so our own reservation is not pushed below the dead strip.
+        if reclaim_hidden_tray {
+            reclaim_hidden_secondary_appbars(monitor);
         }
 
         let thickness = thickness.max(1);
@@ -707,6 +1007,293 @@ fn icon_cache() -> &'static Mutex<IconCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// ---------------------------------------------------------------------------
+// Background / tray apps
+// ---------------------------------------------------------------------------
+
+struct BgContext {
+    own_pid: u32,
+    best: HashMap<u32, BackgroundApp>,
+    score: HashMap<u32, i32>,
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let written = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if written <= 0 {
+        String::new()
+    } else {
+        from_wide_null(&buf[..written as usize])
+    }
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len > 0 {
+        from_wide_null(&buf[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+/// Turn an executable stem into a readable label ("DSATray" -> "DSATray").
+fn pretty_exe_name(stem: &str) -> String {
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn looks_like_placeholder_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    title.is_empty()
+        || lower.contains("tray")
+        || lower.contains("hidden")
+        || lower.contains("messagewindow")
+        || lower.contains("notif")
+        || lower.contains("qtray")
+        || lower.ends_with("_wnd")
+        || lower == "mainwindow"
+}
+
+/// Utility/helper executables that own tray plumbing but are not user-facing
+/// background apps (they would otherwise duplicate the parent app's icon).
+fn is_background_helper(file_name: &str) -> bool {
+    const HELPER_MARKERS: [&str; 8] = [
+        "helper",
+        "service",
+        "agent",
+        "framework",
+        "notification",
+        "nvcontainer",
+        "nvs",
+        "update",
+    ];
+    HELPER_MARKERS.iter().any(|m| file_name.contains(m))
+}
+
+/// Enumerate tray/background applications: processes that keep a notification-area
+/// style helper window (tray/notify windows) without a normal taskbar button.
+/// Icons come from the app's window/exe so no privileged tray internals are touched.
+pub fn enumerate_background_apps() -> Vec<BackgroundApp> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut BgContext);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let class = window_class(hwnd);
+        let class_lower = class.to_ascii_lowercase();
+        // Never surface shell/IME/tooltip plumbing.
+        const IGNORE: [&str; 26] = [
+            "tooltips_class32",
+            "msctfime",
+            "ime",
+            ".net-broadcasteventwindow",
+            "gdi+ hook window class",
+            "oleddewndclass",
+            "chrome_widgetwin_0",
+            "windows.ui.",
+            "systemtray_",
+            "progman",
+            "workerw",
+            "shell_traywnd",
+            "shell_secondarytraywnd",
+            "notifyiconoverflowwindow",
+            "toplevelwindowforoverflowxamlisland",
+            "traynotifywnd",
+            "traydummysearchcontrol",
+            "applicationframehost",
+            "windowsforms10.window.0.app",
+            "temp_d3d_window",
+            "msctfime ui",
+            "dwm",
+            "ms_webcheckmonitor",
+            "miracastconnectionwindow",
+            "start",
+            "rebarwindow32",
+        ];
+        if IGNORE.iter().any(|needle| class_lower.contains(needle)) {
+            return BOOL(1);
+        }
+
+        let title = window_title(hwnd);
+        let haystack = format!("{} {}", class_lower, title.to_ascii_lowercase());
+        if !(haystack.contains("tray") || haystack.contains("notif")) {
+            return BOOL(1);
+        }
+
+        // Score the most representative window for this process.
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let mut score = 0;
+        if visible {
+            score += 4;
+        }
+        if !title.trim().is_empty() {
+            score += 3;
+        }
+        if class_lower.contains("tray") {
+            score += 2;
+        }
+        let prev = ctx.score.get(&pid).copied().unwrap_or(i32::MIN);
+        if score <= prev {
+            return BOOL(1);
+        }
+
+        if let Some(existing) = ctx.best.get_mut(&pid) {
+            if !looks_like_placeholder_title(&title) {
+                existing.name = title.clone();
+            }
+            existing.hwnd = hwnd.0 as isize;
+            existing.icon_rgba = get_cached_window_icon(hwnd, &existing.exe_path);
+            ctx.score.insert(pid, score);
+            return BOOL(1);
+        }
+
+        let exe_path = query_process_exe_path(pid).unwrap_or_default();
+        // Skip Windows plumbing (svchost, runtime helpers, shell hosts).
+        let lower_path = exe_path.to_ascii_lowercase();
+        let file_name = Path::new(&exe_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower_path.is_empty()
+            || lower_path.contains("\\windows\\system32\\")
+            || lower_path.contains("\\windows\\syswow64\\")
+            || file_name == "explorer.exe"
+            || is_background_helper(&file_name)
+        {
+            return BOOL(1);
+        }
+        let stem = Path::new(&exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App");
+        let name = if looks_like_placeholder_title(&title) {
+            pretty_exe_name(stem)
+        } else {
+            title.clone()
+        };
+        let icon_rgba = get_cached_window_icon(hwnd, &exe_path);
+        ctx.score.insert(pid, score);
+        ctx.best.insert(
+            pid,
+            BackgroundApp {
+                pid,
+                name,
+                exe_path,
+                hwnd: hwnd.0 as isize,
+                icon_rgba,
+            },
+        );
+        BOOL(1)
+    }
+
+    let mut ctx = unsafe {
+        BgContext {
+            own_pid: GetCurrentProcessId(),
+            best: HashMap::new(),
+            score: HashMap::new(),
+        }
+    };
+    unsafe {
+        let ptr = &mut ctx as *mut BgContext;
+        let _ = EnumWindows(Some(enum_proc), LPARAM(ptr as isize));
+    }
+
+    let mut apps: Vec<BackgroundApp> = ctx.best.into_values().collect();
+
+    // Always include NotchMonard itself (it owns a tray icon while the app runs).
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_path = exe.to_string_lossy().to_string();
+        let icon = get_cached_window_icon(HWND::default(), &exe_path);
+        apps.push(BackgroundApp {
+            pid: unsafe { GetCurrentProcessId() },
+            name: "Win11Notch".to_string(),
+            exe_path,
+            hwnd: 0,
+            icon_rgba: icon,
+        });
+    }
+
+    apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_exes: HashSet<String> = HashSet::new();
+    apps.retain(|a| {
+        let name = a.name.to_ascii_lowercase();
+        let exe = a.exe_path.to_ascii_lowercase();
+        if seen_names.contains(&name) || seen_exes.contains(&exe) {
+            return false;
+        }
+        seen_names.insert(name);
+        seen_exes.insert(exe);
+        true
+    });
+    apps.truncate(15);
+    apps
+}
+
+/// Pick the most useful top-level window of `pid` so a background-app click can
+/// restore it to the foreground.
+pub fn find_app_window(pid: u32) -> Option<isize> {
+    struct FindCtx {
+        pid: u32,
+        best_score: i32,
+        best: isize,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut FindCtx);
+        let mut p = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut p));
+        if p != ctx.pid {
+            return BOOL(1);
+        }
+        let class = window_class(hwnd).to_ascii_lowercase();
+        if class.starts_with("tooltips")
+            || class.contains("msctf")
+            || class == "ime"
+            || class.contains("gdi+ hook")
+            || class.contains(".net-broadcasteventwindow")
+        {
+            return BOOL(1);
+        }
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let title_len = GetWindowTextLengthW(hwnd);
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let is_tool = (ex & WS_EX_TOOLWINDOW.0) != 0;
+        let score = (if visible { 4 } else { 0 })
+            + (if title_len > 0 { 3 } else { 0 })
+            + (if !is_tool { 1 } else { 0 });
+        if score > ctx.best_score {
+            ctx.best_score = score;
+            ctx.best = hwnd.0 as isize;
+        }
+        BOOL(1)
+    }
+    let mut ctx = FindCtx {
+        pid,
+        best_score: -1,
+        best: 0,
+    };
+    unsafe {
+        let ptr = &mut ctx as *mut FindCtx;
+        let _ = EnumWindows(Some(enum_proc), LPARAM(ptr as isize));
+    }
+    if ctx.best != 0 {
+        Some(ctx.best)
+    } else {
+        None
+    }
+}
+
 struct EnumContext {
     own_pid: u32,
     fg_hwnd: HWND,
@@ -811,6 +1398,9 @@ pub fn enumerate_running_apps() -> Vec<RunningApp> {
             exe_name,
             is_active: hwnd == ctx.fg_hwnd,
             is_minimized: IsIconic(hwnd).as_bool(),
+            monitor_key: crate::win32::dpi::monitor_key(&crate::win32::dpi::monitor_from_window(
+                hwnd,
+            )),
             icon_rgba,
         });
 
@@ -925,6 +1515,25 @@ fn extract_window_icon_rgba(hwnd: HWND, exe_path: &str) -> Option<(u32, u32, Vec
             if count > 0 && !large.0.is_null() {
                 let rgba = hicon_to_rgba32(large);
                 let _ = DestroyIcon(large);
+                return rgba;
+            }
+        }
+
+        // 4. Shell icon fallback: handles packed/exotic executables where
+        // ExtractIconExW cannot resolve the RT_GROUP_ICON directly.
+        if !exe_path.is_empty() {
+            let wide = to_wide(exe_path);
+            let mut info = SHFILEINFOW::default();
+            let ok = SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut info as *mut SHFILEINFOW),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if ok != 0 && !info.hIcon.0.is_null() {
+                let rgba = hicon_to_rgba32(info.hIcon);
+                let _ = DestroyIcon(info.hIcon);
                 return rgba;
             }
         }
@@ -1258,6 +1867,20 @@ pub fn open_windows_start_menu() {
 /// Open Windows 11 Notification Center / Calendar (`Win+N`) via `SendInput`.
 pub fn open_windows_action_center() {
     send_key_chord(&[VK_LWIN, VK_N]);
+}
+
+/// Open the native Windows 11 Settings app (`ms-settings:` protocol).
+pub fn open_windows_settings() {
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// Open Windows 11 Quick Settings (`Win+A`) via `SendInput`.

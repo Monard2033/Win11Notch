@@ -56,6 +56,17 @@ fn run_loop(state: AppState) {
             break;
         }
 
+        // Fullscreen game: nothing can display media state, so back off the
+        // SMTC/WinRT polling to keep the game's CPU/DPC budget clean.
+        if state
+            .lock()
+            .map(|s| s.fullscreen_detected)
+            .unwrap_or(false)
+        {
+            thread::sleep(Duration::from_millis(1000));
+            continue;
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.01, 0.5);
         last_frame = now;

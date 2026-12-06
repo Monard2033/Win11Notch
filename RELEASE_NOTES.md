@@ -1,4 +1,4 @@
-## Win11Notch v0.4.0
+## Win11Notch v0.4.6
 
 Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,24 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ---
 
-### What's New in v0.4.0
+### What's New in v0.4.6
+
+- **Game-Safe Performance & Dynamic 1ms Timer (`src/main.rs`, `src/win32/dpi.rs`):**
+  - `timeBeginPeriod(1)` is now acquired only while UI animations are actively running and released (`timeEndPeriod`) when idle or hidden.
+  - During fullscreen games, tick rate automatically drops to **30Hz**, hidden Island rendering is skipped, foreground window checks are signature-cached, and heavy background pollers (Taskbar enumeration, System Monitor, SMTC, WASAPI) are gated.
+- **Multi-Monitor Dedupe & Display Watchdog:**
+  - Added per-monitor Island/Taskbar deduplication, preserved `MonitorTarget` bindings across temporary display disconnects, and a 2-second physical monitor watchdog to prevent overlapping Island instances after GPU driver resets or reconnects.
+- **"Disable Notch while gaming" (`Settings → Island`):**
+  - Added an opt-in blackout toggle under **Interaction & Behavior** that completely hides the Island during fullscreen games and restores it cleanly when exiting.
+- **Popup-Safe Fullscreen Stealth (`src/win32/dpi.rs`):**
+  - Context menus, emoji reaction bars, dropdowns, and owned modal dialogs inside fullscreen/maximized apps (e.g. Telegram Desktop right-click menus) now resolve the underlying parent window via `GW_OWNER` / `GA_ROOTOWNER` and Z-order traversal so the Notch stays in stealth mode.
+- **AI Agents Tab Spotlight & Workspace Click-to-Focus (`src/ui/island/tabs_secondary.rs`, `src/services/wpn_activate.rs`):**
+  - Replaced the large `Hook :47824` card with a compact header `Hooks` pill and spotlighted the active Agentic App in a full-width Hero Card showing app name, status, current event/action, and workspace details.
+  - Clicking any agent card, session row, or `Agent` toast banner focuses the matching app window (including workspace folder matching, e.g. `Tiziana` vs `Default Project`).
+- **Contextual Hover-Open per Active Event (`src/ui/island/mod.rs`):**
+  - Hovering or clicking the closed Island automatically opens the tab matching the currently displayed collapsed event (`Music`, `AI Agents`, `Timer`, `Alerts`, `Clip`, `Controls`, `System`, etc.).
+
+### Previous Highlights (v0.4.0)
 
 - **Interactive Monitor Brightness Slider (`src/services/brightness.rs`):**
   - Replaced the static `CPU %` vertical pill in the **Controls** tab with a live draggable & wheel-adjustable **Monitor Brightness** vertical slider (paired alongside **Master Volume**).
@@ -82,6 +99,6 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ### Installation
 
-1. **Recommended (Full Installer):** Download **`Win11Notch-0.4.0-Setup.exe`** and run it to install into **`C:\Program Files\Win11Notch\`** (includes `Win11Notch.exe`, all bundled `assets\fonts\*.ttf`, and docs).
-2. **Portable ZIP:** Or download **`Win11Notch-v0.4.0-win64.zip`**, extract anywhere, and run **`Win11Notch.exe`**.
+1. **Recommended (Full Installer):** Download **`Win11Notch-0.4.6-Setup.exe`** and run it to install into **`C:\Program Files\Win11Notch\`** (includes `Win11Notch.exe`, all bundled `assets\fonts\*.ttf`, and docs).
+2. **Portable ZIP:** Or download **`Win11Notch-v0.4.6-win64.zip`**, extract anywhere, and run **`Win11Notch.exe`**.
 3. *(Optional)* Use `--settings` to open Settings immediately, or press `Alt + Shift + S` anytime.

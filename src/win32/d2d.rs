@@ -1650,6 +1650,40 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Measure the word-wrapped height of `text` at a given width (used to size
+    /// auto-height info banners without leaving empty space).
+    pub fn measure_text_wrapped(
+        &self,
+        text: &str,
+        font_family: &str,
+        size: f32,
+        bold: bool,
+        max_w: f32,
+    ) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, 0.0);
+        }
+        let Some(fmt) = self.build_text_format(font_family, size, bold, TextAlign::Left, true)
+        else {
+            return (0.0, 0.0);
+        };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) =
+                self.dwrite
+                    .CreateTextLayout(&utf16, &fmt, max_w.max(1.0), 10_000.0)
+            else {
+                return (0.0, 0.0);
+            };
+            let mut metrics = Default::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                (metrics.width, metrics.height)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+    }
+
     /// Draw a straight-alpha RGBA8 bitmap into `(dst_x, dst_y, dst_w, dst_h)`, converting to
     /// premultiplied BGRA and applying anti-aliased rounded corners when `corner_radius > 0.5`.
     #[allow(clippy::too_many_arguments)]

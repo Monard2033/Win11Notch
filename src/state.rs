@@ -518,6 +518,19 @@ pub struct RunningApp {
     pub exe_name: String,
     pub is_active: bool,
     pub is_minimized: bool,
+    /// Stable key of the display that currently hosts this window (per-monitor
+    /// taskbar button filtering).
+    pub monitor_key: i64,
+    pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackgroundApp {
+    pub pid: u32,
+    pub name: String,
+    pub exe_path: String,
+    /// Best window of the process used to bring it back to the foreground.
+    pub hwnd: isize,
     pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
 }
 
@@ -608,10 +621,18 @@ pub struct SharedState {
     pub scratchpad: ScratchpadState,
     pub agents: Vec<AgentSession>,
     pub running_apps: Vec<RunningApp>,
+    /// Tray / background apps (apps that keep running without a taskbar button).
+    pub background_apps: Vec<BackgroundApp>,
     pub pet: PetState,
     pub fullscreen_detected: bool,
     pub maximized_detected: bool,
     pub island_current_width: f32,
+    /// Live Island body width per display key so each Taskbar uses its own monitor's notch.
+    pub island_widths: Vec<(i64, f32)>,
+    /// Per-display pending expand/collapse requests (monitor key, expand, optional tab).
+    pub island_expand_requests: Vec<(i64, bool, Option<IslandTab>)>,
+    /// Expanded state per display key; used to know whether any notch is open.
+    pub island_expanded_by_monitor: Vec<(i64, bool)>,
 
     // Dirty flags for ultra-low-CPU event-driven redraws
     pub dirty_island: bool,
@@ -668,10 +689,14 @@ impl SharedState {
             scratchpad: ScratchpadState::default(),
             agents: Vec::new(),
             running_apps: Vec::new(),
+            background_apps: Vec::new(),
             pet: PetState::default(),
             fullscreen_detected: false,
             maximized_detected: false,
             island_current_width: 0.0,
+            island_widths: Vec::new(),
+            island_expand_requests: Vec::new(),
+            island_expanded_by_monitor: Vec::new(),
             dirty_island: true,
             dirty_taskbar: true,
             dirty_settings: false,
@@ -706,6 +731,66 @@ impl SharedState {
         self.dirty_overlay = true;
     }
 
+    /// Publish the live notch body width for a specific display.
+    pub fn set_island_width(&mut self, monitor_key: i64, width: f32) {
+        if let Some(entry) = self
+            .island_widths
+            .iter_mut()
+            .find(|(key, _)| *key == monitor_key)
+        {
+            if (entry.1 - width).abs() > 0.05 {
+                entry.1 = width;
+                self.island_current_width = width;
+                self.dirty_taskbar = true;
+            }
+        } else {
+            self.island_widths.push((monitor_key, width));
+            self.island_current_width = width;
+            self.dirty_taskbar = true;
+        }
+    }
+
+    /// Width of the notch on a specific display (falls back to the last live width).
+    pub fn island_width_for(&self, monitor_key: i64) -> Option<f32> {
+        self.island_widths
+            .iter()
+            .find(|(key, _)| *key == monitor_key)
+            .map(|(_, width)| *width)
+    }
+
+    /// Queue an island expand request for one display (optionally switching its tab).
+    pub fn request_island_expand(&mut self, monitor_key: i64, tab: Option<IslandTab>) {
+        self.island_expand_requests.push((monitor_key, true, tab));
+    }
+
+    /// Record per-display expanded state and recompute the aggregate flag.
+    pub fn set_island_expanded_for(&mut self, monitor_key: i64, expanded: bool) {
+        if let Some(entry) = self
+            .island_expanded_by_monitor
+            .iter_mut()
+            .find(|(key, _)| *key == monitor_key)
+        {
+            entry.1 = expanded;
+        } else {
+            self.island_expanded_by_monitor.push((monitor_key, expanded));
+        }
+        self.island_expanded = self
+            .island_expanded_by_monitor
+            .iter()
+            .any(|(_, expanded)| *expanded);
+    }
+
+    /// Remove per-display island state when an Island instance is destroyed.
+    pub fn clear_island_presence(&mut self, monitor_key: i64) {
+        self.island_widths.retain(|(key, _)| *key != monitor_key);
+        self.island_expanded_by_monitor
+            .retain(|(key, _)| *key != monitor_key);
+        self.island_expanded = self
+            .island_expanded_by_monitor
+            .iter()
+            .any(|(_, expanded)| *expanded);
+    }
+
     /// Show a temporary pill/toast notice inside the Dynamic Island.
     pub fn push_notice(
         &mut self,
@@ -736,8 +821,8 @@ impl SharedState {
             base_secs
         };
         self.active_notice = Some(ActiveNotice {
-            title: title.into(),
-            subtitle: subtitle.into(),
+            title: normalize_notification_text(&title.into()),
+            subtitle: normalize_notification_text(&subtitle.into()),
             value,
             kind,
             accent_color,
@@ -797,8 +882,8 @@ impl SharedState {
         }
 
         let id = self.next_uid();
-        let title_str = title.into();
-        let body_str = body.into();
+        let title_str = normalize_notification_text(&title.into());
+        let body_str = normalize_notification_text(&body.into());
         let timestamp = if self.config.notifications_clock_times {
             Local::now().format("%H:%M").to_string()
         } else {
@@ -1033,7 +1118,8 @@ impl SharedState {
         }
     }
 
-    /// Insert or update an AI Agent live session by `source`.
+    /// Insert or update an AI Agent live session by `source`, keeping the most recently
+    /// active session at index `0`.
     pub fn upsert_agent_session(
         &mut self,
         source: String,
@@ -1043,16 +1129,18 @@ impl SharedState {
         needs_attention: bool,
     ) {
         let now = Instant::now();
-        if let Some(existing) = self
+        if let Some(pos) = self
             .agents
-            .iter_mut()
-            .find(|a| a.source.eq_ignore_ascii_case(&source))
+            .iter()
+            .position(|a| a.source.eq_ignore_ascii_case(&source))
         {
+            let mut existing = self.agents.remove(pos);
             existing.status = status.clone();
             existing.detail = detail.clone();
             existing.last_event = last_event;
             existing.updated_at = now;
             existing.needs_attention = needs_attention;
+            self.agents.insert(0, existing);
         } else {
             self.agents.insert(
                 0,
@@ -1075,6 +1163,9 @@ impl SharedState {
         {
             let sub = if detail.is_empty() { status } else { detail };
             self.push_notice(format!("Agent: {source}"), sub, None, NoticeKind::Agent);
+            if let Some(ref mut n) = self.active_notice {
+                n.app_name = Some(source);
+            }
         }
         self.dirty_island = true;
         self.dirty_taskbar = true;
@@ -1093,4 +1184,90 @@ fn detect_hex_color(s: &str) -> Option<String> {
         return Some(format!("#{r}{r}{g}{g}{b}{b}").to_uppercase());
     }
     None
+}
+
+/// Clean notification text for the compact Island banner:
+/// keeps intentional line breaks, collapses runaway whitespace, turns interior
+/// dot runs into a single ellipsis, and drops trailing filler dots so the banner
+/// never renders as `joc-ul........`.
+fn normalize_notification_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len().min(340));
+    let mut chars = normalized.chars().peekable();
+    let mut pending_space = false;
+    let mut newlines = 0usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                newlines += 1;
+                if newlines <= 2 {
+                    out.push('\n');
+                }
+                pending_space = false;
+            }
+            '.' | '…' => {
+                let was_ellipsis = c == '…';
+                let mut count = 1usize;
+                while matches!(chars.peek(), Some('.') | Some('…')) {
+                    chars.next();
+                    count += 1;
+                }
+                let trailing =
+                    chars.peek().is_none() || chars.peek().is_some_and(|n| n.is_whitespace());
+                if trailing {
+                    // A normal sentence period stays; filler runs (".....") are dropped
+                    // because the banner adds its own single ellipsis when clipped.
+                    if !was_ellipsis && count == 1 {
+                        out.push('.');
+                    }
+                } else if was_ellipsis || count >= 2 {
+                    out.push('…');
+                } else {
+                    out.push('.');
+                }
+                newlines = 0;
+                pending_space = false;
+            }
+            _ if c.is_whitespace() => {
+                if !out.ends_with(' ') && !out.ends_with('\n') {
+                    pending_space = true;
+                }
+            }
+            _ => {
+                if pending_space && !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(c);
+                newlines = 0;
+            }
+        }
+    }
+    while out.ends_with(' ') || out.ends_with('\n') {
+        out.pop();
+    }
+    if out.chars().count() > 320 {
+        out = out.chars().take(320).collect();
+        while out.ends_with(' ') {
+            out.pop();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_notification_text;
+
+    #[test]
+    fn normalizes_chat_previews_and_dot_runs() {
+        assert_eq!(normalize_notification_text("joc-ul....."), "joc-ul");
+        assert_eq!(normalize_notification_text("a...b"), "a…b");
+        assert_eq!(normalize_notification_text("line1\r\nline2"), "line1\nline2");
+        assert_eq!(normalize_notification_text("too    many   spaces"), "too many spaces");
+        assert_eq!(normalize_notification_text("end…"), "end");
+    }
 }

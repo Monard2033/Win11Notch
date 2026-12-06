@@ -1107,6 +1107,24 @@ fn render_collapsed_content(
     }
 }
 
+#[inline]
+fn single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_collapsed_notice(
     canvas: &Canvas<'_>,
@@ -1149,7 +1167,7 @@ fn render_collapsed_notice(
             1.5 * scale,
         );
         canvas.draw_text(
-            app_label,
+            &single_line(app_label),
             x + badge_sz + 8.0 * scale,
             y + 2.0 * scale,
             (w - badge_sz - 38.0 * scale).max(40.0),
@@ -1188,7 +1206,7 @@ fn render_collapsed_notice(
             1.5 * scale,
         );
         canvas.draw_text(
-            &notice.title,
+            &single_line(&notice.title),
             x,
             y + 23.0 * scale,
             w,
@@ -1200,17 +1218,18 @@ fn render_collapsed_notice(
             TextAlign::Left,
         );
         if !notice.subtitle.is_empty() {
-            canvas.draw_text(
+            // Two wrapped lines keep long chat previews readable instead of a
+            // single truncated line ending in a wall of dots.
+            canvas.draw_text_wrapped(
                 &notice.subtitle,
                 x,
                 y + 41.0 * scale,
-                w,
-                16.0 * scale,
+                (w - 8.0 * scale).max(60.0),
+                26.0 * scale,
                 font,
                 10.8 * scale,
                 false,
                 palette.text_secondary,
-                TextAlign::Left,
             );
         }
         // Bottom "Open" pill
@@ -1394,9 +1413,13 @@ fn render_collapsed_notice(
         }
     } else if compact_single_line {
         let combined = if notice.subtitle.is_empty() {
-            notice.title.clone()
+            single_line(&notice.title)
         } else {
-            format!("{} · {}", notice.title, notice.subtitle)
+            format!(
+                "{} · {}",
+                single_line(&notice.title),
+                single_line(&notice.subtitle)
+            )
         };
         canvas.draw_text(
             &combined,
@@ -1412,7 +1435,7 @@ fn render_collapsed_notice(
         );
     } else {
         canvas.draw_text(
-            &notice.title,
+            &single_line(&notice.title),
             tx,
             y,
             tw,
@@ -1424,7 +1447,7 @@ fn render_collapsed_notice(
             TextAlign::Left,
         );
         canvas.draw_text(
-            &notice.subtitle,
+            &single_line(&notice.subtitle),
             tx,
             y + h * 0.48,
             tw,

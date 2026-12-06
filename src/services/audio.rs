@@ -45,6 +45,17 @@ fn run_loop(state: AppState) {
             break;
         }
 
+        // Fullscreen game: the HUD/mixer are not visible, so skip the WASAPI
+        // endpoint polling to keep the render thread's CPU budget free.
+        if state
+            .lock()
+            .map(|s| s.fullscreen_detected)
+            .unwrap_or(false)
+        {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+
         // 1. Drain pending AudioCommands
         let cmds: Vec<AudioCommand> = if let Ok(mut s) = state.lock() {
             s.audio.pending_commands.drain(..).collect()

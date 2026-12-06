@@ -542,6 +542,29 @@ pub(super) fn render_tab_scratchpad(
 
 // --- Tab 9: AI Agents ---
 
+fn agent_status_color(ag: &crate::state::AgentSession, palette: &SurfacePalette) -> Rgba {
+    let st_low = ag.status.to_ascii_lowercase();
+    if ag.needs_attention || st_low == "waiting" {
+        palette.warning
+    } else if st_low == "error" || st_low == "failed" {
+        palette.danger
+    } else if st_low == "finished" || st_low == "done" {
+        palette.success
+    } else {
+        palette.accent
+    }
+}
+
+fn format_agent_age(age_secs: u64) -> String {
+    if age_secs < 5 {
+        "Now".to_string()
+    } else if age_secs < 60 {
+        format!("{age_secs}s")
+    } else {
+        format!("{}m", age_secs / 60)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_agents(
     canvas: &Canvas<'_>,
@@ -563,11 +586,18 @@ pub(super) fn render_tab_agents(
     let card_bg = Rgba::WHITE.with_alpha(0.045);
     let card_border = Rgba::WHITE.with_alpha(0.08);
     let hdr_h = 22.0 * scale;
+    let now = Instant::now();
+    let active_count = state
+        .agents
+        .iter()
+        .filter(|a| now.saturating_duration_since(a.updated_at).as_secs() < 30)
+        .count();
+
     canvas.draw_text(
         &format!("AI Agents ({})", state.agents.len()),
         x,
         y,
-        w * 0.42,
+        w * 0.34,
         hdr_h,
         font,
         11.5 * scale,
@@ -576,27 +606,74 @@ pub(super) fn render_tab_agents(
         TextAlign::Left,
     );
 
-    draw_icon_text_pill(
-        canvas,
-        x + w - 168.0 * scale,
+    if active_count > 0 {
+        let badge_x = x + 88.0 * scale;
+        let badge_w = 48.0 * scale;
+        let badge_h = 16.0 * scale;
+        let badge_y = y + (hdr_h - badge_h) * 0.5;
+        canvas.fill_rounded_rect(
+            badge_x,
+            badge_y,
+            badge_w,
+            badge_h,
+            8.0 * scale,
+            8.0 * scale,
+            palette.success.with_alpha(0.18),
+        );
+        canvas.draw_text(
+            &format!("{active_count} live"),
+            badge_x,
+            badge_y,
+            badge_w,
+            badge_h,
+            font,
+            9.0 * scale,
+            true,
+            palette.success,
+            TextAlign::Center,
+        );
+    }
+
+    // Subtle, compact Hooks status pill in the header corner (clickable for hook setup)
+    let hook_w = 88.0 * scale;
+    let hook_x = x + w - hook_w - 54.0 * scale;
+    let hook_hov = hover_pos
+        .is_some_and(|(hx, hy)| hx >= hook_x && hx <= hook_x + hook_w && hy >= y && hy <= y + hdr_h);
+    let hook_bg = if hook_hov {
+        Rgba::WHITE.with_alpha(0.09)
+    } else {
+        Rgba::WHITE.with_alpha(0.035)
+    };
+    canvas.fill_rounded_rect(hook_x, y + 1.0 * scale, hook_w, hdr_h - 2.0 * scale, 7.0 * scale, 7.0 * scale, hook_bg);
+    let hook_dot = if active_count > 0 { palette.success } else { palette.text_muted };
+    canvas.fill_circle(hook_x + 10.0 * scale, y + hdr_h * 0.5, 2.5 * scale, hook_dot);
+    canvas.draw_text(
+        &format!("Hooks :{}", cfg.ai_hook_port),
+        hook_x + 16.0 * scale,
         y,
-        110.0 * scale,
+        hook_w - 20.0 * scale,
         hdr_h,
-        IconId::Gear,
-        "Configure Hooks",
-        false,
-        scale,
-        palette,
         font,
-        hover_pos,
-        hits,
-        HitAction::OpenAgentSettings,
+        9.2 * scale,
+        false,
+        if hook_hov { palette.text_secondary } else { palette.text_muted },
+        TextAlign::Left,
     );
+    if let Some(ref mut list) = hits {
+        list.push(HitRegion {
+            x: hook_x,
+            y,
+            w: hook_w,
+            h: hdr_h,
+            action: HitAction::OpenAgentSettings,
+        });
+    }
+
     draw_small_pill(
         canvas,
-        x + w - 52.0 * scale,
+        x + w - 48.0 * scale,
         y,
-        52.0 * scale,
+        48.0 * scale,
         hdr_h,
         "Clear",
         false,
@@ -608,137 +685,42 @@ pub(super) fn render_tab_agents(
         HitAction::ClearAgents,
     );
 
-    let list_y = y + hdr_h + 7.0 * scale;
-    let list_h = (h - hdr_h - 7.0 * scale).max(24.0);
+    let list_y = y + hdr_h + 8.0 * scale;
+    let list_h = (h - hdr_h - 8.0 * scale).max(40.0);
 
-    // Vorssaint AI Agents: side-by-side status card + active session summary card on top
-    let top_h = 44.0 * scale;
-    let half_gap = 7.0 * scale;
-    let half_w = (w - half_gap) * 0.5;
-    let now = Instant::now();
-    let active_count = state
-        .agents
-        .iter()
-        .filter(|a| now.saturating_duration_since(a.updated_at).as_secs() < 30)
-        .count();
-
-    // Top-left: Hook Listener status card
-    canvas.fill_rounded_rect(x, list_y, half_w, top_h, 9.0 * scale, 9.0 * scale, card_bg);
-    canvas.stroke_rounded_rect(x, list_y, half_w, top_h, 9.0 * scale, 9.0 * scale, hairline, card_border);
-    let st_dot = if active_count > 0 { palette.success } else { palette.accent };
-    canvas.fill_circle(x + 14.0 * scale, list_y + 15.0 * scale, 3.5 * scale, st_dot);
-    canvas.draw_text(
-        &format!("Hook :{}", cfg.ai_hook_port),
-        x + 23.0 * scale,
-        list_y + 7.0 * scale,
-        half_w - 30.0 * scale,
-        16.0 * scale,
-        font,
-        10.5 * scale,
-        true,
-        palette.text_primary,
-        TextAlign::Left,
-    );
-    canvas.draw_text(
-        if active_count > 0 {
-            format!("{active_count} active session(s)")
-        } else {
-            "Listening for agents".to_string()
-        }
-        .as_str(),
-        x + 12.0 * scale,
-        list_y + 23.0 * scale,
-        half_w - 20.0 * scale,
-        15.0 * scale,
-        font,
-        9.5 * scale,
-        false,
-        palette.text_muted,
-        TextAlign::Left,
-    );
-
-    // Top-right: Active Session summary card
-    let sum_x = x + half_w + half_gap;
-    canvas.fill_rounded_rect(sum_x, list_y, half_w, top_h, 9.0 * scale, 9.0 * scale, card_bg);
-    canvas.stroke_rounded_rect(sum_x, list_y, half_w, top_h, 9.0 * scale, 9.0 * scale, hairline, card_border);
-    if let Some(latest) = state.agents.first() {
+    if state.agents.is_empty() {
+        canvas.fill_rounded_rect(x, list_y, w, list_h, 11.0 * scale, 11.0 * scale, card_bg);
+        canvas.stroke_rounded_rect(x, list_y, w, list_h, 11.0 * scale, 11.0 * scale, hairline, card_border);
+        let cy = list_y + list_h * 0.34;
         icons::draw_icon(
             canvas,
             IconId::Terminal,
-            sum_x + 15.0 * scale,
-            list_y + 15.0 * scale,
-            11.0 * scale,
-            palette.text_secondary,
+            x + w * 0.5,
+            cy,
+            16.0 * scale,
+            palette.text_muted,
             1.4 * scale,
         );
         canvas.draw_text(
-            &format!("{} · {}", latest.source, latest.status),
-            sum_x + 25.0 * scale,
-            list_y + 7.0 * scale,
-            half_w - 32.0 * scale,
-            16.0 * scale,
+            "No active AI agent sessions",
+            x + 16.0 * scale,
+            cy + 14.0 * scale,
+            w - 32.0 * scale,
+            18.0 * scale,
             font,
-            10.5 * scale,
-            true,
-            palette.text_primary,
-            TextAlign::Left,
-        );
-        canvas.draw_text(
-            if latest.detail.is_empty() { "Running..." } else { latest.detail.as_str() },
-            sum_x + 12.0 * scale,
-            list_y + 23.0 * scale,
-            half_w - 20.0 * scale,
-            15.0 * scale,
-            font,
-            9.5 * scale,
-            false,
-            palette.text_muted,
-            TextAlign::Left,
-        );
-    } else {
-        canvas.draw_text(
-            "No Active Session",
-            sum_x + 12.0 * scale,
-            list_y + 7.0 * scale,
-            half_w - 24.0 * scale,
-            16.0 * scale,
-            font,
-            10.5 * scale,
+            11.0 * scale,
             true,
             palette.text_secondary,
-            TextAlign::Left,
+            TextAlign::Center,
         );
         canvas.draw_text(
-            "Antigravity · Claude · Codex",
-            sum_x + 12.0 * scale,
-            list_y + 23.0 * scale,
-            half_w - 24.0 * scale,
-            15.0 * scale,
+            "Antigravity · Claude Code · Codex · Hermes",
+            x + 16.0 * scale,
+            cy + 32.0 * scale,
+            w - 32.0 * scale,
+            16.0 * scale,
             font,
-            9.5 * scale,
-            false,
-            palette.text_muted,
-            TextAlign::Left,
-        );
-    }
-
-    let rows_y = list_y + top_h + 7.0 * scale;
-    let rows_h = (list_h - top_h - 7.0 * scale).max(24.0);
-
-    if state.agents.is_empty() {
-        canvas.fill_rounded_rect(x, rows_y, w, rows_h, 10.0 * scale, 10.0 * scale, card_bg);
-        canvas.stroke_rounded_rect(x, rows_y, w, rows_h, 10.0 * scale, 10.0 * scale, hairline, card_border);
-        canvas.draw_text(
-            &format!(
-                "POST 127.0.0.1:{}/agent to stream live agent timeline",
-                cfg.ai_hook_port
-            ),
-            x + 12.0 * scale,
-            rows_y,
-            w - 24.0 * scale,
-            rows_h,
-            font,
-            10.2 * scale,
+            9.6 * scale,
             false,
             palette.text_muted,
             TextAlign::Center,
@@ -746,28 +728,253 @@ pub(super) fn render_tab_agents(
         return;
     }
 
-    let gap = 4.0 * scale;
-    let row_h = ((rows_h - gap * 2.0) / 3.0).clamp(24.0 * scale, 32.0 * scale);
-    let total_agents = state.agents.len();
-    let start = offset.min(total_agents.saturating_sub(3));
+    // Primary spotlight card for the currently active / most recent Agentic App
+    let hero = &state.agents[0];
+    let others_count = state.agents.len().saturating_sub(1);
+    let hero_h = if others_count == 0 {
+        list_h.min(104.0 * scale)
+    } else {
+        60.0 * scale
+    };
+    let hero_hovered = hover_pos.is_some_and(|(hx, hy)| {
+        hx >= x && hx <= x + w && hy >= list_y && hy <= list_y + hero_h
+    });
+    let st_col = agent_status_color(hero, palette);
+    let hero_age = now.saturating_duration_since(hero.updated_at).as_secs();
+    let hero_pulse = if hero_age < 30 {
+        0.55 + 0.45 * pulse_phase.sin()
+    } else {
+        0.45
+    };
 
-    for (slot, ag) in state.agents.iter().skip(start).take(3).enumerate() {
+    canvas.fill_rounded_rect(
+        x,
+        list_y,
+        w,
+        hero_h,
+        11.0 * scale,
+        11.0 * scale,
+        st_col.with_alpha(if hero_hovered { 0.14 } else { 0.08 }),
+    );
+    canvas.stroke_rounded_rect(
+        x,
+        list_y,
+        w,
+        hero_h,
+        11.0 * scale,
+        11.0 * scale,
+        (1.0 * scale).max(hairline),
+        st_col.with_alpha(if hero_hovered { 0.50 } else { 0.24 }),
+    );
+
+    if let Some(ref mut list) = hits {
+        list.push(HitRegion {
+            x,
+            y: list_y,
+            w,
+            h: hero_h,
+            action: HitAction::FocusAgent {
+                source: hero.source.clone(),
+                detail: hero.detail.clone(),
+            },
+        });
+    }
+
+    // Left app icon badge + live pulse dot
+    let icon_sz = 30.0 * scale;
+    let icon_x = x + 11.0 * scale;
+    let icon_y = list_y + 11.0 * scale;
+    canvas.fill_rounded_rect(
+        icon_x,
+        icon_y,
+        icon_sz,
+        icon_sz,
+        8.0 * scale,
+        8.0 * scale,
+        st_col.with_alpha(0.18),
+    );
+    icons::draw_icon(
+        canvas,
+        IconId::Terminal,
+        icon_x + icon_sz * 0.5,
+        icon_y + icon_sz * 0.5,
+        14.0 * scale,
+        st_col,
+        1.5 * scale,
+    );
+    canvas.fill_circle(
+        icon_x + icon_sz - 2.0 * scale,
+        icon_y + 2.0 * scale,
+        4.5 * scale,
+        st_col.with_alpha(0.32 * hero_pulse),
+    );
+    canvas.fill_circle(
+        icon_x + icon_sz - 2.0 * scale,
+        icon_y + 2.0 * scale,
+        2.6 * scale,
+        st_col,
+    );
+
+    let tx = icon_x + icon_sz + 10.0 * scale;
+    let right_hint_w = 82.0 * scale;
+    let name_w = (hero.source.chars().count() as f32 * 7.2 * scale).clamp(62.0 * scale, 130.0 * scale);
+    canvas.draw_text(
+        &hero.source,
+        tx,
+        list_y + 8.0 * scale,
+        name_w,
+        20.0 * scale,
+        font,
+        12.4 * scale,
+        true,
+        palette.text_primary,
+        TextAlign::Left,
+    );
+
+    let st_pill_x = tx + name_w + 6.0 * scale;
+    let st_pill_w = 60.0 * scale;
+    let st_pill_h = 17.0 * scale;
+    let st_pill_y = list_y + 9.5 * scale;
+    canvas.fill_rounded_rect(
+        st_pill_x,
+        st_pill_y,
+        st_pill_w,
+        st_pill_h,
+        6.0 * scale,
+        6.0 * scale,
+        st_col.with_alpha(0.22),
+    );
+    canvas.draw_text(
+        &hero.status,
+        st_pill_x + 3.0 * scale,
+        st_pill_y,
+        st_pill_w - 6.0 * scale,
+        st_pill_h,
+        font,
+        9.4 * scale,
+        true,
+        st_col,
+        TextAlign::Center,
+    );
+
+    if !hero.last_event.is_empty() && !hero.last_event.eq_ignore_ascii_case("update") {
+        let ev_x = st_pill_x + st_pill_w + 6.0 * scale;
+        let ev_max_w = (x + w - right_hint_w - 6.0 * scale - ev_x).max(0.0);
+        if ev_max_w >= 46.0 * scale {
+            let ev_w = ev_max_w.min(92.0 * scale);
+            canvas.fill_rounded_rect(
+                ev_x,
+                st_pill_y,
+                ev_w,
+                st_pill_h,
+                6.0 * scale,
+                6.0 * scale,
+                Rgba::WHITE.with_alpha(0.07),
+            );
+            canvas.draw_text(
+                &hero.last_event,
+                ev_x + 4.0 * scale,
+                st_pill_y,
+                ev_w - 8.0 * scale,
+                st_pill_h,
+                font,
+                9.0 * scale,
+                false,
+                palette.text_secondary,
+                TextAlign::Center,
+            );
+        }
+    }
+
+    let focus_lbl = format!("{} · Focus ↗", format_agent_age(hero_age));
+    canvas.draw_text(
+        &focus_lbl,
+        x + w - right_hint_w - 10.0 * scale,
+        list_y + 8.0 * scale,
+        right_hint_w,
+        20.0 * scale,
+        font,
+        9.5 * scale,
+        hero_hovered,
+        if hero_hovered { palette.text_primary } else { palette.text_muted },
+        TextAlign::Right,
+    );
+
+    let detail_text = if hero.detail.is_empty() {
+        format!("Active in {} — click to switch window", hero.source)
+    } else {
+        hero.detail.clone()
+    };
+    let det_y = list_y + 30.0 * scale;
+    let det_w = (x + w - 12.0 * scale - tx).max(40.0);
+    if others_count == 0 && hero_h >= 78.0 * scale {
+        canvas.draw_text_wrapped(
+            &detail_text,
+            tx,
+            det_y,
+            det_w,
+            (hero_h - 36.0 * scale).max(20.0),
+            font,
+            10.4 * scale,
+            false,
+            palette.text_secondary,
+        );
+    } else {
+        canvas.draw_text(
+            &detail_text,
+            tx,
+            det_y,
+            det_w,
+            20.0 * scale,
+            font,
+            10.2 * scale,
+            false,
+            palette.text_secondary,
+            TextAlign::Left,
+        );
+    }
+
+    if others_count == 0 {
+        return;
+    }
+
+    // Secondary clickable rows for remaining Agentic Apps
+    let rows_y = list_y + hero_h + 7.0 * scale;
+    let rows_h = (list_h - hero_h - 7.0 * scale).max(24.0);
+    let gap = 4.0 * scale;
+    let vis_slots = 2usize;
+    let row_h = ((rows_h - gap) / vis_slots as f32).clamp(24.0 * scale, 32.0 * scale);
+    let start = offset.min(others_count.saturating_sub(vis_slots));
+
+    for (slot, ag) in state.agents.iter().skip(1 + start).take(vis_slots).enumerate() {
         let ry = rows_y + slot as f32 * (row_h + gap);
-        canvas.fill_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, card_bg);
+        let row_hov = hover_pos
+            .is_some_and(|(hx, hy)| hx >= x && hx <= x + w && hy >= ry && hy <= ry + row_h);
+        canvas.fill_rounded_rect(
+            x,
+            ry,
+            w,
+            row_h,
+            9.0 * scale,
+            9.0 * scale,
+            if row_hov { Rgba::WHITE.with_alpha(0.09) } else { card_bg },
+        );
         canvas.stroke_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, hairline, card_border);
+        if let Some(ref mut list) = hits {
+            list.push(HitRegion {
+                x,
+                y: ry,
+                w,
+                h: row_h,
+                action: HitAction::FocusAgent {
+                    source: ag.source.clone(),
+                    detail: ag.detail.clone(),
+                },
+            });
+        }
 
         let age_secs = now.saturating_duration_since(ag.updated_at).as_secs();
-        let st_low = ag.status.to_ascii_lowercase();
-        let st_col = if ag.needs_attention || st_low == "waiting" {
-            palette.warning
-        } else if st_low == "error" || st_low == "failed" {
-            palette.danger
-        } else if st_low == "finished" || st_low == "done" {
-            palette.success
-        } else {
-            palette.accent
-        };
-
+        let row_col = agent_status_color(ag, palette);
         let pulse = if age_secs < 30 {
             0.55 + 0.45 * pulse_phase.sin()
         } else {
@@ -777,9 +984,9 @@ pub(super) fn render_tab_agents(
             x + 12.0 * scale,
             ry + row_h * 0.5,
             5.0 * scale,
-            st_col.with_alpha(0.28 * pulse),
+            row_col.with_alpha(0.28 * pulse),
         );
-        canvas.fill_circle(x + 12.0 * scale, ry + row_h * 0.5, 3.0 * scale, st_col);
+        canvas.fill_circle(x + 12.0 * scale, ry + row_h * 0.5, 3.0 * scale, row_col);
 
         canvas.draw_text(
             &ag.source,
@@ -805,7 +1012,7 @@ pub(super) fn render_tab_agents(
             pill_h,
             6.0 * scale,
             6.0 * scale,
-            st_col.with_alpha(0.20),
+            row_col.with_alpha(0.20),
         );
         canvas.draw_text(
             &ag.status,
@@ -816,14 +1023,15 @@ pub(super) fn render_tab_agents(
             font,
             9.5 * scale,
             true,
-            st_col,
+            row_col,
             TextAlign::Center,
         );
 
         let det_x = pill_x + pill_w + 8.0 * scale;
         let det_w = (x + w - 52.0 * scale - det_x).max(30.0);
+        let row_det = if ag.detail.is_empty() { &ag.last_event } else { &ag.detail };
         canvas.draw_text(
-            &ag.detail,
+            row_det,
             det_x,
             ry,
             det_w,
@@ -835,11 +1043,7 @@ pub(super) fn render_tab_agents(
             TextAlign::Left,
         );
 
-        let age_lbl = if age_secs < 60 {
-            format!("{age_secs}s")
-        } else {
-            format!("{}m", age_secs / 60)
-        };
+        let age_lbl = format_agent_age(age_secs);
         canvas.draw_text(
             &age_lbl,
             x + w - 48.0 * scale,
@@ -849,11 +1053,20 @@ pub(super) fn render_tab_agents(
             font,
             9.5 * scale,
             false,
-            palette.text_muted,
+            if row_hov { palette.text_primary } else { palette.text_muted },
             TextAlign::Right,
         );
     }
-    draw_list_scrollbar(canvas, x + w + 0.5 * scale, rows_y, rows_h, start, 3, total_agents, scale);
+    draw_list_scrollbar(
+        canvas,
+        x + w + 0.5 * scale,
+        rows_y,
+        rows_h,
+        start,
+        vis_slots,
+        others_count,
+        scale,
+    );
 }
 
 // --- Tab 10: Audio Mixer ---

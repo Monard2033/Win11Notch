@@ -12,7 +12,7 @@ use crate::state::{AppState, LyricsState};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
-const USER_AGENT: &str = "Win11Notch/0.4.0 (https://github.com/Monard2033/Win11Notch)";
+const USER_AGENT: &str = "Win11Notch/0.4.6 (https://github.com/Monard2033/Win11Notch)";
 /// Slight lookahead (80 ms) so each lyric line renders just before the vocal hits.
 pub const LYRIC_LEAD_SEC: f64 = 0.08;
 

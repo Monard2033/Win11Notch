@@ -364,25 +364,141 @@ fn activate_inner(
     false
 }
 
+fn focus_hwnd(hwnd: HWND) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = ShowWindow(
+            hwnd,
+            if IsIconic(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Extract a project/workspace folder name from an agent detail string (e.g.
+/// `c:\Users\Monard\.openclaw\workspace\Projects\Tiziana` -> `Some("Tiziana")`).
+fn extract_workspace_hint(detail: &str) -> Option<String> {
+    let trimmed = detail.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        let seg = trimmed
+            .rsplit(['\\', '/'])
+            .find(|s| !s.trim().is_empty())?
+            .trim();
+        if seg.chars().count() >= 2 {
+            return Some(seg.to_string());
+        }
+    }
+    None
+}
+
+fn agent_window_match_score(app: &RunningApp, source: &str) -> u8 {
+    let src_low = source.trim().to_ascii_lowercase();
+    if src_low.is_empty() {
+        return 0;
+    }
+    let stem = Path::new(&app.exe_path)
+        .file_stem()
+        .and_then(|st| st.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let title_low = app.title.to_ascii_lowercase();
+
+    // Exact or direct executable / title match
+    if (!stem.is_empty() && (stem == src_low || src_low.contains(&stem) || stem.contains(&src_low)))
+        || (!title_low.is_empty() && title_low.contains(&src_low))
+    {
+        return 2;
+    }
+
+    // Well-known AI agent host executables
+    let direct_hosts: &[&str] = match src_low.as_str() {
+        "antigravity" | "gemini" => &["antigravity"],
+        "claude code" | "claude" | "claude-code" => &["claude"],
+        "codex" => &["codex"],
+        "hermes" => &["hermes"],
+        "cursor" => &["cursor"],
+        "windsurf" => &["windsurf"],
+        _ => &[],
+    };
+    if direct_hosts.iter().any(|h| stem == *h) {
+        return 2;
+    }
+
+    // CLI / IDE host fallbacks for terminal-based AI agents
+    if matches!(
+        src_low.as_str(),
+        "claude code" | "claude" | "claude-code" | "codex" | "hermes" | "custom"
+    ) && matches!(
+        stem.as_str(),
+        "windowsterminal" | "wt" | "pwsh" | "powershell" | "cmd" | "code" | "antigravity" | "cursor"
+    ) {
+        return 1;
+    }
+
+    0
+}
+
+pub fn find_matching_agent_window(
+    source: &str,
+    detail: &str,
+    running_apps: &[RunningApp],
+) -> Option<isize> {
+    let ws_hint = extract_workspace_hint(detail)
+        .map(|h| normalize_match_text(&h))
+        .filter(|h| h.chars().count() >= 2);
+
+    let mut best: Option<(u8, u8, u8, isize)> = None;
+    for app in running_apps {
+        let app_score = agent_window_match_score(app, source);
+        if app_score == 0 {
+            continue;
+        }
+        let title_norm = normalize_match_text(&app.title);
+        let ws_match = ws_hint
+            .as_deref()
+            .is_some_and(|hint| title_norm.contains(hint)) as u8;
+        let not_min = (!app.is_minimized) as u8;
+        let rank = (ws_match, app_score, not_min);
+        if best.is_none_or(|(bw, bs, bm, _)| rank > (bw, bs, bm)) {
+            best = Some((ws_match, app_score, not_min, app.hwnd));
+        }
+    }
+    best.map(|(_, _, _, hwnd)| hwnd)
+}
+
+/// Focus the running window corresponding to an AI Agent session (`source` + workspace `detail`).
+pub fn focus_agent_app(source: &str, detail: &str, running_apps: &[RunningApp]) -> bool {
+    if let Some(hwnd_val) = find_matching_agent_window(source, detail, running_apps) {
+        focus_hwnd(HWND(hwnd_val as *mut c_void));
+        return true;
+    }
+
+    // Refresh live window enumeration when Taskbar cache is empty or stale
+    let fresh = crate::win32::taskbar_ctrl::enumerate_running_apps();
+    if let Some(hwnd_val) = find_matching_agent_window(source, detail, &fresh) {
+        focus_hwnd(HWND(hwnd_val as *mut c_void));
+        return true;
+    }
+    false
+}
+
 fn focus_or_launch_fallback(
     app: &str,
     title: &str,
     activation: Option<&NotificationActivation>,
     running_apps: &[RunningApp],
 ) {
-    if let Some(hwnd_val) = find_matching_window(app, title, running_apps) {
-        let hwnd = HWND(hwnd_val as *mut c_void);
-        unsafe {
-            let _ = ShowWindow(
-                hwnd,
-                if IsIconic(hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                },
-            );
-            let _ = SetForegroundWindow(hwnd);
-        }
+    if let Some(hwnd_val) = find_matching_window(app, title, running_apps)
+        .or_else(|| find_matching_agent_window(app, title, running_apps))
+    {
+        focus_hwnd(HWND(hwnd_val as *mut c_void));
         return;
     }
 
@@ -782,5 +898,47 @@ mod tests {
         );
         assert_eq!(parsed.texts[0], "support@unisim-soft.com");
         assert_eq!(parsed.texts[1], "Raport de lucru zilnic 01.12.2026");
+    }
+
+    #[test]
+    fn matches_agent_window_by_source_and_workspace_hint() {
+        assert_eq!(
+            extract_workspace_hint(r"c:\Users\Monard\.openclaw\workspace\Projects\Tiziana")
+                .as_deref(),
+            Some("Tiziana")
+        );
+        let apps = vec![
+            RunningApp {
+                hwnd: 101,
+                pid: 1,
+                title: "Default Project - Antigravity".to_string(),
+                exe_path: r"C:\Apps\Antigravity\Antigravity.exe".to_string(),
+                exe_name: "Antigravity.exe".to_string(),
+                is_active: true,
+                is_minimized: false,
+                monitor_key: 1,
+                icon_rgba: None,
+            },
+            RunningApp {
+                hwnd: 202,
+                pid: 2,
+                title: "Tiziana - Antigravity".to_string(),
+                exe_path: r"C:\Apps\Antigravity\Antigravity.exe".to_string(),
+                exe_name: "Antigravity.exe".to_string(),
+                is_active: false,
+                is_minimized: false,
+                monitor_key: 1,
+                icon_rgba: None,
+            },
+        ];
+        assert_eq!(
+            find_matching_agent_window(
+                "Antigravity",
+                r"c:\Users\Monard\.openclaw\workspace\Projects\Tiziana",
+                &apps
+            ),
+            Some(202)
+        );
+        assert_eq!(find_matching_agent_window("Antigravity", "", &apps), Some(101));
     }
 }

@@ -450,6 +450,105 @@ impl SettingsTheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MonitorMode {
+    /// One Island + Taskbar on the primary display (default, current behavior).
+    #[default]
+    PrimaryOnly,
+    /// One Island + Taskbar on the first secondary display.
+    SecondaryOnly,
+    /// Island + Taskbar mirrored on every connected display.
+    Both,
+    /// One Island + Taskbar that follows the display under the mouse cursor.
+    FollowCursor,
+}
+
+impl MonitorMode {
+    pub const ALL: [Self; 4] = [
+        Self::Both,
+        Self::PrimaryOnly,
+        Self::SecondaryOnly,
+        Self::FollowCursor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PrimaryOnly => "Primary",
+            Self::SecondaryOnly => "Secondary",
+            Self::Both => "Both",
+            Self::FollowCursor => "Focused",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::PrimaryOnly => "Island + Taskbar only on the primary display",
+            Self::SecondaryOnly => "Island + Taskbar only on the first secondary display",
+            Self::Both => "Mirror the Island + Taskbar on every connected display",
+            Self::FollowCursor => "A single Island + Taskbar follows the active display",
+        }
+    }
+
+    /// Displays that should receive an Island + Taskbar instance, paired with
+    /// whether that instance is the primary one (owner of native taskbar duties).
+    pub fn targets(self) -> Vec<(crate::win32::dpi::MonitorTarget, bool)> {
+        use crate::win32::dpi::MonitorTarget;
+        match self {
+            Self::PrimaryOnly => vec![(MonitorTarget::Primary, true)],
+            Self::SecondaryOnly => {
+                if crate::win32::dpi::secondary_monitor().is_some() {
+                    vec![(MonitorTarget::Secondary, false)]
+                } else {
+                    vec![(MonitorTarget::Primary, true)]
+                }
+            }
+            Self::Both => crate::win32::dpi::all_monitors()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, mon)| (MonitorTarget::Index(idx as u8), mon.is_primary))
+                .collect(),
+            Self::FollowCursor => vec![(MonitorTarget::FollowCursor, true)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TaskbarAppsMode {
+    /// Every running app is mirrored on every taskbar (legacy behavior).
+    #[default]
+    AllTaskbars,
+    /// App buttons live only on the taskbar of the display that hosts the window.
+    WindowTaskbar,
+    /// Main taskbar shows everything; other taskbars only their own windows.
+    MainAndWindowTaskbar,
+}
+
+impl TaskbarAppsMode {
+    pub const ALL: [Self; 3] = [
+        Self::AllTaskbars,
+        Self::WindowTaskbar,
+        Self::MainAndWindowTaskbar,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllTaskbars => "All taskbars",
+            Self::WindowTaskbar => "Window's taskbar",
+            Self::MainAndWindowTaskbar => "Main + window",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::AllTaskbars => "Mirror every running app on all taskbars",
+            Self::WindowTaskbar => "Show an app only on the taskbar of the display it runs on",
+            Self::MainAndWindowTaskbar => {
+                "Main taskbar shows every app; other taskbars only their own windows"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -458,6 +557,7 @@ pub struct AppConfig {
 
     // --- General ---
     pub run_at_startup: bool,
+    pub monitor_mode: MonitorMode,
     pub settings_theme: SettingsTheme,
     pub lyrics_enabled: bool,
     pub show_song_title_closed: bool,
@@ -511,6 +611,7 @@ pub struct AppConfig {
     pub taskbar_show_metrics: bool,
     pub taskbar_show_media: bool,
     pub taskbar_show_desktop_btn: bool,
+    pub taskbar_apps_mode: TaskbarAppsMode,
     pub taskbar_pinned_apps: Vec<PinnedApp>,
 
     // --- Panels & Utilities ---
@@ -536,6 +637,8 @@ pub struct AppConfig {
     // --- Gaming / Telemetry Strip ---
     pub hide_in_fullscreen: bool,
     pub hide_in_fullscreen_attached: bool,
+    /// Completely disable (hide) the Island while a fullscreen game is running.
+    pub disable_island_while_gaming: bool,
     pub gamer_overlay_enabled: bool,
     pub gamer_show_everywhere: bool,
     pub gamer_show_fps: bool,
@@ -557,6 +660,7 @@ impl Default for AppConfig {
 
             // General
             run_at_startup: true,
+            monitor_mode: MonitorMode::PrimaryOnly,
             settings_theme: SettingsTheme::System,
             lyrics_enabled: false,
             show_song_title_closed: true,
@@ -610,6 +714,7 @@ impl Default for AppConfig {
             taskbar_show_metrics: false,
             taskbar_show_media: false,
             taskbar_show_desktop_btn: true,
+            taskbar_apps_mode: TaskbarAppsMode::default(),
             taskbar_pinned_apps: default_pinned_apps(),
 
             // Panels & Utilities
@@ -635,6 +740,7 @@ impl Default for AppConfig {
             // Gaming / Telemetry Strip
             hide_in_fullscreen: false,
             hide_in_fullscreen_attached: false,
+            disable_island_while_gaming: false,
             gamer_overlay_enabled: false,
             gamer_show_everywhere: false,
             gamer_show_fps: true,
@@ -661,7 +767,7 @@ impl AppConfig {
         self.open_delay_ms = self.open_delay_ms.clamp(0, 600);
         self.hover_close_delay_ms = self.hover_close_delay_ms.clamp(80, 1000);
         self.tab_scroll_delay_ms = self.tab_scroll_delay_ms.clamp(50, 180);
-        self.taskbar_horizontal_height = self.taskbar_horizontal_height.clamp(35, 100);
+        self.taskbar_horizontal_height = self.taskbar_horizontal_height.clamp(35, 60);
         self.taskbar_vertical_width = self.taskbar_vertical_width.clamp(36, 100);
         self.notification_time_sec = self.notification_time_sec.clamp(2, 30);
         self.clipboard_max_items = self.clipboard_max_items.clamp(10, 200);
@@ -824,6 +930,25 @@ mod tests {
         assert!(MotionMode::Fluid.active_interval_us(280) <= 4_200);
         assert!(MotionMode::Balanced.active_interval_us(280) <= 8_400);
         assert!(MotionMode::BatterySaver.active_interval_us(280) >= 33_000);
+    }
+
+    #[test]
+    fn monitor_mode_resolves_a_sane_instance_set() {
+        let primary_only = MonitorMode::PrimaryOnly.targets();
+        assert_eq!(primary_only.len(), 1);
+        assert!(primary_only[0].1);
+        assert_eq!(MonitorMode::FollowCursor.targets().len(), 1);
+        let both = MonitorMode::Both.targets();
+        assert!(both.len() >= 1);
+        assert_eq!(both.iter().filter(|(_, primary)| *primary).count(), 1);
+    }
+
+    #[test]
+    fn taskbar_apps_mode_defaults_to_mirrored_taskbars() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.taskbar_apps_mode, TaskbarAppsMode::AllTaskbars);
+        assert_eq!(TaskbarAppsMode::ALL.len(), 3);
+        assert_eq!(TaskbarAppsMode::default(), TaskbarAppsMode::AllTaskbars);
     }
 
     #[test]
