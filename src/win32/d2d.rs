@@ -1738,12 +1738,16 @@ impl<'a> Canvas<'a> {
         if text.is_empty() {
             return (0.0, 0.0);
         }
+        let key = measure_key(text, font_family, size, bold, false, max_w, max_h);
+        if let Some(hit) = measure_cache_get(key) {
+            return hit;
+        }
         let Some(fmt) = self.build_text_format(font_family, size, bold, TextAlign::Left, false)
         else {
             return (0.0, 0.0);
         };
         let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        let result = unsafe {
             let Ok(layout) = self
                 .dwrite
                 .CreateTextLayout(&utf16, &fmt, max_w.max(1.0), max_h.max(1.0))
@@ -1756,7 +1760,9 @@ impl<'a> Canvas<'a> {
             } else {
                 (0.0, 0.0)
             }
-        }
+        };
+        measure_cache_put(key, result);
+        result
     }
 
     /// Measure the word-wrapped height of `text` at a given width (used to size
@@ -1772,12 +1778,16 @@ impl<'a> Canvas<'a> {
         if text.is_empty() {
             return (0.0, 0.0);
         }
+        let key = measure_key(text, font_family, size, bold, true, max_w, 10_000.0);
+        if let Some(hit) = measure_cache_get(key) {
+            return hit;
+        }
         let Some(fmt) = self.build_text_format(font_family, size, bold, TextAlign::Left, true)
         else {
             return (0.0, 0.0);
         };
         let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        let result = unsafe {
             let Ok(layout) =
                 self.dwrite
                     .CreateTextLayout(&utf16, &fmt, max_w.max(1.0), 10_000.0)
@@ -1790,7 +1800,9 @@ impl<'a> Canvas<'a> {
             } else {
                 (0.0, 0.0)
             }
-        }
+        };
+        measure_cache_put(key, result);
+        result
     }
 
     /// Draw a straight-alpha RGBA8 bitmap into `(dst_x, dst_y, dst_w, dst_h)`, converting to
@@ -2280,4 +2292,50 @@ fn hash_radial_key(center: Rgba, edge: Rgba) -> u64 {
         h = fnv1a_bytes(h, &v.to_le_bytes());
     }
     h
+}
+
+// ---------------------------------------------------------------------------
+// Text measurement cache. Lists (notifications, clipboard, start search) measure
+// the same strings every frame; a DirectWrite layout per string per frame made
+// long lists drop to ~20 fps. Results depend only on the inputs hashed below.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static MEASURE_CACHE: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::with_capacity(512));
+}
+
+fn measure_key(
+    text: &str,
+    family: &str,
+    size: f32,
+    bold: bool,
+    wrapped: bool,
+    max_w: f32,
+    max_h: f32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    family.hash(&mut h);
+    size.max(6.0).to_bits().hash(&mut h);
+    bold.hash(&mut h);
+    wrapped.hash(&mut h);
+    max_w.max(1.0).to_bits().hash(&mut h);
+    max_h.max(1.0).to_bits().hash(&mut h);
+    h.finish()
+}
+
+fn measure_cache_get(key: u64) -> Option<(f32, f32)> {
+    MEASURE_CACHE.with(|c| c.borrow().get(&key).copied())
+}
+
+fn measure_cache_put(key: u64, value: (f32, f32)) {
+    MEASURE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        map.insert(key, value);
+    });
 }

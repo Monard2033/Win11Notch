@@ -1383,18 +1383,45 @@ pub fn find_app_window(pid: u32) -> Option<isize> {
         if (ex & WS_EX_TOOLWINDOW.0) != 0 {
             return BOOL(1);
         }
+        // Only windows the app itself is showing (visible or minimized). Never
+        // un-hide a hidden window: it is either an internal helper or a main
+        // window the toolkit only repaints when the app shows it itself.
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        // Owned by a visible window = a dialog/popup. WPF/WinForms main windows
+        // with ShowInTaskbar=false are owned by an invisible parking window.
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if !owner.0.is_null() && IsWindowVisible(owner).as_bool() {
+            return BOOL(1);
+        }
+        let minimized = IsIconic(hwnd).as_bool();
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return BOOL(1);
         }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        if width <= 100 || height <= 80 {
+        if !minimized && (width <= 100 || height <= 80) {
             return BOOL(1);
         }
-        let visible = IsWindowVisible(hwnd).as_bool();
+        // A real main window has a caption; untitled visible windows are toolkit
+        // helpers (e.g. Qt's ThemeChangeObserverWindow).
         let title_len = GetWindowTextLengthW(hwnd);
-        let mut score = if visible { 100 } else { 50 };
+        if title_len == 0 || class.contains("observer") {
+            return BOOL(1);
+        }
+        let mut score = 100;
         if title_len > 0 {
             score += 10;
         }
@@ -2012,8 +2039,55 @@ pub fn activate_background_app(pid: u32, exe_path: &str) {
             return;
         }
     }
+    // The app lives only in the tray. Launch it again, as the Start menu would:
+    // single-instance apps (Telegram, Viber, Discord, Steam...) hand the request
+    // to the running instance, which shows its own window with its own code
+    // (some keep the hidden window DWM-cloaked, which no outside call can undo).
+    // Packaged (Store) apps must be launched through their AppUserModelID.
+    if let Some(aumid) = process_app_user_model_id(pid) {
+        launch_exe(&format!("shell:AppsFolder\\{aumid}"));
+        return;
+    }
     if !exe_path.trim().is_empty() {
-        launch_exe(exe_path);
+        launch_exe_in_dir(exe_path);
+    }
+}
+
+/// AppUserModelID of a packaged (MSIX / Store) process, `None` for desktop apps.
+fn process_app_user_model_id(pid: u32) -> Option<String> {
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut len = 512u32;
+        let mut buf = vec![0u16; len as usize];
+        let rc = GetApplicationUserModelId(handle, &mut len, PWSTR(buf.as_mut_ptr()));
+        let _ = CloseHandle(handle);
+        if rc.is_err() || len == 0 {
+            return None;
+        }
+        let text = from_wide_null(&buf[..(len as usize).min(buf.len())]);
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
+/// Launch an executable with its own folder as the working directory (tray
+/// apps often resolve resources relative to it).
+fn launch_exe_in_dir(exe_path: &str) {
+    let trimmed = exe_path.trim();
+    let dir = Path::new(trimmed)
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (file_w, dir_w) = (to_wide(trimmed), to_wide(&dir));
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR::null(),
+            if dir.is_empty() { PCWSTR::null() } else { PCWSTR(dir_w.as_ptr()) },
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -2438,5 +2512,18 @@ fn send_key_chord(keys: &[VIRTUAL_KEY]) {
     }
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(test)]
+mod background_apps_live {
+    #[test]
+    #[ignore]
+    fn list() {
+        for a in super::enumerate_background_apps() {
+            let aumid = super::process_app_user_model_id(a.pid);
+            let win = super::find_app_window(a.pid);
+            eprintln!("{} | pid {} | {} | aumid {:?} | window {:?}", a.name, a.pid, a.exe_path, aumid, win);
+        }
     }
 }

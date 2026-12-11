@@ -28,6 +28,22 @@ Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Det
 - **Live AI Coding Agent Hooks (`127.0.0.1:47824`)**
   - Local HTTP JSON hook server (`POST /agent`, `GET /health`) for Antigravity, Claude Code, Codex, and Hermes, featuring a full-width active app spotlight card, workspace-aware click-to-focus on agent cards and banners, and a compact header hooks badge.
 
+## Background Apps: how a click opens an app
+
+Tray apps hide their windows in different ways, and forcing a hidden window visible from outside breaks them. The panel used to do that, which caused these failures:
+
+- **Viber showed a blank white window.** The window NotchMonard picked was an internal Qt helper window (`Qt…ThemeChangeObserverWindow`) with no content.
+- **Volumey showed a white window.** It was the real WPF window, but WPF still considered it hidden, so it never painted it.
+- **Telegram did nothing.** When it sits in the tray, Telegram keeps its window "visible" but DWM-cloaks it itself (`DWMWA_CLOAKED = 1`). Bringing that window forward from outside has no visible effect.
+
+What a click in Background Apps does now (`activate_background_app` in `src/win32/taskbar_ctrl.rs`):
+
+1. If the app has a real window that is open or minimized, the window is brought forward. A real window is visible, not cloaked, has a title, and is not a dialog of another visible window. Hidden windows are never made visible.
+2. Otherwise the app is launched again, the way the Start menu does it. Single-instance apps (Telegram, Viber, Discord, Steam…) pass the request to the running instance, which shows its own window with its own code. Packaged/Store apps (e.g. Volumey) are launched through their AppUserModelID (`shell:AppsFolder\<AUMID>`).
+3. The panel closes after an app is opened.
+
+The same logic runs when you click a notification from an app that lives in the tray.
+
 ## Architecture
 
 | Layer | Modules | Role |

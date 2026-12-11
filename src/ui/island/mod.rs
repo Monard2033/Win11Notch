@@ -545,6 +545,8 @@ struct IslandInner {
     /// only moves the target; `step_tick` eases toward it) and the renderer's max.
     clip_scroll_y: f32,
     clip_scroll_target: Option<f32>,
+    /// Wheel target the notifications list glides toward.
+    notif_scroll_target: Option<f32>,
     /// Wheel accumulator for index-based lists (Files, Mixer, Downloads, ...):
     /// touchpad micro-deltas add up to one row per full notch instead of
     /// one row per message.
@@ -697,6 +699,7 @@ impl IslandWindow {
             files_offset: 0,
             clip_scroll_y: 0.0,
             clip_scroll_target: None,
+            notif_scroll_target: None,
             list_wheel_accum: 0.0,
             list_wheel_at: None,
             clip_max_scroll_y: Cell::new(0.0),
@@ -854,7 +857,8 @@ impl IslandWindow {
                 || inner.tab_t < 1.0
                 || inner.tab_pill_x.vel.abs() > 0.02
                 || inner.lyric_scroll.vel.abs() > 0.01
-                || inner.clip_scroll_target.is_some();
+                || inner.clip_scroll_target.is_some()
+                || inner.notif_scroll_target.is_some();
         }
         false
     }
@@ -1628,6 +1632,19 @@ impl IslandInner {
             self.lyric_scroll = Spring1::new(0.0);
         }
 
+        // Notifications list: same glide as Clipboard.
+        if let Some(target_raw) = self.notif_scroll_target {
+            let target = target_raw.clamp(0.0, self.notif_max_scroll_y.get().max(0.0));
+            if cfg.reduce_motion || (target - self.notif_scroll_y).abs() < 0.5 {
+                self.notif_scroll_y = target;
+                self.notif_scroll_target = None;
+            } else {
+                let alpha = 1.0 - (-dt.clamp(0.001, 0.05) * 16.0).exp();
+                self.notif_scroll_y += (target - self.notif_scroll_y) * alpha;
+            }
+            self.local_dirty = true;
+        }
+
         // Clipboard vertical scroll: exponential glide toward the wheel target.
         if let Some(target_raw) = self.clip_scroll_target {
             let target = target_raw.clamp(0.0, self.clip_max_scroll_y.get().max(0.0));
@@ -2348,14 +2365,19 @@ impl IslandInner {
                         }
                     }
                     IslandTab::Notifications => {
+                        // Proportional, capped, gliding scroll (see Clipboard below).
                         let max_s = self.notif_max_scroll_y.get();
                         if max_s > 0.5 && delta != 0 {
-                            let notches = (delta as f32) / 120.0;
-                            let step = 44.0 * dpi_scale;
+                            let notches = (delta as f32 / 120.0).clamp(-1.0, 1.0);
+                            let step = NOTIF_WHEEL_STEP_PX * dpi_scale;
+                            let lead_cap = NOTIF_WHEEL_MAX_LEAD_PX * dpi_scale;
                             let dir = if reverse_scroll { 1.0 } else { -1.0 };
-                            let next = (self.notif_scroll_y + notches * dir * step).clamp(0.0, max_s);
-                            if (next - self.notif_scroll_y).abs() > 0.1 {
-                                self.notif_scroll_y = next;
+                            let base = self.notif_scroll_target.unwrap_or(self.notif_scroll_y);
+                            let next = (base + notches * dir * step)
+                                .clamp(self.notif_scroll_y - lead_cap, self.notif_scroll_y + lead_cap)
+                                .clamp(0.0, max_s);
+                            if (next - base).abs() > 0.05 {
+                                self.notif_scroll_target = Some(next);
                                 self.local_dirty = true;
                             }
                         }
@@ -2839,6 +2861,7 @@ impl IslandInner {
             }
             HitAction::ClearAllNotifications => {
                 self.notif_scroll_y = 0.0;
+                self.notif_scroll_target = None;
                 self.notif_app_filter = None;
                 notifications::clear_all(&self.state);
             }
@@ -2846,11 +2869,13 @@ impl IslandInner {
                 if self.notif_app_filter != app {
                     self.notif_app_filter = app;
                     self.notif_scroll_y = 0.0;
+                self.notif_scroll_target = None;
                     self.local_dirty = true;
                 }
             }
             HitAction::ToggleNotifViewMode => {
                 self.notif_scroll_y = 0.0;
+                self.notif_scroll_target = None;
                 if let Ok(mut s) = self.state.lock() {
                     s.config.notification_view_mode = s.config.notification_view_mode.toggle();
                     let _ = s.config.save();
@@ -3647,6 +3672,8 @@ fn classify_wheel_zone(
 /// Clipboard wheel tuning (logical px): distance per full wheel notch and the
 /// furthest the glide target may run ahead of the visible scroll position.
 const CLIP_WHEEL_STEP_PX: f32 = 40.0;
+const NOTIF_WHEEL_STEP_PX: f32 = 48.0;
+const NOTIF_WHEEL_MAX_LEAD_PX: f32 = 140.0;
 const CLIP_WHEEL_MAX_LEAD_PX: f32 = 96.0;
 
 fn scroll_list_offset(
