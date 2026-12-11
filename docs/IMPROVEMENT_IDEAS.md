@@ -51,6 +51,15 @@ Rezultatul analizei pe tot proiectul. Secțiunea 1 e deja implementată; restul 
   - fișierele modificate recent sunt puse mai sus;
   - ultimul rând deschide căutarea completă în Explorer (`search-ms:`).
 - **Iconițe reale** în toate rezultatele căutării din Start.
+## 1d. Runda a patra: Background Apps și notificări
+
+- **Background Apps deschide fereastra originală a aplicației.** Înainte, NotchMonard făcea vizibile cu forța ferestre ascunse ale aplicației: helper-ul Qt al Viber, fereastra WPF a Volumey (de aici fereastra albă). La Telegram focusa fereastra ascunsă de aplicația însăși (DWM-cloaked), deci nu se întâmpla nimic. Acum:
+  1. dacă aplicația are o fereastră reală vizibilă sau minimizată (cu titlu, nu e cloaked, nu e dialog), o aduce în față;
+  2. altfel, repornește aplicația, cum face Start-ul: aplicațiile cu o singură instanță (Telegram, Viber, Discord, Steam) își arată singure fereastra. Aplicațiile din Store (Volumey) sunt pornite prin AppUserModelID;
+  3. panoul se închide după ce ai ales o aplicație.
+  - Verificat: Viber, Volumey, Telegram (din tray) și Process Lasso se deschid cu interfața lor.
+  - Același mecanism e folosit și la click pe o notificare de la o aplicație din tray.
+- **Notificări fluide.** Înălțimea fiecărui card era măsurată din nou cu DirectWrite la fiecare cadru (50 de card-uri), iar scroll-ul sărea câte 44 px. Acum măsurătorile textului sunt păstrate în cache (valabil pentru toate listele), iar scroll-ul e proporțional și animat, ca în Clipboard.
 ## 2. Probleme găsite, încă nereparate
 
 - **`WM_MOUSEHWHEEL` nu e tratat nicăieri.** Scroll-ul orizontal de pe touchpad nu face nimic.

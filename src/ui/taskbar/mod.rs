@@ -1559,6 +1559,9 @@ impl TaskbarInner {
                 } else {
                     activate_background_app(pid, &exe_path);
                 }
+                // The panel is a launcher: close it once an app was opened.
+                self.apps_panel_open = false;
+                self.apps_panel_anchor = None;
                 self.local_dirty = true;
                 self.redraw();
             }
