@@ -13,8 +13,10 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
   - During fullscreen games, tick rate automatically drops to **30Hz**, hidden Island rendering is skipped, foreground window checks are signature-cached, and heavy background pollers (Taskbar enumeration, System Monitor, SMTC, WASAPI) are gated.
 - **Multi-Monitor Dedupe & Display Watchdog:**
   - Added per-monitor Island/Taskbar deduplication, preserved `MonitorTarget` bindings across temporary display disconnects, and a 2-second physical monitor watchdog to prevent overlapping Island instances after GPU driver resets or reconnects.
-- **"Disable Notch while gaming" (`Settings → Island`):**
-  - Added an opt-in blackout toggle under **Interaction & Behavior** that completely hides the Island during fullscreen games and restores it cleanly when exiting.
+- **"Disable Notch while gaming" (`Settings → Gaming`, ON by default):**
+  - Automatically hides the Island completely during fullscreen games (preventing accidental hover-open in FPS/mouse games) and restores it cleanly when exiting.
+- **Instant Logon Startup (`src/services/quick_tools.rs`):**
+  - Switched `Run at startup` to a zero-delay Windows Task Scheduler `LogonTrigger` (`Delay=PT0S`, `Priority=5`), eliminating Explorer's ~10s `CurrentVersion\Run` startup delay.
 - **Popup-Safe Fullscreen Stealth (`src/win32/dpi.rs`):**
   - Context menus, emoji reaction bars, dropdowns, and owned modal dialogs inside fullscreen/maximized apps (e.g. Telegram Desktop right-click menus) now resolve the underlying parent window via `GW_OWNER` / `GA_ROOTOWNER` and Z-order traversal so the Notch stays in stealth mode.
 - **AI Agents Tab Spotlight & Workspace Click-to-Focus (`src/ui/island/tabs_secondary.rs`, `src/services/wpn_activate.rs`):**

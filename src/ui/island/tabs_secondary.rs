@@ -527,7 +527,7 @@ pub(super) fn render_tab_scratchpad(
     let bw = (w - 18.0 * scale) / 4.0;
     let btns = [
         (IconId::Clipboard, "Paste Clip", false, HitAction::ScratchPasteClip),
-        (IconId::Sparkles, "Copy Note", false, HitAction::ScratchCopy),
+        (IconId::Copy, "Copy Note", false, HitAction::ScratchCopy),
         (IconId::Trash, "Clear", false, HitAction::ScratchClear),
         (IconId::Download, "Save", true, HitAction::ScratchSave),
     ];

@@ -235,8 +235,9 @@ impl MusicProgressStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClipboardViewMode {
+    #[default]
     Cards,
     Compact,
 }
@@ -611,6 +612,8 @@ pub struct AppConfig {
     pub taskbar_show_metrics: bool,
     pub taskbar_show_media: bool,
     pub taskbar_show_desktop_btn: bool,
+    /// Combine windows of the same app into one button with a count badge.
+    pub taskbar_group_windows: bool,
     pub taskbar_apps_mode: TaskbarAppsMode,
     pub taskbar_pinned_apps: Vec<PinnedApp>,
 
@@ -619,6 +622,8 @@ pub struct AppConfig {
     pub notification_time_sec: u32,
     pub notifications_clock_times: bool,
     pub excluded_notification_apps: Vec<String>,
+    #[serde(default)]
+    pub notification_view_mode: ClipboardViewMode,
     pub files_tab_enabled: bool,
     pub send_to_phone_enabled: bool,
     pub send_to_phone_port: u16,
@@ -714,6 +719,7 @@ impl Default for AppConfig {
             taskbar_show_metrics: false,
             taskbar_show_media: false,
             taskbar_show_desktop_btn: true,
+            taskbar_group_windows: true,
             taskbar_apps_mode: TaskbarAppsMode::default(),
             taskbar_pinned_apps: default_pinned_apps(),
 
@@ -722,6 +728,7 @@ impl Default for AppConfig {
             notification_time_sec: 5,
             notifications_clock_times: false,
             excluded_notification_apps: Vec::new(),
+            notification_view_mode: ClipboardViewMode::Cards,
             files_tab_enabled: true,
             send_to_phone_enabled: true,
             send_to_phone_port: 47829,
@@ -740,7 +747,7 @@ impl Default for AppConfig {
             // Gaming / Telemetry Strip
             hide_in_fullscreen: false,
             hide_in_fullscreen_attached: false,
-            disable_island_while_gaming: false,
+            disable_island_while_gaming: true,
             gamer_overlay_enabled: false,
             gamer_show_everywhere: false,
             gamer_show_fps: true,

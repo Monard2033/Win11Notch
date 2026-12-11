@@ -1,8 +1,11 @@
 use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -101,6 +104,36 @@ pub fn lock_workstation() {
     unsafe {
         let _ = LockWorkStation();
     }
+}
+
+/// Session / power commands offered by the Start menu power row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerCommand {
+    Sleep,
+    Restart,
+    ShutDown,
+    SignOut,
+}
+
+/// Run a power command. Restart / shut down / sign out use `shutdown.exe`, which
+/// gives apps the normal chance to save; sleep goes through `SetSuspendState`.
+pub fn run_power_command(cmd: PowerCommand) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let args: &[&str] = match cmd {
+        PowerCommand::Sleep => {
+            unsafe {
+                let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+            }
+            return;
+        }
+        PowerCommand::Restart => &["/r", "/t", "0"],
+        PowerCommand::ShutDown => &["/s", "/t", "0"],
+        PowerCommand::SignOut => &["/l"],
+    };
+    let _ = Command::new("shutdown.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 /// Silently empty the Windows Recycle Bin across all drives.
@@ -215,67 +248,200 @@ pub fn probe_obs_websocket(port: u16) -> bool {
 const RUN_SUBKEY: windows::core::PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: windows::core::PCWSTR = w!("Win11Notch");
+const LEGACY_RUN_VALUE_NAME: windows::core::PCWSTR = w!("NotchMonard");
+const STARTUP_TASK_NAME: &str = "Win11Notch";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Enable or disable running Win11Notch at Windows user logon via
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Win11Notch`.
-pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build Task Scheduler XML for immediate logon startup (`Delay=PT0S`, `Priority=5`),
+/// bypassing Windows Explorer's ~10s `CurrentVersion\Run` startup throttle.
+fn build_startup_task_xml(exe_path: &Path) -> String {
+    let cmd = xml_escape(&format!("\"{}\"", exe_path.display()));
+    let work_dir = exe_path
+        .parent()
+        .map(|p| xml_escape(&p.display().to_string()))
+        .unwrap_or_default();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT0S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{cmd}</Command>
+      <WorkingDirectory>{work_dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>"#
+    )
+}
+
+fn is_scheduled_task_current(exe_path: &Path) -> bool {
+    let Ok(out) = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", STARTUP_TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    let exe_str = exe_path.display().to_string();
+    xml.contains(&exe_str) && xml.contains("<Delay>PT0S</Delay>")
+}
+
+fn remove_run_registry_entries() {
     unsafe {
         let mut hkey = HKEY::default();
-        if enabled {
-            let open_res = RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                RUN_SUBKEY,
-                0,
-                KEY_READ | KEY_WRITE,
-                &mut hkey,
-            );
-            if open_res.is_err() {
-                let create_res = RegCreateKeyW(HKEY_CURRENT_USER, RUN_SUBKEY, &mut hkey);
-                if create_res.is_err() {
-                    return Err(format!(
-                        "Failed to open or create Run registry key: {create_res:?}"
-                    ));
-                }
-            }
-
-            let exe_path = std::env::current_exe()
-                .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
-            let quoted = format!("\"{}\"", exe_path.display());
-            let bytes: Vec<u8> = quoted
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .flat_map(|u| u.to_le_bytes())
-                .collect();
-
-            let set_res = RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(&bytes));
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey).is_ok() {
+            let _ = RegDeleteValueW(hkey, RUN_VALUE_NAME);
+            let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
             let _ = RegCloseKey(hkey);
-            if set_res.is_err() {
-                return Err(format!("Failed to write Run registry value: {set_res:?}"));
-            }
-            Ok(())
-        } else {
-            let open_res = RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                RUN_SUBKEY,
-                0,
-                KEY_WRITE,
-                &mut hkey,
-            );
-            if open_res.is_err() {
-                return Ok(());
-            }
-            let del_res = RegDeleteValueW(hkey, RUN_VALUE_NAME);
-            let _ = RegCloseKey(hkey);
-            if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
-                return Err(format!("Failed to delete Run registry value: {del_res:?}"));
-            }
-            Ok(())
         }
     }
 }
 
-/// Return `true` if `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Win11Notch` is present.
+fn write_run_registry_fallback(exe_path: &Path) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let open_res = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        );
+        if open_res.is_err() {
+            let create_res = RegCreateKeyW(HKEY_CURRENT_USER, RUN_SUBKEY, &mut hkey);
+            if create_res.is_err() {
+                return Err(format!(
+                    "Failed to open or create Run registry key: {create_res:?}"
+                ));
+            }
+        }
+        let quoted = format!("\"{}\"", exe_path.display());
+        let bytes: Vec<u8> = quoted
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let set_res = RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(&bytes));
+        let _ = RegCloseKey(hkey);
+        if set_res.is_err() {
+            return Err(format!("Failed to write Run registry value: {set_res:?}"));
+        }
+        Ok(())
+    }
+}
+
+/// Enable or disable running Win11Notch immediately at Windows user logon.
+///
+/// Uses a Task Scheduler `LogonTrigger` (`Delay=PT0S`, `Priority=5`) so Win11Notch
+/// launches as soon as the desktop session initializes instead of waiting ~10s for
+/// Explorer's `CurrentVersion\Run` startup delay; falls back to `HKCU\...\Run` if needed.
+pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let exe_path = std::env::current_exe()
+            .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
+
+        if is_scheduled_task_current(&exe_path) {
+            remove_run_registry_entries();
+            return Ok(());
+        }
+
+        let xml = build_startup_task_xml(&exe_path);
+        let xml_path = std::env::temp_dir().join("Win11Notch_startup_task.xml");
+        let utf16_bytes: Vec<u8> = [0xFFu8, 0xFEu8]
+            .into_iter()
+            .chain(xml.encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
+
+        if std::fs::write(&xml_path, utf16_bytes).is_ok() {
+            let status = Command::new("schtasks.exe")
+                .args([
+                    "/Create",
+                    "/TN",
+                    STARTUP_TASK_NAME,
+                    "/XML",
+                    &xml_path.display().to_string(),
+                    "/F",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = std::fs::remove_file(&xml_path);
+            if status.is_ok_and(|s| s.success()) {
+                // Remove delayed HKCU\...\Run entries so Windows doesn't launch a second copy 10s later.
+                remove_run_registry_entries();
+                return Ok(());
+            }
+        }
+
+        write_run_registry_fallback(&exe_path)
+    } else {
+        let _ = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", STARTUP_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        remove_run_registry_entries();
+        Ok(())
+    }
+}
+
+/// Return `true` if either the instant `Win11Notch` Scheduled Task or `HKCU\...\Run\Win11Notch` is present.
 pub fn is_run_at_startup_enabled() -> bool {
+    if Command::new("schtasks.exe")
+        .args(["/Query", "/TN", STARTUP_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return true;
+    }
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_READ, &mut hkey).is_err() {
@@ -293,5 +459,19 @@ pub fn is_run_at_startup_enabled() -> bool {
         );
         let _ = RegCloseKey(hkey);
         res.is_ok() && data_len > 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_task_xml_uses_zero_delay_logon_trigger_and_escapes_path() {
+        let xml = build_startup_task_xml(Path::new(r"C:\Program Files\Win11Notch\Win11Notch.exe"));
+        assert!(xml.contains("<Delay>PT0S</Delay>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<Priority>5</Priority>"));
+        assert!(xml.contains(r"&quot;C:\Program Files\Win11Notch\Win11Notch.exe&quot;"));
     }
 }

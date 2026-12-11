@@ -129,7 +129,7 @@ impl GamerOverlayWindow {
             Ok(mut s) => {
                 let d = s.dirty_overlay;
                 s.dirty_overlay = false;
-                (s.config.clone(), s.stats.clone(), s.fullscreen_detected, d)
+                (s.config.clone(), s.stats.clone(), s.any_fullscreen(), d)
             }
             Err(_) => return,
         };

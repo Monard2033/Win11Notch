@@ -74,18 +74,23 @@ pub fn draw_island_preview(
         .position(|&t| t == state.active_tab)
         .unwrap_or(0) as f32;
 
+    let preview_max_scroll = std::cell::Cell::new(0.0);
     let view = LocalUiView {
         sys_sub_tab: SysSubTab::Overview,
         show_qr: false,
         qr_matrix: None,
-        notif_offset: 0,
+        notif_scroll_y: 0.0,
+        notif_max_scroll_y: &preview_max_scroll,
+        notif_app_filter: None,
         files_offset: 0,
-        clip_offset: 0,
+        clip_scroll_y: 0.0,
+        clip_max_scroll_y: &preview_max_scroll,
         clip_filter: ClipboardFilter::All,
         sys_offset: 0,
         agents_offset: 0,
         mixer_offset: 0,
         downloads_offset: 0,
+        vpn_offset: 0,
         pulse_phase: 0.9,
         dominant_glow,
         album_palette,
@@ -94,11 +99,11 @@ pub fn draw_island_preview(
         tab_t: 1.0,
         tab_pill_x: active_tab_idx,
         openness: if open { 1.0 } else { 0.0 },
-        orbit_tooltip_t: 0.0,
         stealth_mode: false,
+        notif_banner_hovered: false,
     };
 
-    let snap = RenderSnapshot::from_shared(state);
+    let snap = RenderSnapshot::from_shared(state, 0);
 
     render_island_surface(
         canvas,
@@ -210,7 +215,11 @@ pub(super) fn render_island_surface(
         None
     };
     let (border_w, border_col) = if let Some((col, phase)) = notice_pulse {
-        (2.0 * scale, col.with_alpha(0.40 + 0.60 * phase))
+        if view.notif_banner_hovered {
+            (2.2 * scale, col.with_alpha(0.76 + 0.24 * phase))
+        } else {
+            (2.0 * scale, col.with_alpha(0.40 + 0.60 * phase))
+        }
     } else {
         (hairline, Rgba::WHITE.with_alpha(0.09))
     };
@@ -431,6 +440,7 @@ pub(super) fn render_island_surface(
             &palette,
             font,
             view.pulse_phase,
+            view.notif_banner_hovered,
             hover_pos,
             hits.as_deref_mut(),
         );
@@ -526,7 +536,6 @@ pub(super) fn render_island_surface(
             h,
             scale,
             openness,
-            view.orbit_tooltip_t,
             font,
             state,
             hover_pos,
@@ -535,11 +544,48 @@ pub(super) fn render_island_surface(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum OrbitTooltipSide {
     Left,
     Right,
     Bottom,
+}
+
+/// Pure geometry helper for permanent orbit button label pills (`+2px` font size -> `23px` pill height).
+/// Returns `(tip_x, tip_y, tip_w, tip_h)` in window-local physical pixels.
+fn compute_orbit_label_rect(
+    cx: f32,
+    cy: f32,
+    r: f32,
+    text_w: f32,
+    side: OrbitTooltipSide,
+    scale: f32,
+    win_w: f32,
+    bottom_step: f32,
+) -> (f32, f32, f32, f32) {
+    let tip_h = 23.0 * scale;
+    let margin = 4.0 * scale;
+    match side {
+        OrbitTooltipSide::Left => {
+            let tip_w = (text_w + 14.0 * scale).max(40.0 * scale);
+            let tip_x = (cx - r - 6.0 * scale - tip_w).max(margin);
+            let tip_y = cy - tip_h * 0.5;
+            (tip_x, tip_y, tip_w, tip_h)
+        }
+        OrbitTooltipSide::Right => {
+            let tip_w = (text_w + 14.0 * scale).max(40.0 * scale);
+            let tip_x = (cx + r + 6.0 * scale).min((win_w - tip_w - margin).max(margin));
+            let tip_y = cy - tip_h * 0.5;
+            (tip_x, tip_y, tip_w, tip_h)
+        }
+        OrbitTooltipSide::Bottom => {
+            let max_w = (bottom_step - 4.0 * scale).max(40.0 * scale);
+            let tip_w = (text_w + 12.0 * scale).clamp(36.0 * scale, max_w);
+            let tip_x = (cx - tip_w * 0.5).clamp(margin, (win_w - tip_w - margin).max(margin));
+            let tip_y = cy + r + 5.0 * scale;
+            (tip_x, tip_y, tip_w, tip_h)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,7 +597,6 @@ fn render_orbit_buttons(
     h: f32,
     scale: f32,
     openness: f32,
-    orbit_tooltip_t: f32,
     font: &str,
     state: &RenderSnapshot,
     hover_pos: Option<(f32, f32)>,
@@ -566,7 +611,7 @@ fn render_orbit_buttons(
     let icon_sz = 23.0 * scale * (0.72 + 0.28 * anim_t);
     let stroke_w = 1.8 * scale;
     let rim_w = (1.0 * scale).max(0.75);
-    let mut hovered_tooltip: Option<(f32, f32, &str, OrbitTooltipSide)> = None;
+    let mut labels: Vec<(f32, f32, &str, OrbitTooltipSide, bool, bool)> = Vec::with_capacity(13);
 
     let draw_orb = |cx: f32, cy: f32, icon: IconId, active: bool, action: HitAction, hits: &mut Option<&mut Vec<HitRegion>>| -> bool {
         let bx = cx - r;
@@ -610,9 +655,8 @@ fn render_orbit_buttons(
         let cy = y + h * (0.16 + frac * 0.68);
         let arc_offset = (if i == 1 { 42.0 } else { 35.0 }) * scale * anim_t;
         let cx = x - arc_offset;
-        if draw_orb(cx, cy, icon, active, action, hits) {
-            hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Left));
-        }
+        let hov = draw_orb(cx, cy, icon, active, action, hits);
+        labels.push((cx, cy, label, OrbitTooltipSide::Left, hov, active));
     }
 
     // Right side: 3 circular buttons staggered in a gentle arc
@@ -631,9 +675,8 @@ fn render_orbit_buttons(
         let cy = y + h * (0.16 + frac * 0.68);
         let arc_offset = (if i == 1 { 42.0 } else { 35.0 }) * scale * anim_t;
         let cx = x + w + arc_offset;
-        if draw_orb(cx, cy, icon, active, action, hits) {
-            hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Right));
-        }
+        let hov = draw_orb(cx, cy, icon, active, action, hits);
+        labels.push((cx, cy, label, OrbitTooltipSide::Right, hov, active));
     }
 
     // Bottom arc: 7 circular buttons evenly spaced along a subtle downward curve
@@ -647,7 +690,8 @@ fn render_orbit_buttons(
         (IconId::Sliders, state.active_tab == IslandTab::Tools, HitAction::SelectTab(IslandTab::Tools), "Tools"),
     ];
     let n = bottom_items.len() as f32;
-    let span = (w - 48.0 * scale).max(220.0 * scale);
+    let span = (w + 36.0 * scale).max(260.0 * scale);
+    let bottom_step = span / (n - 1.0);
     let start_x = x + (w - span) * 0.5;
     for (i, (icon, active, action, label)) in bottom_items.into_iter().enumerate() {
         let t = (i as f32) / (n - 1.0); // 0..1
@@ -655,76 +699,46 @@ fn render_orbit_buttons(
         // Subtle downward curve: deeper at center, slightly higher at edges
         let curve = 1.0 - (2.0 * t - 1.0).powi(2);
         let cy = y + h + (30.0 + 8.0 * curve) * scale * anim_t;
-        if draw_orb(cx, cy, icon, active, action, hits) {
-            hovered_tooltip = Some((cx, cy, label, OrbitTooltipSide::Bottom));
-        }
+        let hov = draw_orb(cx, cy, icon, active, action, hits);
+        labels.push((cx, cy, label, OrbitTooltipSide::Bottom, hov, active));
     }
 
-    // 40ms-debounced soft dark-glass pill tooltip rendered on top of all orbit buttons
-    if orbit_tooltip_t > 0.01 {
-        if let Some((cx, cy, label, side)) = hovered_tooltip {
-            let t = orbit_tooltip_t.clamp(0.0, 1.0);
-            let e = 1.0 - (1.0 - t).powi(3); // easeOutCubic
-            let slide = (1.0 - e) * 4.0 * scale;
-            let font_sz = 10.5 * scale;
-            let (tw, _) =
-                canvas.measure_text(label, font, font_sz, false, 160.0 * scale, 24.0 * scale);
-            let tip_w = (tw + 16.0 * scale).max(36.0 * scale);
-            let tip_h = 20.0 * scale;
-            let tip_r = tip_h * 0.5;
-            let win_w = x * 2.0 + w;
+    // Permanent dark-glass label pills for all 13 orbit buttons (+2px font size: 12.5px)
+    let font_sz = 12.5 * scale;
+    let win_w = x * 2.0 + w;
+    let border_w = (1.0 * scale).max(0.75);
+    canvas.set_alpha_mul(anim_t);
+    for (cx, cy, label, side, hov, active) in labels {
+        let (tw, _) =
+            canvas.measure_text(label, font, font_sz, false, 180.0 * scale, 28.0 * scale);
+        let (tip_x, tip_y, tip_w, tip_h) =
+            compute_orbit_label_rect(cx, cy, r, tw, side, scale, win_w, bottom_step);
+        let tip_r = tip_h * 0.5;
+        let highlighted = hov || active;
+        let fill = if highlighted {
+            Rgba::from_hex_alpha(0x1C1C24, 0.96)
+        } else {
+            Rgba::from_hex_alpha(0x0E0E12, 0.90)
+        };
+        let border = Rgba::WHITE.with_alpha(if highlighted { 0.34 } else { 0.16 });
+        let text_col = Rgba::WHITE.with_alpha(if highlighted { 1.0 } else { 0.92 });
 
-            let (tip_x, tip_y) = match side {
-                OrbitTooltipSide::Left => (
-                    (cx - r - 6.0 * scale - tip_w).max(4.0 * scale) + slide,
-                    cy - tip_h * 0.5,
-                ),
-                OrbitTooltipSide::Right => (
-                    (cx + r + 6.0 * scale).min((win_w - tip_w - 4.0 * scale).max(4.0 * scale))
-                        - slide,
-                    cy - tip_h * 0.5,
-                ),
-                OrbitTooltipSide::Bottom => (
-                    (cx - tip_w * 0.5).clamp(4.0 * scale, (win_w - tip_w - 4.0 * scale).max(4.0 * scale)),
-                    cy + r + 5.0 * scale - slide,
-                ),
-            };
-
-            canvas.set_alpha_mul(e * anim_t);
-            canvas.fill_rounded_rect(
-                tip_x,
-                tip_y,
-                tip_w,
-                tip_h,
-                tip_r,
-                tip_r,
-                Rgba::from_hex_alpha(0x0E0E12, 0.95),
-            );
-            canvas.stroke_rounded_rect(
-                tip_x,
-                tip_y,
-                tip_w,
-                tip_h,
-                tip_r,
-                tip_r,
-                (1.0 * scale).max(0.75),
-                Rgba::WHITE.with_alpha(0.18),
-            );
-            canvas.draw_text(
-                label,
-                tip_x,
-                tip_y,
-                tip_w,
-                tip_h,
-                font,
-                font_sz,
-                false,
-                Rgba::WHITE.with_alpha(0.95),
-                TextAlign::Center,
-            );
-            canvas.set_alpha_mul(1.0);
-        }
+        canvas.fill_rounded_rect(tip_x, tip_y, tip_w, tip_h, tip_r, tip_r, fill);
+        canvas.stroke_rounded_rect(tip_x, tip_y, tip_w, tip_h, tip_r, tip_r, border_w, border);
+        canvas.draw_text(
+            label,
+            tip_x,
+            tip_y,
+            tip_w,
+            tip_h,
+            font,
+            font_sz,
+            false,
+            text_col,
+            TextAlign::Center,
+        );
     }
+    canvas.set_alpha_mul(1.0);
 }
 
 // ============================================================================
@@ -744,6 +758,79 @@ fn render_collapsed_content(
     palette: &SurfacePalette,
     font: &str,
     pulse_phase: f32,
+    notif_banner_hovered: bool,
+    hover_pos: Option<(f32, f32)>,
+    hits: Option<&mut Vec<HitRegion>>,
+) {
+    render_collapsed_activity(
+        canvas,
+        x,
+        y,
+        w,
+        h,
+        scale,
+        cfg,
+        state,
+        palette,
+        font,
+        pulse_phase,
+        notif_banner_hovered,
+        hover_pos,
+        hits,
+    );
+    draw_privacy_dots(canvas, x, y, w, scale, &state.privacy);
+}
+
+/// iOS-style privacy indicators in the top-right corner of the collapsed
+/// notch: green = camera in use, orange = microphone in use.
+fn draw_privacy_dots(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    scale: f32,
+    privacy: &crate::state::PrivacyState,
+) {
+    let mut dots: Vec<Rgba> = Vec::new();
+    if !privacy.camera_apps.is_empty() {
+        dots.push(Rgba::new(0.20, 0.84, 0.36, 1.0));
+    }
+    if !privacy.mic_apps.is_empty() {
+        dots.push(Rgba::new(1.0, 0.62, 0.04, 1.0));
+    }
+    let r = 2.6 * scale;
+    let mut cx = x + w - r;
+    let cy = y + r + 0.5 * scale;
+    for col in dots {
+        canvas.fill_circle(cx, cy, r + 1.2 * scale, Rgba::new(0.0, 0.0, 0.0, 0.55));
+        canvas.fill_circle(cx, cy, r, col);
+        cx -= r * 2.0 + 3.0 * scale;
+    }
+}
+
+/// Human readable transfer rate.
+fn format_rate(bps: u64) -> String {
+    if bps >= 1024 * 1024 {
+        format!("{:.1} MB/s", bps as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KB/s", (bps as f64 / 1024.0).max(1.0))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_collapsed_activity(
+    canvas: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    cfg: &AppConfig,
+    state: &RenderSnapshot,
+    palette: &SurfacePalette,
+    font: &str,
+    pulse_phase: f32,
+    notif_banner_hovered: bool,
     hover_pos: Option<(f32, f32)>,
     mut hits: Option<&mut Vec<HitRegion>>,
 ) {
@@ -760,6 +847,7 @@ fn render_collapsed_content(
             scale,
             notice,
             compact_single_line,
+            notif_banner_hovered,
             palette,
             font,
             hover_pos,
@@ -867,6 +955,99 @@ fn render_collapsed_content(
             palette.text_primary,
             TextAlign::Left,
         );
+        return;
+    }
+
+    // Priority 3b: Live download activity (browser temp file still growing).
+    if let Some(dl) = state.downloads.iter().find(|d| d.in_progress) {
+        let cy = y + h * 0.5;
+        let pulse = 0.55 + 0.45 * pulse_phase.sin();
+        icons::draw_icon(
+            canvas,
+            IconId::Download,
+            x + 9.0 * scale,
+            cy - 1.0 * scale,
+            12.5 * scale,
+            palette.accent,
+            1.6 * scale,
+        );
+        let name = dl
+            .name
+            .trim_end_matches(".crdownload")
+            .trim_end_matches(".partial")
+            .trim_end_matches(".part")
+            .trim_end_matches(".download")
+            .trim_end_matches(".opdownload");
+        let name = if name.starts_with("Unconfirmed") || name.is_empty() {
+            "Downloading"
+        } else {
+            name
+        };
+        let right = if dl.speed_bps > 0 {
+            format!("{} · {}", super::format_bytes(dl.size_bytes), format_rate(dl.speed_bps))
+        } else {
+            super::format_bytes(dl.size_bytes)
+        };
+        let (rw, _) = canvas.measure_text(&right, font, 10.5 * scale, false, 400.0, h);
+        let right_w = (rw + 4.0 * scale).min(w * 0.55);
+        let text_x = x + 21.0 * scale;
+        canvas.draw_text(
+            name,
+            text_x,
+            y - 1.5 * scale,
+            (w - right_w - 25.0 * scale).max(10.0),
+            h,
+            font,
+            11.2 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        canvas.draw_text(
+            &right,
+            x + w - right_w,
+            y - 1.5 * scale,
+            right_w,
+            h,
+            font,
+            10.5 * scale,
+            false,
+            palette.text_secondary,
+            TextAlign::Right,
+        );
+        // Indeterminate progress: a sweeping highlight along a thin track.
+        let track_y = y + h - 3.0 * scale;
+        let track_w = w - 21.0 * scale;
+        canvas.fill_rounded_rect(
+            text_x,
+            track_y,
+            track_w,
+            2.0 * scale,
+            1.0 * scale,
+            1.0 * scale,
+            palette.text_muted.with_alpha(0.25),
+        );
+        let seg_w = track_w * 0.28;
+        let t = (pulse_phase / std::f32::consts::TAU).rem_euclid(1.0);
+        let seg_x = text_x + (track_w - seg_w) * t;
+        canvas.fill_rounded_rect(
+            seg_x,
+            track_y,
+            seg_w,
+            2.0 * scale,
+            1.0 * scale,
+            1.0 * scale,
+            palette.accent.with_alpha(0.7 + 0.3 * pulse),
+        );
+        if let Some(list) = hits {
+            list.push(HitRegion {
+                x,
+                y,
+                w,
+                h,
+                action: HitAction::ExpandToTab(IslandTab::Downloads),
+            });
+        }
         return;
     }
 
@@ -1135,6 +1316,7 @@ fn render_collapsed_notice(
     scale: f32,
     notice: &ActiveNotice,
     compact_single_line: bool,
+    hovered: bool,
     palette: &SurfacePalette,
     font: &str,
     hover_pos: Option<(f32, f32)>,
@@ -1144,17 +1326,19 @@ fn render_collapsed_notice(
         .accent_color
         .unwrap_or_else(|| notice_kind_color(notice.kind, palette));
 
-    // Rich popped-down Notification Card when height >= 64px (App Notifications)
-    if h >= 64.0 * scale && notice.value.is_none() {
+    // Rich popped-down Notification Card for App Notifications
+    if (h >= 60.0 * scale || (notice.kind == crate::state::NoticeKind::Notification && h >= 48.0 * scale))
+        && notice.value.is_none()
+    {
         let app_label = notice.app_name.as_deref().unwrap_or("Notification");
-        let badge_sz = 20.0 * scale;
+        let badge_sz = 18.0 * scale;
         canvas.fill_rounded_rect(
             x,
             y + 2.0 * scale,
             badge_sz,
             badge_sz,
-            6.0 * scale,
-            6.0 * scale,
+            5.5 * scale,
+            5.5 * scale,
             accent.with_alpha(0.22),
         );
         icons::draw_icon(
@@ -1162,18 +1346,18 @@ fn render_collapsed_notice(
             notice_kind_icon(notice.kind),
             x + badge_sz * 0.5,
             y + 2.0 * scale + badge_sz * 0.5,
-            11.5 * scale,
+            10.5 * scale,
             accent,
-            1.5 * scale,
+            1.45 * scale,
         );
         canvas.draw_text(
             &single_line(app_label),
-            x + badge_sz + 8.0 * scale,
+            x + badge_sz + 7.0 * scale,
             y + 2.0 * scale,
-            (w - badge_sz - 38.0 * scale).max(40.0),
+            (w - badge_sz - 36.0 * scale).max(40.0),
             badge_sz,
             font,
-            11.0 * scale,
+            10.2 * scale,
             true,
             palette.text_secondary,
             TextAlign::Left,
@@ -1184,7 +1368,7 @@ fn render_collapsed_notice(
         if close_hov {
             canvas.fill_rounded_rect(
                 close_x,
-                y + 2.0 * scale,
+                y + 1.0 * scale,
                 20.0 * scale,
                 20.0 * scale,
                 6.0 * scale,
@@ -1197,7 +1381,7 @@ fn render_collapsed_notice(
             IconId::Close,
             close_x + 10.0 * scale,
             y + 2.0 * scale + badge_sz * 0.5,
-            10.0 * scale,
+            9.5 * scale,
             if close_hov {
                 palette.text_primary
             } else {
@@ -1205,66 +1389,89 @@ fn render_collapsed_notice(
             },
             1.5 * scale,
         );
-        canvas.draw_text(
-            &single_line(&notice.title),
-            x,
-            y + 23.0 * scale,
-            w,
-            18.0 * scale,
-            font,
-            12.0 * scale,
-            true,
-            palette.text_primary,
-            TextAlign::Left,
-        );
-        if !notice.subtitle.is_empty() {
-            // Two wrapped lines keep long chat previews readable instead of a
-            // single truncated line ending in a wall of dots.
+
+        // Inverted hierarchy: subtle group/title context, prominent wrapped message body
+        let text_w = (w - 4.0 * scale).max(60.0);
+        let has_group = !notice.title.is_empty() && !notice.subtitle.is_empty();
+        let hint_h = if hovered { 14.0 * scale } else { 0.0 };
+        let body_y = if has_group {
+            let group_col = accent.lerp(palette.text_secondary, 0.50).with_alpha(0.90);
+            if hovered {
+                let (_, measured_th) =
+                    canvas.measure_text_wrapped(&notice.title, font, 10.5 * scale, false, text_w);
+                let title_h = measured_th.clamp(14.0 * scale, 48.0 * scale);
+                canvas.draw_text_wrapped(
+                    &notice.title,
+                    x,
+                    y + 23.0 * scale,
+                    text_w,
+                    title_h,
+                    font,
+                    10.5 * scale,
+                    false,
+                    group_col,
+                );
+                y + 23.0 * scale + title_h + 4.0 * scale
+            } else {
+                canvas.draw_text(
+                    &single_line(&notice.title),
+                    x,
+                    y + 22.0 * scale,
+                    w,
+                    15.0 * scale,
+                    font,
+                    10.2 * scale,
+                    false,
+                    group_col,
+                    TextAlign::Left,
+                );
+                y + 38.0 * scale
+            }
+        } else {
+            y + 23.0 * scale
+        };
+
+        let body_text = if !notice.subtitle.is_empty() {
+            notice.subtitle.as_str()
+        } else {
+            notice.title.as_str()
+        };
+        let body_h = (y + h - body_y - hint_h - 3.0 * scale).max(18.0 * scale);
+        if !body_text.is_empty() {
             canvas.draw_text_wrapped(
-                &notice.subtitle,
+                body_text,
                 x,
-                y + 41.0 * scale,
-                (w - 8.0 * scale).max(60.0),
-                26.0 * scale,
+                body_y,
+                text_w,
+                body_h,
                 font,
-                10.8 * scale,
+                12.5 * scale,
                 false,
-                palette.text_secondary,
+                palette.text_primary,
             );
         }
-        // Bottom "Open" pill
-        let open_w = 56.0 * scale;
-        let open_h = 20.0 * scale;
-        let open_y = y + h - open_h - 4.0 * scale;
-        let open_hov = is_hovered(hover_pos, x, open_y, open_w, open_h);
-        canvas.fill_rounded_rect(
-            x,
-            open_y,
-            open_w,
-            open_h,
-            8.0 * scale,
-            8.0 * scale,
-            Rgba::WHITE.with_alpha(if open_hov { 0.24 } else { 0.12 }),
-        );
-        canvas.draw_text(
-            "Open",
-            x,
-            open_y,
-            open_w,
-            open_h,
-            font,
-            10.0 * scale,
-            true,
-            palette.text_primary,
-            TextAlign::Center,
-        );
+
+        if hovered {
+            canvas.draw_text(
+                "Click to open",
+                x,
+                y + h - hint_h - 1.0 * scale,
+                (w - 2.0 * scale).max(40.0),
+                hint_h,
+                font,
+                8.8 * scale,
+                false,
+                palette.text_muted,
+                TextAlign::Right,
+            );
+        }
 
         if let Some(ref mut list) = hits {
             if let Some(ref app) = notice.app_name {
                 list.push(HitRegion {
                     x,
                     y,
-                    w: (w - 24.0 * scale).max(20.0),
+                    w,
                     h,
                     action: HitAction::OpenNotification {
                         app: app.clone(),
@@ -1516,10 +1723,11 @@ fn render_expanded_content(
         w,
         strip_h,
         scale,
-        state.active_tab,
+        state,
         view.tab_pill_x,
-        state.notifications.len(),
+        view.pulse_phase,
         palette,
+        font,
         hover_pos,
         &mut hits,
     );
@@ -1566,9 +1774,6 @@ fn render_expanded_content(
             &mut hits,
         ),
         IslandTab::Controls => render_tab_controls(
-            canvas, bx, by, bw, bh, scale, state, palette, font, hover_pos, &mut hits,
-        ),
-        IslandTab::Notifications => render_tab_notifications(
             canvas,
             bx,
             by,
@@ -1578,7 +1783,24 @@ fn render_expanded_content(
             state,
             palette,
             font,
-            view.notif_offset,
+            view.vpn_offset,
+            hover_pos,
+            &mut hits,
+        ),
+        IslandTab::Notifications => render_tab_notifications(
+            canvas,
+            bx,
+            by,
+            bw,
+            bh,
+            scale,
+            cfg,
+            state,
+            palette,
+            font,
+            view.notif_scroll_y,
+            view.notif_max_scroll_y,
+            view.notif_app_filter,
             hover_pos,
             &mut hits,
         ),
@@ -1596,7 +1818,8 @@ fn render_expanded_content(
             state,
             palette,
             font,
-            view.clip_offset,
+            view.clip_scroll_y,
+            view.clip_max_scroll_y,
             view.clip_filter,
             hover_pos,
             &mut hits,
@@ -1684,11 +1907,109 @@ fn tab_icon(tab: IslandTab) -> IconId {
         IslandTab::Clipboard => IconId::Clipboard,
         IslandTab::Timer => IconId::Timer,
         IslandTab::System => IconId::Cpu,
-        IslandTab::Scratchpad => IconId::Sparkles,
-        IslandTab::Agents => IconId::Terminal,
+        IslandTab::Scratchpad => IconId::Note,
+        IslandTab::Agents => IconId::Sparkles,
         IslandTab::Mixer => IconId::Sliders,
         IslandTab::Downloads => IconId::Download,
         IslandTab::Tools => IconId::Apps,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TabBadge {
+    count: Option<usize>,
+    color: Rgba,
+    pulsing: bool,
+}
+
+fn tab_activity_badge(
+    tab: IslandTab,
+    state: &RenderSnapshot,
+    palette: &SurfacePalette,
+) -> Option<TabBadge> {
+    match tab {
+        IslandTab::Music if state.media.is_playing => Some(TabBadge {
+            count: None,
+            color: palette.accent,
+            pulsing: true,
+        }),
+        IslandTab::Notifications if !state.notifications.is_empty() => Some(TabBadge {
+            count: Some(state.notifications.len()),
+            color: palette.danger,
+            pulsing: false,
+        }),
+        IslandTab::Timer if state.timer.running => Some(TabBadge {
+            count: None,
+            color: Rgba::from_hex(0xF59E0B),
+            pulsing: true,
+        }),
+        IslandTab::Files if !state.shelf_files.is_empty() => Some(TabBadge {
+            count: Some(state.shelf_files.len()),
+            color: palette.accent,
+            pulsing: false,
+        }),
+        IslandTab::Downloads => {
+            let now_epoch = chrono::Utc::now().timestamp();
+            let mut recent_count = 0usize;
+            let mut has_live = false;
+            for d in &state.downloads {
+                let age = now_epoch.saturating_sub(d.modified_epoch_sec);
+                if d.in_progress || (d.modified_epoch_sec > 0 && age <= 15 * 60) {
+                    recent_count += 1;
+                    if d.in_progress || age <= 120 {
+                        has_live = true;
+                    }
+                }
+            }
+            if recent_count > 0 {
+                Some(TabBadge {
+                    count: Some(recent_count),
+                    color: palette.accent,
+                    pulsing: has_live,
+                })
+            } else {
+                None
+            }
+        }
+        IslandTab::Agents => {
+            let now = std::time::Instant::now();
+            let mut live_count = 0usize;
+            let mut has_error = false;
+            let mut has_attention = false;
+            for a in &state.agents {
+                let age_secs = now.saturating_duration_since(a.updated_at).as_secs();
+                let is_err = a.status.eq_ignore_ascii_case("error") && age_secs < 300;
+                let is_running = a.status.eq_ignore_ascii_case("running") && age_secs < 180;
+                let is_waiting = (a.status.eq_ignore_ascii_case("waiting") || a.needs_attention)
+                    && age_secs < 300;
+                if is_running || is_waiting || is_err {
+                    live_count += 1;
+                    if is_err {
+                        has_error = true;
+                    }
+                    if a.needs_attention {
+                        has_attention = true;
+                    }
+                }
+            }
+            if live_count > 0 {
+                let color = if has_error {
+                    palette.danger
+                } else if has_attention {
+                    Rgba::from_hex(0xF59E0B)
+                } else {
+                    Rgba::from_hex(0x22C55E)
+                };
+                Some(TabBadge {
+                    count: Some(live_count),
+                    color,
+                    pulsing: true,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1700,13 +2021,15 @@ fn render_top_tab_strip(
     w: f32,
     h: f32,
     scale: f32,
-    active_tab: IslandTab,
+    state: &RenderSnapshot,
     tab_pill_x: f32,
-    notif_count: usize,
+    pulse_phase: f32,
     palette: &SurfacePalette,
+    font: &str,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
+    let active_tab = state.active_tab;
     let util_btn_w = 30.0 * scale;
     let gap = 3.0 * scale;
     let util_area_w = util_btn_w * 2.0 + gap + 12.0 * scale;
@@ -1716,6 +2039,7 @@ fn render_top_tab_strip(
     let tw = ((tabs_area_w - gap * (tab_count as f32 - 1.0)) / tab_count as f32).max(18.0 * scale);
     let icon_sz = 13.5 * scale;
     let stroke_w = 1.5 * scale;
+    let pulse = (pulse_phase * 3.0).sin() * 0.5 + 0.5;
 
     // Sliding translucent highlight pill & crisp white dot for the active tab
     let pill_x = x + tab_pill_x * (tw + gap);
@@ -1761,14 +2085,64 @@ fn render_top_tab_strip(
         let icy = y + h * 0.44;
         icons::draw_icon(canvas, tab_icon(tab), icx, icy, icon_sz, icon_col, stroke_w);
 
-        // Tiny unread badge dot on Notifications icon
-        if tab == IslandTab::Notifications && notif_count > 0 {
-            canvas.fill_circle(
-                icx + 6.0 * scale,
-                icy - 5.5 * scale,
-                2.1 * scale,
-                palette.danger,
-            );
+        // Live activity indicator: pulsing dot or count badge on tabs with running actions
+        if let Some(badge) = tab_activity_badge(tab, state, palette) {
+            let bx = icx + 6.5 * scale;
+            let by = icy - 5.5 * scale;
+            if let Some(n) = badge.count {
+                let label = if n > 9 {
+                    "9+".to_string()
+                } else {
+                    n.to_string()
+                };
+                let bh = 10.5 * scale;
+                let bw = if n > 9 { 14.5 * scale } else { bh };
+                let br = bh * 0.5;
+                if badge.pulsing {
+                    let expand = (1.0 + 2.2 * pulse) * scale;
+                    canvas.fill_rounded_rect(
+                        bx - bw * 0.5 - expand,
+                        by - bh * 0.5 - expand,
+                        bw + expand * 2.0,
+                        bh + expand * 2.0,
+                        br + expand,
+                        br + expand,
+                        badge.color.with_alpha(0.38 * (1.0 - pulse * 0.7)),
+                    );
+                }
+                canvas.fill_rounded_rect(
+                    bx - bw * 0.5,
+                    by - bh * 0.5,
+                    bw,
+                    bh,
+                    br,
+                    br,
+                    badge.color,
+                );
+                canvas.draw_text(
+                    &label,
+                    bx - bw * 0.5,
+                    by - bh * 0.5,
+                    bw,
+                    bh,
+                    font,
+                    7.2 * scale,
+                    true,
+                    Rgba::WHITE,
+                    TextAlign::Center,
+                );
+            } else {
+                let r = 2.4 * scale;
+                if badge.pulsing {
+                    canvas.fill_circle(
+                        bx,
+                        by,
+                        r + (2.4 * pulse) * scale,
+                        badge.color.with_alpha(0.45 * (1.0 - pulse * 0.8)),
+                    );
+                }
+                canvas.fill_circle(bx, by, r, badge.color);
+            }
         }
 
         push_hit(hits, cx, y, tw, h, HitAction::SelectTab(tab));
@@ -1989,5 +2363,124 @@ fn draw_pet(
 
     // Tiny nose
     canvas.fill_circle(hx + dir * 3.2 * scale, hy + 1.2 * scale, 0.9 * scale, ear_inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orbit_labels_never_overlap_or_clip_across_open_sizes() {
+        let scale = 1.0f32;
+        let pad_x = (14.0 + 56.0 + 104.0) * scale; // 174.0
+        let pad_bottom = (16.0 + 52.0 + 36.0) * scale; // 104.0
+        let btn_d = 47.0 * scale;
+        let r = btn_d * 0.5;
+
+        for open_pct in [80u32, 100, 125, 160, 200] {
+            let open_scale = open_pct as f32 / 100.0;
+            let w = 510.0 * open_scale * scale;
+            let h = 236.0 * open_scale * scale;
+            let x = pad_x;
+            let y = 0.0f32;
+            let win_w = x * 2.0 + w;
+            let win_h = h + pad_bottom;
+
+            // Left labels must sit strictly left of their circle and inside window
+            for (i, text_w) in [(0, 52.0), (1, 46.0), (2, 38.0)] {
+                let cx = x - (if i == 1 { 42.0 } else { 35.0 }) * scale;
+                let cy = y + h * (0.16 + ((i as f32 + 0.5) / 3.0) * 0.68);
+                let (lx, ly, lw, lh) = compute_orbit_label_rect(
+                    cx,
+                    cy,
+                    r,
+                    text_w * scale,
+                    OrbitTooltipSide::Left,
+                    scale,
+                    win_w,
+                    80.0 * scale,
+                );
+                assert!(lx >= 3.9 * scale, "left label clipped at open_pct={open_pct}");
+                assert!(
+                    lx + lw <= cx - r - 5.5 * scale,
+                    "left label overlapped circle at open_pct={open_pct}: right={} circle_left={}",
+                    lx + lw,
+                    cx - r
+                );
+                assert!(ly >= 0.0 && ly + lh <= win_h);
+            }
+
+            // Right labels (including longest "Unmute Mic") must sit strictly right of circle and inside window
+            for (i, text_w) in [(0, 36.0), (1, 74.0), (2, 50.0)] {
+                let cx = x + w + (if i == 1 { 42.0 } else { 35.0 }) * scale;
+                let cy = y + h * (0.16 + ((i as f32 + 0.5) / 3.0) * 0.68);
+                let (rx, ry, rw, rh) = compute_orbit_label_rect(
+                    cx,
+                    cy,
+                    r,
+                    text_w * scale,
+                    OrbitTooltipSide::Right,
+                    scale,
+                    win_w,
+                    80.0 * scale,
+                );
+                assert!(
+                    rx >= cx + r + 5.5 * scale,
+                    "right label overlapped circle at open_pct={open_pct}: left={} circle_right={}",
+                    rx,
+                    cx + r
+                );
+                assert!(
+                    rx + rw <= win_w - 3.9 * scale,
+                    "right label clipped at open_pct={open_pct}: right={} win_w={}",
+                    rx + rw,
+                    win_w
+                );
+                assert!(ry >= 0.0 && ry + rh <= win_h);
+            }
+
+            // Bottom 7 labels must never overlap horizontally and must stay inside pad_bottom
+            let n = 7.0f32;
+            let span = (w + 36.0 * scale).max(260.0 * scale);
+            let step = span / (n - 1.0);
+            let start_x = x + (w - span) * 0.5;
+            let bottom_text_ws = [32.0, 58.0, 38.0, 62.0, 68.0, 76.0, 36.0];
+            let mut prev_right = f32::NEG_INFINITY;
+            for (i, tw) in bottom_text_ws.into_iter().enumerate() {
+                let t = i as f32 / (n - 1.0);
+                let cx = start_x + t * span;
+                let curve = 1.0 - (2.0 * t - 1.0).powi(2);
+                let cy = y + h + (30.0 + 8.0 * curve) * scale;
+                let (bx, by, bw, bh) = compute_orbit_label_rect(
+                    cx,
+                    cy,
+                    r,
+                    tw * scale,
+                    OrbitTooltipSide::Bottom,
+                    scale,
+                    win_w,
+                    step,
+                );
+                assert!(bx >= 3.9 * scale && bx + bw <= win_w - 3.9 * scale);
+                assert!(
+                    by + bh <= win_h,
+                    "bottom label clipped vertically at open_pct={open_pct}: bottom={} win_h={}",
+                    by + bh,
+                    win_h
+                );
+                assert!(
+                    bx >= prev_right + 2.0 * scale,
+                    "bottom label {i} overlapped previous at open_pct={open_pct}: bx={bx} prev_right={prev_right}"
+                );
+                prev_right = bx + bw;
+            }
+        }
+    }
+
+    #[test]
+    fn tab_icon_maps_agents_to_sparkles_and_scratchpad_to_note() {
+        assert_eq!(tab_icon(IslandTab::Agents), IconId::Sparkles);
+        assert_eq!(tab_icon(IslandTab::Scratchpad), IconId::Note);
+    }
 }
 

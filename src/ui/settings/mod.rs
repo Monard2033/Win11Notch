@@ -416,6 +416,7 @@ pub(super) enum BoolField {
     TaskbarShowMetrics,
     TaskbarShowMedia,
     TaskbarShowDesktopBtn,
+    TaskbarGroupWindows,
     MirrorNotifications,
     NotificationsClockTimes,
     FilesTabEnabled,
@@ -1432,6 +1433,9 @@ impl SettingsInner {
                         }
                         BoolField::TaskbarShowDesktopBtn => {
                             s.config.taskbar_show_desktop_btn = !s.config.taskbar_show_desktop_btn;
+                        }
+                        BoolField::TaskbarGroupWindows => {
+                            s.config.taskbar_group_windows = !s.config.taskbar_group_windows;
                         }
                         BoolField::MirrorNotifications => {
                             s.config.mirror_notifications = !s.config.mirror_notifications;

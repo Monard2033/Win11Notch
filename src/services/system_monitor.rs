@@ -299,7 +299,7 @@ fn run_loop(state: AppState) {
         // thread does not steal CPU/DPC time from the game.
         if state
             .lock()
-            .map(|s| s.fullscreen_detected)
+            .map(|s| s.all_islands_hidden_by_gaming)
             .unwrap_or(false)
         {
             if sleep_interruptible(&state, Duration::from_millis(1500)) {
@@ -430,6 +430,36 @@ fn run_loop(state: AppState) {
             s.stats.net_down_kbps = net_down_kbps;
             s.stats.net_up_kbps = net_up_kbps;
             s.stats.disk_percent = disk_percent;
+            if has_battery && s.stats.has_battery && tick_count > 2 {
+                let pct = battery_percent;
+                if battery_charging && !s.stats.battery_charging {
+                    s.push_notice(
+                        "Charging",
+                        format!("{pct:.0}% · plugged in"),
+                        Some((pct / 100.0).clamp(0.0, 1.0)),
+                        crate::state::NoticeKind::Power,
+                    );
+                } else if !battery_charging && s.stats.battery_charging {
+                    s.push_notice(
+                        "On battery",
+                        format!("{pct:.0}% remaining"),
+                        Some((pct / 100.0).clamp(0.0, 1.0)),
+                        crate::state::NoticeKind::Power,
+                    );
+                } else if !battery_charging {
+                    let prev = s.stats.battery_percent;
+                    for threshold in [20.0_f32, 10.0] {
+                        if prev > threshold && pct <= threshold {
+                            s.push_notice(
+                                "Battery low",
+                                format!("{pct:.0}% · plug in soon"),
+                                Some((pct / 100.0).clamp(0.0, 1.0)),
+                                crate::state::NoticeKind::Warning,
+                            );
+                        }
+                    }
+                }
+            }
             s.stats.has_battery = has_battery;
             s.stats.battery_percent = battery_percent;
             s.stats.battery_charging = battery_charging;

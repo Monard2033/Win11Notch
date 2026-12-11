@@ -49,7 +49,7 @@ fn run_loop(state: AppState) {
         // endpoint polling to keep the render thread's CPU budget free.
         if state
             .lock()
-            .map(|s| s.fullscreen_detected)
+            .map(|s| s.all_islands_hidden_by_gaming)
             .unwrap_or(false)
         {
             thread::sleep(Duration::from_millis(500));

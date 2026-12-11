@@ -185,6 +185,58 @@ pub struct PortEntry {
     pub state: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkKind {
+    #[default]
+    Disconnected,
+    Wifi,
+    Ethernet,
+    Cellular,
+    Other,
+}
+
+/// Active network connection shown in the taskbar right zone.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkStatus {
+    pub kind: NetworkKind,
+    /// Wi-Fi SSID, or the adapter's friendly name for wired / other links.
+    pub name: String,
+    /// Wi-Fi signal quality 0..=100 (0 for wired).
+    pub signal: u8,
+    /// `true` when Windows reports Internet connectivity (not just a local link).
+    pub internet: bool,
+    /// Local IPv4 address of the active adapter, if any.
+    pub ipv4: String,
+}
+
+/// Apps currently using the camera / microphone (privacy indicator dots).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrivacyState {
+    pub camera_apps: Vec<String>,
+    pub mic_apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpnEntry {
+    pub name: String,
+    pub connected: bool,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorBrightnessEntry {
+    /// Stable Windows GDI display device name (e.g. `\\.\DISPLAY1`).
+    pub device_name: String,
+    /// 1-based physical display index sorted left-to-right (`1`, `2`, `3`).
+    pub display_index: u8,
+    /// True for internal laptop panel (WMI), false for external monitor (DDC/CI).
+    pub is_internal: bool,
+    /// True if this is the Windows primary display.
+    pub is_primary: bool,
+    /// Current brightness percentage (`0..=100`).
+    pub percent: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemStats {
     pub cpu_percent: f32,
@@ -203,6 +255,7 @@ pub struct SystemStats {
     pub open_ports: Vec<PortEntry>,
     pub fps_estimate: f32,
     pub brightness_percent: Option<u32>,
+    pub monitor_brightness: Vec<MonitorBrightnessEntry>,
     pub power_plan: Option<u8>,
 }
 
@@ -235,6 +288,10 @@ pub struct DownloadItem {
     pub name: String,
     pub size_bytes: u64,
     pub modified_label: String,
+    pub modified_epoch_sec: i64,
+    pub in_progress: bool,
+    /// Measured growth rate of an in-progress download (bytes/s, 0 = unknown).
+    pub speed_bps: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,6 +660,20 @@ impl PetState {
     }
 }
 
+/// Authoritative per-monitor window state keyed by `monitor_key` (`(left << 32) ^ top`).
+/// Every Island and Taskbar instance MUST read only its own monitor via `SharedState::monitor_state(my_key)`
+/// so actions on one display never leak onto other displays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorWindowState {
+    pub monitor_key: i64,
+    /// Topmost normal window on THIS monitor covers the full monitor (video/app/game).
+    pub fullscreen: bool,
+    /// Topmost normal window on THIS monitor is maximized (not fullscreen).
+    pub maximized: bool,
+    /// Topmost normal window on THIS monitor is a real 3D/fullscreen game.
+    pub gaming_fullscreen: bool,
+}
+
 pub struct SharedState {
     pub config: AppConfig,
     pub active_tab: IslandTab,
@@ -624,8 +695,11 @@ pub struct SharedState {
     /// Tray / background apps (apps that keep running without a taskbar button).
     pub background_apps: Vec<BackgroundApp>,
     pub pet: PetState,
-    pub fullscreen_detected: bool,
-    pub maximized_detected: bool,
+    /// Authoritative per-monitor fullscreen/maximized/gaming state (sorted by `monitor_key`).
+    pub monitor_states: Vec<MonitorWindowState>,
+    /// True only when EVERY active Island display is hidden by a fullscreen game (e.g. single-monitor
+    /// gaming), allowing background services to suspend polling without freezing a visible 2nd monitor.
+    pub all_islands_hidden_by_gaming: bool,
     pub island_current_width: f32,
     /// Live Island body width per display key so each Taskbar uses its own monitor's notch.
     pub island_widths: Vec<(i64, f32)>,
@@ -633,6 +707,8 @@ pub struct SharedState {
     pub island_expand_requests: Vec<(i64, bool, Option<IslandTab>)>,
     /// Expanded state per display key; used to know whether any notch is open.
     pub island_expanded_by_monitor: Vec<(i64, bool)>,
+    /// Hovered state per display key; prevents multi-monitor instances from overwriting each other.
+    pub island_hovered_by_monitor: Vec<(i64, bool)>,
 
     // Dirty flags for ultra-low-CPU event-driven redraws
     pub dirty_island: bool,
@@ -652,6 +728,9 @@ pub struct SharedState {
     pub send_to_phone_url: Option<String>,
     pub color_picker_result: Option<String>,
     pub keep_awake_active: bool,
+    pub vpn_entries: Vec<VpnEntry>,
+    pub network: NetworkStatus,
+    pub privacy: PrivacyState,
 
     next_id: u64,
 }
@@ -691,12 +770,13 @@ impl SharedState {
             running_apps: Vec::new(),
             background_apps: Vec::new(),
             pet: PetState::default(),
-            fullscreen_detected: false,
-            maximized_detected: false,
+            monitor_states: Vec::new(),
+            all_islands_hidden_by_gaming: false,
             island_current_width: 0.0,
             island_widths: Vec::new(),
             island_expand_requests: Vec::new(),
             island_expanded_by_monitor: Vec::new(),
+            island_hovered_by_monitor: Vec::new(),
             dirty_island: true,
             dirty_taskbar: true,
             dirty_settings: false,
@@ -710,6 +790,9 @@ impl SharedState {
             send_to_phone_url: None,
             color_picker_result: None,
             keep_awake_active,
+            vpn_entries: Vec::new(),
+            network: NetworkStatus::default(),
+            privacy: PrivacyState::default(),
             next_id: 1,
         }
     }
@@ -759,6 +842,25 @@ impl SharedState {
     }
 
     /// Queue an island expand request for one display (optionally switching its tab).
+    /// Whether the Island on `monitor_key` is currently expanded.
+    pub fn island_expanded_for(&self, monitor_key: i64) -> bool {
+        self.island_expanded_by_monitor
+            .iter()
+            .any(|(k, e)| *k == monitor_key && *e)
+    }
+
+    /// Taskbar buttons that open an Island tab behave as open/close toggles:
+    /// a second click while that tab is showing collapses the Island.
+    pub fn toggle_island_tab(&mut self, monitor_key: i64, tab: IslandTab) {
+        if self.island_expanded_for(monitor_key) && self.active_tab == tab {
+            self.island_expand_requests.push((monitor_key, false, None));
+        } else {
+            self.active_tab = tab;
+            self.request_island_expand(monitor_key, Some(tab));
+        }
+        self.dirty_island = true;
+    }
+
     pub fn request_island_expand(&mut self, monitor_key: i64, tab: Option<IslandTab>) {
         self.island_expand_requests.push((monitor_key, true, tab));
     }
@@ -780,15 +882,72 @@ impl SharedState {
             .any(|(_, expanded)| *expanded);
     }
 
+    /// Return the authoritative fullscreen/maximized/gaming state for a single monitor.
+    pub fn monitor_state(&self, monitor_key: i64) -> MonitorWindowState {
+        self.monitor_states
+            .iter()
+            .copied()
+            .find(|m| m.monitor_key == monitor_key)
+            .unwrap_or(MonitorWindowState {
+                monitor_key,
+                ..MonitorWindowState::default()
+            })
+    }
+
+    /// Replace per-monitor window states if changed, marking UI surfaces dirty.
+    pub fn update_monitor_states(&mut self, next: Vec<MonitorWindowState>) -> bool {
+        if self.monitor_states == next {
+            return false;
+        }
+        self.monitor_states = next;
+        self.dirty_island = true;
+        self.dirty_taskbar = true;
+        self.dirty_overlay = true;
+        true
+    }
+
+    /// True if any connected monitor currently has a fullscreen app/video/game.
+    pub fn any_fullscreen(&self) -> bool {
+        self.monitor_states.iter().any(|m| m.fullscreen)
+    }
+
+    /// True if any connected monitor currently has a real 3D/fullscreen game.
+    pub fn any_gaming_fullscreen(&self) -> bool {
+        self.monitor_states.iter().any(|m| m.gaming_fullscreen)
+    }
+
+    /// Record per-display hovered state and recompute the aggregate flag.
+    pub fn set_island_hovered_for(&mut self, monitor_key: i64, hovered: bool) {
+        if let Some(entry) = self
+            .island_hovered_by_monitor
+            .iter_mut()
+            .find(|(key, _)| *key == monitor_key)
+        {
+            entry.1 = hovered;
+        } else {
+            self.island_hovered_by_monitor.push((monitor_key, hovered));
+        }
+        self.island_hovered = self
+            .island_hovered_by_monitor
+            .iter()
+            .any(|(_, hovered)| *hovered);
+    }
+
     /// Remove per-display island state when an Island instance is destroyed.
     pub fn clear_island_presence(&mut self, monitor_key: i64) {
         self.island_widths.retain(|(key, _)| *key != monitor_key);
         self.island_expanded_by_monitor
             .retain(|(key, _)| *key != monitor_key);
+        self.island_hovered_by_monitor
+            .retain(|(key, _)| *key != monitor_key);
         self.island_expanded = self
             .island_expanded_by_monitor
             .iter()
             .any(|(_, expanded)| *expanded);
+        self.island_hovered = self
+            .island_hovered_by_monitor
+            .iter()
+            .any(|(_, hovered)| *hovered);
     }
 
     /// Show a temporary pill/toast notice inside the Dynamic Island.
@@ -922,9 +1081,80 @@ impl SharedState {
         self.dirty_island = true;
     }
 
+    /// Backfill historical notifications (e.g., from Windows Notification Center `wpndatabase.db`)
+    /// into `self.notifications` (up to 50 items, preserving newest-first order, assigning unique
+    /// monotonic IDs, and deduplicating by `(app, title, body, timestamp)`), **without** setting
+    /// `self.active_notice` (so startup never triggers popup spam).
+    pub fn seed_notification_history(&mut self, items: Vec<NotificationItem>) {
+        let mut added = false;
+        let mut seen: std::collections::HashSet<(String, String, String, String)> = self
+            .notifications
+            .iter()
+            .map(|n| {
+                (
+                    n.app.to_ascii_lowercase(),
+                    n.title.clone(),
+                    n.body.clone(),
+                    n.timestamp.clone(),
+                )
+            })
+            .collect();
+
+        for mut item in items {
+            if self.notifications.len() >= 50 {
+                break;
+            }
+            let trimmed_app = item.app.trim();
+            if !trimmed_app.is_empty()
+                && !self
+                    .seen_notification_apps
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(trimmed_app))
+            {
+                self.seen_notification_apps.push(trimmed_app.to_string());
+                self.dirty_settings = true;
+            }
+            if self.config.is_notification_app_excluded(&item.app) {
+                continue;
+            }
+
+            item.title = normalize_notification_text(&item.title);
+            item.body = normalize_notification_text(&item.body);
+            if item.title.is_empty() && item.body.is_empty() {
+                continue;
+            }
+
+            let key = (
+                item.app.to_ascii_lowercase(),
+                item.title.clone(),
+                item.body.clone(),
+                item.timestamp.clone(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+
+            item.id = self.next_uid();
+            self.notifications.push(item);
+            added = true;
+        }
+
+        if added {
+            self.dirty_island = true;
+        }
+    }
+
     /// Expire active notice if its deadline passed. Returns `true` if cleared.
+    /// App notifications (`NoticeKind::Notification`) are paused while any monitor's
+    /// island is hovered so the user can read long messages without them vanishing.
     pub fn expire_notice_if_needed(&mut self) -> bool {
         if let Some(ref notice) = self.active_notice {
+            if notice.kind == NoticeKind::Notification
+                && (self.island_hovered
+                    || self.island_hovered_by_monitor.iter().any(|(_, h)| *h))
+            {
+                return false;
+            }
             if Instant::now() >= notice.expires_at {
                 self.active_notice = None;
                 self.dirty_island = true;
@@ -1170,6 +1400,29 @@ impl SharedState {
         self.dirty_island = true;
         self.dirty_taskbar = true;
     }
+
+    /// Auto-transition stale `running` / `waiting` agent sessions to `finished` when no
+    /// hook update has arrived for a prolonged period (prevents stuck `running` badges
+    /// after an agent completes or closes without sending a Stop hook).
+    pub fn expire_stale_agents(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+        for a in &mut self.agents {
+            let age_secs = now.saturating_duration_since(a.updated_at).as_secs();
+            if a.status.eq_ignore_ascii_case("running") && age_secs >= 180 {
+                a.status = "finished".to_string();
+                a.needs_attention = false;
+                changed = true;
+            } else if a.status.eq_ignore_ascii_case("waiting") && age_secs >= 300 {
+                a.status = "finished".to_string();
+                a.needs_attention = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty_island = true;
+        }
+    }
 }
 
 fn detect_hex_color(s: &str) -> Option<String> {
@@ -1260,7 +1513,8 @@ fn normalize_notification_text(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_notification_text;
+    use super::{normalize_notification_text, MonitorWindowState, SharedState};
+    use crate::config::AppConfig;
 
     #[test]
     fn normalizes_chat_previews_and_dot_runs() {
@@ -1269,5 +1523,97 @@ mod tests {
         assert_eq!(normalize_notification_text("line1\r\nline2"), "line1\nline2");
         assert_eq!(normalize_notification_text("too    many   spaces"), "too many spaces");
         assert_eq!(normalize_notification_text("end…"), "end");
+    }
+
+    #[test]
+    fn monitor_window_states_are_strictly_isolated_per_monitor_key() {
+        let mut s = SharedState::new(AppConfig::default());
+        let mon1 = (-2560i64) << 32;
+        let mon2 = 0i64;
+        assert!(s.update_monitor_states(vec![
+            MonitorWindowState {
+                monitor_key: mon1,
+                fullscreen: true,
+                maximized: false,
+                gaming_fullscreen: true,
+            },
+            MonitorWindowState {
+                monitor_key: mon2,
+                fullscreen: false,
+                maximized: true,
+                gaming_fullscreen: false,
+            },
+        ]));
+
+        // Monitor 1 has a 3D fullscreen game; Monitor 2 must NEVER inherit gaming or fullscreen.
+        let st1 = s.monitor_state(mon1);
+        let st2 = s.monitor_state(mon2);
+        assert!(st1.fullscreen && st1.gaming_fullscreen && !st1.maximized);
+        assert!(!st2.fullscreen && !st2.gaming_fullscreen && st2.maximized);
+
+        // Hover / expanded states are also tracked independently per monitor.
+        s.set_island_hovered_for(mon1, true);
+        s.set_island_hovered_for(mon2, false);
+        assert!(s.island_hovered);
+        s.set_island_hovered_for(mon1, false);
+        assert!(!s.island_hovered);
+    }
+
+    #[test]
+    fn notification_does_not_expire_while_island_hovered() {
+        use super::NoticeKind;
+        use std::time::{Duration, Instant};
+
+        let mut s = SharedState::new(AppConfig::default());
+        s.push_notification("Telegram", "Team Chat", "Long message body", NoticeKind::Notification);
+        assert!(s.active_notice.is_some());
+
+        // Force notice past its expiration deadline
+        if let Some(ref mut n) = s.active_notice {
+            n.expires_at = Instant::now() - Duration::from_secs(5);
+        }
+
+        // Hovering any monitor pauses auto-dismiss for NoticeKind::Notification
+        s.set_island_hovered_for(0, true);
+        assert!(!s.expire_notice_if_needed());
+        assert!(s.active_notice.is_some());
+
+        // Unhovering allows normal expiration
+        s.set_island_hovered_for(0, false);
+        assert!(s.expire_notice_if_needed());
+        assert!(s.active_notice.is_none());
+    }
+
+    #[test]
+    fn seed_notification_history_populates_without_popup_and_deduplicates() {
+        use super::{NoticeKind, NotificationItem};
+
+        let mut s = SharedState::new(AppConfig::default());
+        s.dirty_island = false;
+
+        let make_item = |app: &str, title: &str, body: &str, ts: &str| NotificationItem {
+            id: 0,
+            app: app.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            timestamp: ts.to_string(),
+            kind: NoticeKind::Notification,
+            accent_color: None,
+            activation: None,
+        };
+
+        s.seed_notification_history(vec![
+            make_item("Telegram", "Sergiu", "Ok", "10:15"),
+            make_item("Telegram", "Sergiu", "Ok", "10:15"), // exact duplicate
+            make_item("Antigravity", "Build", "Release ready", "09:42"),
+        ]);
+
+        assert!(s.active_notice.is_none(), "seeding history must NOT pop active_notice");
+        assert!(s.dirty_island);
+        assert_eq!(s.notifications.len(), 2);
+        assert_eq!(s.notifications[0].app, "Telegram");
+        assert_eq!(s.notifications[1].app, "Antigravity");
+        assert_ne!(s.notifications[0].id, s.notifications[1].id);
+        assert!(s.notifications[0].id > 0 && s.notifications[1].id > 0);
     }
 }

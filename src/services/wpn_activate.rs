@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, Interface, GUID, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{HMODULE, HWND, MAX_PATH};
@@ -24,10 +24,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Notifications::INotificationActivationCallback;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL,
-};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
 
 use crate::config::canonical_app_key;
 use crate::state::{NotificationActivation, RunningApp};
@@ -54,6 +51,7 @@ type SqlitePrepareV2Fn = unsafe extern "C" fn(
     *mut *const c_char,
 ) -> c_int;
 type SqliteStepFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SqliteColumnInt64Fn = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
 type SqliteColumnTextFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
 type SqliteColumnBlobFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void;
 type SqliteColumnBytesFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
@@ -65,6 +63,7 @@ struct WinSqliteApi {
     open_v2: SqliteOpenV2Fn,
     prepare_v2: SqlitePrepareV2Fn,
     step: SqliteStepFn,
+    column_int64: SqliteColumnInt64Fn,
     column_text: SqliteColumnTextFn,
     column_blob: SqliteColumnBlobFn,
     column_bytes: SqliteColumnBytesFn,
@@ -93,6 +92,7 @@ fn sqlite_api() -> Option<&'static WinSqliteApi> {
                 open_v2: sym!(b"sqlite3_open_v2\0", SqliteOpenV2Fn),
                 prepare_v2: sym!(b"sqlite3_prepare_v2\0", SqlitePrepareV2Fn),
                 step: sym!(b"sqlite3_step\0", SqliteStepFn),
+                column_int64: sym!(b"sqlite3_column_int64\0", SqliteColumnInt64Fn),
                 column_text: sym!(b"sqlite3_column_text\0", SqliteColumnTextFn),
                 column_blob: sym!(b"sqlite3_column_blob\0", SqliteColumnBlobFn),
                 column_bytes: sym!(b"sqlite3_column_bytes\0", SqliteColumnBytesFn),
@@ -103,15 +103,21 @@ fn sqlite_api() -> Option<&'static WinSqliteApi> {
         .as_ref()
 }
 
-/// Look up the newest matching WPN toast record in `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`
-/// so clicking a notification in the Notch can invoke its exact `launch` payload / chat ID.
-pub fn lookup_wpn_activation(
-    known_aumid: Option<&str>,
-    app_name: &str,
-    title: &str,
-    body: &str,
-) -> Option<NotificationActivation> {
-    let api = sqlite_api()?;
+/// A historical Windows toast notification read from `wpndatabase.db`.
+#[derive(Debug, Clone)]
+pub struct WpnHistoryNotification {
+    pub wpn_id: u32,
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub timestamp: String,
+    pub activation: NotificationActivation,
+}
+
+/// Safely snapshot `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`
+/// (along with `-wal` and `-shm`) into `%TEMP%\NotchMonard_wpn_snap\w.db` so we never
+/// lock Windows' live WPN SQLite database.
+fn snapshot_wpn_db() -> Option<PathBuf> {
     let local_app = std::env::var("LOCALAPPDATA").ok()?;
     let src_db = PathBuf::from(local_app)
         .join("Microsoft")
@@ -135,6 +141,269 @@ pub fn lookup_wpn_activation(
             let _ = fs::remove_file(&s_dst);
         }
     }
+    Some(dst_db)
+}
+
+fn current_windows_filetime() -> i64 {
+    const EPOCH_DIFF_TICKS: i64 = 116_444_736_000_000_000;
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| {
+            (d.as_secs() as i64)
+                .saturating_mul(10_000_000)
+                .saturating_add((d.subsec_nanos() / 100) as i64)
+                .saturating_add(EPOCH_DIFF_TICKS)
+        })
+        .unwrap_or(0)
+}
+
+fn filetime_to_local_hhmm(filetime: i64) -> String {
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    if filetime <= 0 {
+        return String::new();
+    }
+    let unix_secs = (filetime / 10_000_000) - EPOCH_DIFF_SECS;
+    if let Some(dt) = chrono::DateTime::from_timestamp(unix_secs, 0) {
+        dt.with_timezone(&chrono::Local).format("%H:%M").to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn derive_friendly_app_name(primary_id: &str, display_name_asset: &str) -> String {
+    let asset = display_name_asset.trim();
+    if !asset.is_empty()
+        && !asset.to_ascii_lowercase().starts_with("ms-resource:")
+        && !asset.starts_with("@{")
+    {
+        return asset.to_string();
+    }
+
+    let low = primary_id.to_ascii_lowercase();
+    if low.contains("telegram") {
+        return "Telegram".to_string();
+    }
+    if low.contains("outlook") {
+        return "Outlook".to_string();
+    }
+    if low.contains("msteams") || low.contains("microsoft.teams") {
+        return "Microsoft Teams".to_string();
+    }
+    if low.contains("armourycrate") {
+        return "Armoury Crate".to_string();
+    }
+    if low.contains("viber") {
+        return "Viber".to_string();
+    }
+    if low.contains("whatsapp") {
+        return "WhatsApp".to_string();
+    }
+    if low.contains("discord") {
+        return "Discord".to_string();
+    }
+    if low.contains("steam") {
+        return "Steam".to_string();
+    }
+    if low.contains("nvidia") {
+        return "NVIDIA".to_string();
+    }
+    if low.contains("securityandmaintenance") || low.contains("securityhealth") {
+        return "Windows Security".to_string();
+    }
+
+    // Strip `!AppId` suffix and `_publisherHash` suffix from AUMIDs
+    let base = primary_id.split('!').next().unwrap_or(primary_id).trim();
+    let without_hash = if let Some((left, right)) = base.rsplit_once('_') {
+        if right.len() >= 8 && right.chars().all(|c| c.is_ascii_alphanumeric()) {
+            left
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+
+    // Handle `electron.app.Antigravity` or reverse-DNS/path IDs cleanly
+    let seg = without_hash
+        .rsplit(['\\', '/', '.'])
+        .find(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("exe"))
+        .unwrap_or(without_hash)
+        .trim();
+
+    let cleaned = seg
+        .strip_suffix(".exe")
+        .or_else(|| seg.strip_suffix(".EXE"))
+        .unwrap_or(seg)
+        .trim();
+
+    if cleaned.is_empty() {
+        "Windows".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Load recent non-expired toast notifications directly from the Windows Notification Center
+/// SQLite database (`wpndatabase.db`) so the Notifications tab is populated immediately on startup.
+pub fn load_windows_notification_history(limit: usize) -> Vec<WpnHistoryNotification> {
+    let mut out = Vec::new();
+    let Some(api) = sqlite_api() else {
+        return out;
+    };
+    let Some(dst_db) = snapshot_wpn_db() else {
+        return out;
+    };
+    let Ok(db_cstr) = CString::new(dst_db.to_string_lossy().as_bytes()) else {
+        return out;
+    };
+
+    let mut db_ptr: *mut c_void = ptr::null_mut();
+    let rc = unsafe {
+        (api.open_v2)(
+            db_cstr.as_ptr(),
+            &mut db_ptr,
+            SQLITE_OPEN_READONLY,
+            ptr::null(),
+        )
+    };
+    if rc != 0 || db_ptr.is_null() {
+        if !db_ptr.is_null() {
+            unsafe { (api.close)(db_ptr) };
+        }
+        return out;
+    }
+
+    let clamped_limit = limit.clamp(1, 200);
+    let sql_str = format!(
+        "SELECT n.Id, n.Payload, h.PrimaryId, a.AssetValue, n.ArrivalTime, n.ExpiryTime \
+         FROM Notification n \
+         JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
+         LEFT JOIN HandlerAssets a ON a.HandlerId = h.RecordId AND a.AssetKey = 'DisplayName' \
+         WHERE n.Type = 'toast' AND n.Payload IS NOT NULL \
+         ORDER BY n.\"Order\" DESC \
+         LIMIT {clamped_limit}"
+    );
+    let Ok(sql) = CString::new(sql_str) else {
+        unsafe { (api.close)(db_ptr) };
+        return out;
+    };
+
+    let mut stmt: *mut c_void = ptr::null_mut();
+    let prep_rc = unsafe { (api.prepare_v2)(db_ptr, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
+
+    if prep_rc == 0 && !stmt.is_null() {
+        let now_ft = current_windows_filetime();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        while unsafe { (api.step)(stmt) } == SQLITE_ROW {
+            let wpn_id = unsafe { (api.column_int64)(stmt, 0) } as u32;
+            if !seen_ids.insert(wpn_id) {
+                continue;
+            }
+
+            let expiry_time = unsafe { (api.column_int64)(stmt, 5) };
+            if expiry_time > 0 && now_ft > 0 && expiry_time < now_ft {
+                continue;
+            }
+
+            let payload_xml = unsafe {
+                let len = (api.column_bytes)(stmt, 1);
+                let ptr = (api.column_blob)(stmt, 1);
+                if ptr.is_null() || len <= 0 {
+                    String::new()
+                } else {
+                    let slice = std::slice::from_raw_parts(ptr as *const u8, len as usize);
+                    String::from_utf8_lossy(slice)
+                        .trim_end_matches('\0')
+                        .to_string()
+                }
+            };
+            if payload_xml.is_empty() {
+                continue;
+            }
+
+            let parsed = parse_toast_xml(&payload_xml);
+            if parsed.texts.is_empty() {
+                continue;
+            }
+
+            let primary_id = unsafe {
+                let p = (api.column_text)(stmt, 2);
+                if p.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(p as *const c_char)
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
+            let display_asset = unsafe {
+                let p = (api.column_text)(stmt, 3);
+                if p.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(p as *const c_char)
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
+            let arrival_time = unsafe { (api.column_int64)(stmt, 4) };
+
+            let app = derive_friendly_app_name(&primary_id, &display_asset);
+            let title = parsed.texts[0].clone();
+            let body = if parsed.texts.len() > 1 {
+                parsed.texts[1..].join(" · ")
+            } else {
+                String::new()
+            };
+            let timestamp = filetime_to_local_hhmm(arrival_time);
+
+            let clsid = if parsed.launch_args.is_some()
+                && parsed.activation_type.as_deref() != Some("protocol")
+                && !primary_id.is_empty()
+            {
+                resolve_activator_clsid(&primary_id)
+            } else {
+                None
+            };
+
+            let activation = NotificationActivation {
+                aumid: if primary_id.is_empty() {
+                    None
+                } else {
+                    Some(primary_id)
+                },
+                launch_args: parsed.launch_args,
+                activation_type: parsed.activation_type,
+                activator_clsid: clsid,
+            };
+
+            out.push(WpnHistoryNotification {
+                wpn_id,
+                app,
+                title,
+                body,
+                timestamp,
+                activation,
+            });
+        }
+        unsafe { (api.finalize)(stmt) };
+    }
+
+    unsafe { (api.close)(db_ptr) };
+    out
+}
+
+/// Look up the newest matching WPN toast record in `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`
+/// so clicking a notification in the Notch can invoke its exact `launch` payload / chat ID.
+pub fn lookup_wpn_activation(
+    known_aumid: Option<&str>,
+    app_name: &str,
+    title: &str,
+    body: &str,
+) -> Option<NotificationActivation> {
+    let api = sqlite_api()?;
+    let dst_db = snapshot_wpn_db()?;
 
     let db_cstr = CString::new(dst_db.to_string_lossy().as_bytes()).ok()?;
     let mut db_ptr: *mut c_void = ptr::null_mut();
@@ -282,7 +551,11 @@ pub fn activate_notification(
         let com_ok = hr.is_ok();
 
         let done = activate_inner(&app, &title, activation.as_ref(), &running_apps);
-        if !done {
+        if done {
+            // Even when COM/protocol activation succeeds, `WS_EX_NOACTIVATE` on the Island
+            // can prevent the target app from taking foreground focus, so reinforce it.
+            let _ = try_focus_running_app(&app, &title, &running_apps);
+        } else {
             focus_or_launch_fallback(&app, &title, activation.as_ref(), &running_apps);
         }
 
@@ -365,18 +638,46 @@ fn activate_inner(
 }
 
 fn focus_hwnd(hwnd: HWND) {
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let _ = ShowWindow(
-            hwnd,
-            if IsIconic(hwnd).as_bool() {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
-        let _ = SetForegroundWindow(hwnd);
+    crate::win32::taskbar_ctrl::focus_hwnd_force(hwnd);
+}
+
+fn try_focus_running_app(app: &str, title: &str, running_apps: &[RunningApp]) -> bool {
+    if let Some(hwnd_val) = find_matching_window(app, title, running_apps)
+        .or_else(|| find_matching_agent_window(app, title, running_apps))
+    {
+        focus_hwnd(HWND(hwnd_val as *mut c_void));
+        return true;
     }
+
+    let fresh = crate::win32::taskbar_ctrl::enumerate_running_apps();
+    if let Some(hwnd_val) = find_matching_window(app, title, &fresh)
+        .or_else(|| find_matching_agent_window(app, title, &fresh))
+    {
+        focus_hwnd(HWND(hwnd_val as *mut c_void));
+        return true;
+    }
+
+    // Check tray-only / hidden background apps (e.g. Telegram closed to system tray)
+    let app_key = canonical_app_key(app);
+    let raw_needle = app.trim().to_ascii_lowercase();
+    let bg_apps = crate::win32::taskbar_ctrl::enumerate_background_apps();
+    if let Some(bg) = bg_apps.iter().find(|b| {
+        let stem = Path::new(&b.exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name_low = b.name.to_ascii_lowercase();
+        (!app_key.is_empty()
+            && (canonical_app_key(&stem) == app_key || canonical_app_key(&name_low) == app_key))
+            || (!raw_needle.is_empty()
+                && (stem.contains(&raw_needle) || name_low.contains(&raw_needle)))
+    }) {
+        crate::win32::taskbar_ctrl::activate_background_app(bg.pid, &bg.exe_path);
+        return true;
+    }
+
+    false
 }
 
 /// Extract a project/workspace folder name from an agent detail string (e.g.
@@ -495,10 +796,7 @@ fn focus_or_launch_fallback(
     activation: Option<&NotificationActivation>,
     running_apps: &[RunningApp],
 ) {
-    if let Some(hwnd_val) = find_matching_window(app, title, running_apps)
-        .or_else(|| find_matching_agent_window(app, title, running_apps))
-    {
-        focus_hwnd(HWND(hwnd_val as *mut c_void));
+    if try_focus_running_app(app, title, running_apps) {
         return;
     }
 
@@ -940,5 +1238,39 @@ mod tests {
             Some(202)
         );
         assert_eq!(find_matching_agent_window("Antigravity", "", &apps), Some(101));
+    }
+
+    #[test]
+    fn loads_live_windows_notification_history_cleanly() {
+        assert_eq!(
+            derive_friendly_app_name("electron.app.Antigravity", ""),
+            "Antigravity"
+        );
+        assert_eq!(
+            derive_friendly_app_name("B9ECED6F.ArmouryCrate_qmba6cd70vzyy!App", "ms-resource:DisplayName"),
+            "Armoury Crate"
+        );
+        assert_eq!(
+            derive_friendly_app_name(
+                "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
+                ""
+            ),
+            "Outlook"
+        );
+
+        let items = load_windows_notification_history(50);
+        eprintln!("WPN_HISTORY_COUNT={}", items.len());
+        assert!(items.len() <= 50);
+        for item in &items {
+            assert!(!item.app.trim().is_empty(), "app name must be non-empty");
+            assert!(
+                !item.title.trim().is_empty() || !item.body.trim().is_empty(),
+                "notification must have text"
+            );
+            if !item.timestamp.is_empty() {
+                assert_eq!(item.timestamp.len(), 5, "timestamp should be HH:MM, got {}", item.timestamp);
+                assert_eq!(item.timestamp.as_bytes()[2], b':');
+            }
+        }
     }
 }

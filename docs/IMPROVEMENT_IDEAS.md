@@ -1,0 +1,112 @@
+# NotchMonard — idei de îmbunătățire (dec. 2026)
+
+Rezultatul analizei pe tot proiectul. Secțiunea 1 e deja implementată; restul sunt propuneri ordonate după valoare/efort.
+
+## 1. Implementat în această sesiune
+
+| Problemă | Cauza găsită | Ce s-a schimbat |
+|---|---|---|
+| Fereastra focusată sare pe prima poziție în taskbar | Lista venea direct din `EnumWindows`, care întoarce ordinea Z (fereastra activă e prima) | Ordine stabilă după momentul deschiderii; ferestrele aceleiași aplicații rămân grupate (`stable_order_apps`, cu test) |
+| AnyDesk se lipește de bară/notch | În modul „Replace Windows taskbar”, Explorer rescrie work area-ul cu banda taskbar-ului nativ ascuns (48 px logici = 60 px la 125%). Watchdog-ul tolera ±2 px, deci 60 față de 62 nu era detectat. Ferestrele maximizate *după* rezervare nu mai erau verificate, iar fereastra corectată o dată era exceptată pentru totdeauna | Orice intruziune în banda rezervată e tratată ca drift. Watchdog la 500 ms pentru ferestrele maximizate pe monitorul principal (oprit în fullscreen). Până la 3 reîncercări pentru aplicațiile care își pun singure rect-ul înapoi. Broadcast `WM_SETTINGCHANGE` limitat (max 1 la 5 s) pentru aplicațiile care țin work area-ul în cache. Eliminat `46px` hard-codat |
+| Nu se vede conexiunea la internet | Nu exista cod de rețea | Serviciu nou `services/network.rs`: Wi-Fi (SSID + semnal), Ethernet, celular, Internet da/nu, IPv4. Iconiță în taskbar (arce Wi-Fi după semnal, topologie pentru cablu, punct portocaliu = „fără Internet”). Click: lista de rețele Windows; click dreapta: setările de rețea |
+| Settings în 3 locuri + „Detach” inutil | — | Scoase rotița și butonul Detach din zona ceasului. Drag-ul de pe grip detașează; **click dreapta pe grip** schimbă marginea. Settings rămâne în header-ul Island, tray, Alt+Shift+S și căutarea din Start |
+| Start: dubluri, fără iconițe reale | Lista Quick Actions dubla Island-ul; plăcile afișau monograme („NO”, „TE”) | Iconițe reale ale aplicațiilor. Bandă „glance” cu CPU/RAM/Disc/Uptime (click → Task Manager). „Recent files” (Recent-ul shell-ului, cu iconițe și vechime). Footer: All apps + Lock / Sleep / Restart / Shut down (Restart și Shut down cer al doilea click în 3.5 s). Toate acțiunile vechi rămân în căutare |
+| Clipboard: scroll orizontal, prea rapid pe touchpad | Fiecare mesaj de wheel muta o pagină întreagă, indiferent de delta. Un touchpad trimite zeci de mesaje mici | Grilă verticală (Cards: 3 coloane, Compact: 2) cu scroll în pixeli. Pas proporțional cu delta, plafonat la o treaptă per mesaj, iar ținta nu poate fugi mai mult de ~96 px înaintea poziției vizibile. Glisare lină, scrollbar, `reduce_motion` respectat |
+| Text stricat „В·”, „вЂ”” în taskbar | Fișier salvat cu altă codificare | Reparat |
+
+## 1b. Implementat în runda a doua (verificat vizual în aplicație)
+
+- **Scroll proporțional în toate listele** (Files, Downloads, Mixer, Processes/Ports, Agents, VPN). Un notch de mouse înseamnă tot un rând. Pe touchpad deltele mici se acumulează la jumătate de viteză, așa că un swipe de 1 cm mută 1–2 rânduri.
+- **Clipboard, click dreapta pe card**: Copy · Pin/Unpin · **Extract text (OCR)** pentru imagini · Open file location pentru fișiere · **Delete from history**.
+  - OCR-ul folosește motorul local din Windows (`Windows.Media.Ocr`) și păstrează rândurile.
+  - Textul extras devine elementul activ din clipboard.
+- **Gruparea ferestrelor în taskbar**: o singură iconiță pe aplicație, cu badge (2, 3, … 9+).
+  - Click aduce în față fereastra folosită cel mai recent.
+  - Click din nou, cât timp aplicația e în față, trece la următoarea fereastră a ei.
+  - Se poate opri din Settings › Taskbar › „Group windows of the same app”.
+- **Start, căutare inteligentă**:
+  - `=12*7` sau `2+3*4` → calculator; Enter copiază rezultatul.
+  - „bluetooth”, „wifi”, „display”, „sunet”… → pagina potrivită din Setările Windows (25 de pagini).
+  - Căutarea pe web e mereu ultima opțiune; `?ceva` o pune prima.
+- **Start**: iconițele fișierelor recente arată tipul fișierului, fără săgeata de shortcut. Iconița de Power desenată corect.
+- **Skill-ul de build** a fost copiat în `.claude/skills/win11notch-build-run/`. Am corectat flag-ul de smoke test (`--smoke-test 1500`; vechiul `--smoke-test-ms` pornea o instanță normală care nu se mai oprea).
+
+## 1c. Implementat în runda a treia (verificat vizual în aplicație)
+
+- **Butoanele din taskbar sunt acum open/close.**
+  - Wi-Fi: al doilea click pe iconiță închide fereastra Windows de rețele. Un click oriunde altundeva pe bară o închide și el. Fereastra nu se mai redeschide.
+  - Ceas, notificări, CPU/RAM, volum și media: al doilea click închide Island-ul dacă tab-ul respectiv e deja deschis.
+  - Click dreapta pe ceas (Notification Center) și pe Start (Start-ul Windows): un al doilea click le închide.
+  - Cauza: bara are `WS_EX_NOACTIVATE`, deci click-urile pe ea nu iau focusul de la fereastra Windows, care se închide doar când pierde focusul. Acum NotchMonard ține minte ce a deschis și redă focusul ferestrei active dinainte (sau desktopului). Merge și cu o aplicație pe tot ecranul.
+- **Iconița Wi-Fi e mai mică**, aceeași dimensiune ca volumul.
+- **Live Activities în notch-ul strâns:**
+  - **descărcare în curs**: numele fișierului, mărimea, viteza live (de ex. „8.0 MB · 1.2 MB/s”) și o bară animată. Click deschide tab-ul Downloads;
+  - **puncte de confidențialitate**, ca pe iPhone: verde = camera e folosită, portocaliu = microfonul e folosit (din registrul `CapabilityAccessManager`, la 2 s);
+  - **baterie**: „Charging” la conectarea încărcătorului, „On battery” la deconectare, avertisment la 20% și 10%.
+- **Start, aplicații din Store**: căutarea vede acum tot ce e în `shell:AppsFolder` (pe PC-ul tău 259 de aplicații, dintre care 49 din Store), cu iconițele lor reale.
+- **Start, căutare de fișiere**:
+  - index propriu, rapid, al numelor de fișiere și foldere din Desktop, Documents, Downloads, Pictures, Videos, Music și OneDrive;
+  - la tine: 7 370 de intrări în 0,18 s. Se reîmprospătează la 10 minute, la deschiderea meniului;
+  - rezultatele arată folderul părinte („New Text Document.txt · Desktop”);
+  - fișierele modificate recent sunt puse mai sus;
+  - ultimul rând deschide căutarea completă în Explorer (`search-ms:`).
+- **Iconițe reale** în toate rezultatele căutării din Start.
+## 2. Probleme găsite, încă nereparate
+
+- **`WM_MOUSEHWHEEL` nu e tratat nicăieri.** Scroll-ul orizontal de pe touchpad nu face nimic.
+- **Cod mort.** În Island, `ToggleKeepAwake`, `LockScreen` și `EmptyRecycleBin` au handler, dar nu sunt desenate nicăieri. În Settings, la fel `ToolKeepAwake`.
+- **`gpu_percent` și `fps_estimate` nu sunt măsurate niciodată**, deci afișează mereu 0. Trebuie fie implementate (PDH `\GPU Engine(*)\Utilization Percentage`), fie ascunse.
+- **Start menu-ul nu e DPI-aware.** Scalează după înălțimea monitorului / 1080 și nu tratează `WM_DPICHANGED`.
+- **Fișierele `.bak_*` din `src/`.** Pot fi șterse după ce confirmi că modificările sunt bune.
+
+## 3. Idei noi: Island / Notch
+
+1. **Live Activities în notch-ul strâns**, ca pe iPhone:
+   - progresul download-urilor;
+   - timer/pomodoro;
+   - „meeting în 5 min” din calendar;
+   - încărcarea bateriei la conectare;
+   - schimbarea rețelei („Conectat la ArcherC6”).
+2. **Clipboard Pro**:
+   - căutare în istoric;
+   - ștergere per element (click dreapta);
+   - „Paste as plain text”;
+   - OCR pe imagini (`Windows.Media.Ocr`, local): copiezi un screenshot și primești textul;
+   - detectare automată de link / culoare / email cu acțiuni rapide.
+3. **Curățarea orbitei.** Settings, Mute Mic și Color Picker apar de 2–3 ori. Pot fi înlocuite cu:
+   - **Focus / Do Not Disturb**: oprește toast-urile și pune statusul;
+   - **Screen recorder**: `Win+Alt+R` / Snipping Tool video;
+   - **Hotspot mobil** (on/off).
+4. **Drop zone pe notch.** Tragi un fișier pe notch: se deschide shelf-ul, cu opțiunile „Trimite pe telefon” / „Copiază calea” / „Arhivează”.
+
+## 4. Idei noi: Taskbar
+
+1. **Grupare cu badge.** Brave cu 3 ferestre devine o singură iconiță cu „3”. La hover apare lista ferestrelor, cu preview (thumbnail-ul există deja).
+2. **Reordonare prin drag** a aplicațiilor pinned. Ordinea stabilă e acum baza pentru asta.
+3. **Baterie în zona din dreapta** pe laptopuri (`has_battery`). Procent + încărcare; click deschide Power plan (care există deja în Controls).
+4. **Meniu click dreapta pe rețea**:
+   - conectare VPN (`vpn.rs` există);
+   - viteza curentă ↓/↑ (`net_down_kbps` există);
+   - copiere IP local.
+5. **Pill-uri pentru desktopurile virtuale** (1 · 2 · 3) lângă Start.
+6. **Ceas cu calendar.** Click arată luna curentă plus evenimentele de azi (WinRT `AppointmentStore`, local).
+
+## 5. Idei noi: Start
+
+1. **Căutare inteligentă**:
+   - `=12*7` → calculator;
+   - `100 usd in mdl` → conversie;
+   - `>` → comandă în terminal;
+   - `?` → căutare web.
+2. **Căutare de fișiere** prin indexul Windows Search (`SystemIndex`), cu rezultate grupate pe Aplicații / Fișiere / Setări.
+3. **Deep-link-uri în Setări Windows.** Scrii „bluetooth”, „display”, „sunet” și se deschide direct pagina `ms-settings:` potrivită.
+4. **Navigare completă din tastatură pe ecranul home**: săgeți prin plăci și recente, Tab între secțiuni.
+5. **„Continuă de unde ai rămas”**: ultimele 2–3 foldere deschise în Explorer și ultimele tab-uri din browser (via Jump Lists).
+
+## 6. Pași următori recomandați
+
+1. Testează versiunea nouă (vezi mai jos), în special AnyDesk maximizat și scroll-ul pe touchpad în Clipboard.
+2. Aplică scroll-ul proporțional și în celelalte liste (secțiunea 2, primul punct).
+3. Implementează gruparea cu badge + hover list (secțiunea 4.1) și ștergerea per element din Clipboard.
+
+Build nou: `target\next\release\Win11Notch.exe`. Instanța care rulează acum blochează `target\release`.

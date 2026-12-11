@@ -256,12 +256,6 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         cfg.hide_in_fullscreen_attached,
         BoolField::HideInFullscreenAttached,
     );
-    b.switch_row(
-        "Disable Notch while gaming",
-        "Hide the Island completely while a fullscreen game is running (pauses its render loop and releases the 1ms timer)",
-        cfg.disable_island_while_gaming,
-        BoolField::DisableIslandWhileGaming,
-    );
     b.info_banner(
         "Hidden until hover vs. fullscreen hiding",
         "Hidden until hover applies only while the Taskbar is off. On the desktop it hides the island; in fullscreen or maximized apps it collapses to the mini pill — the same result as the switches above, so they never fight.",
@@ -465,6 +459,12 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
         cfg.taskbar_show_desktop_btn,
         BoolField::TaskbarShowDesktopBtn,
     );
+    b.switch_row(
+        "Group windows of the same app",
+        "One button per app with a window count; click again to cycle its windows",
+        cfg.taskbar_group_windows,
+        BoolField::TaskbarGroupWindows,
+    );
 
     b.group_title("APP BUTTONS ACROSS DISPLAYS");
     let apps_modes: Vec<_> = TaskbarAppsMode::ALL
@@ -653,6 +653,14 @@ pub(super) fn build_huds_audio(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
 
 pub(super) fn build_gaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     let cfg = &snap.cfg;
+    b.group_title("GAMING SAFETY");
+    b.switch_row(
+        "Disable Notch while gaming",
+        "Hide the Island completely while a fullscreen game is running (prevents accidental hover-open in FPS/mouse games, pauses render loop, and releases the 1ms timer)",
+        cfg.disable_island_while_gaming,
+        BoolField::DisableIslandWhileGaming,
+    );
+
     b.group_title("GAMER OVERLAY");
     b.switch_row(
         "Gamer Overlay strip",

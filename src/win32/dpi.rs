@@ -1,8 +1,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -11,7 +11,10 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -22,14 +25,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow,
-    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongW,
+    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GA_ROOTOWNER,
     GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CYSCREEN,
-    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_THICKFRAME,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
 use super::from_wide_null;
+use crate::state::MonitorWindowState;
 
 /// Enable Per-Monitor DPI Awareness v2 for crisp scaling across multi-monitor setups.
 pub fn init_dpi_awareness() {
@@ -367,6 +371,7 @@ struct WindowEval {
     hwnd: HWND,
     pid: u32,
     hmon: HMONITOR,
+    mon_key: i64,
     rect: RECT,
     style: u32,
     ex_style: u32,
@@ -534,16 +539,26 @@ unsafe fn eval_window_state(
     let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
     let has_thickframe = (style & WS_THICKFRAME.0) == WS_THICKFRAME.0;
 
-    // A maximized desktop window (`IsZoomed`) like Antigravity/Electron/Brave/Telegram is NEVER
-    // treated as exclusive fullscreen unless Shell explicitly reports D3D/presentation fullscreen.
+    let work_has_strip = mon.work_top > mon.top + 8
+        || mon.work_bottom < mon.bottom - 8
+        || mon.work_left > mon.left + 8
+        || mon.work_right < mon.right - 8;
+
+    // A normal maximized window fits inside `work` (so `covers_monitor` is false whenever a
+    // taskbar strip is reserved). A true fullscreen window (YouTube `F`, Brave `F11`, VLC, games)
+    // expands past the taskbar strip to cover the entire monitor (`covers_monitor == true`),
+    // even if Chromium keeps `WS_MAXIMIZE` / `WS_CAPTION` set while in HTML5 fullscreen.
     let is_fullscreen = covers_monitor
-        && (quns_fullscreen || (!is_maximized && (!has_caption || !has_thickframe)));
+        && (quns_fullscreen
+            || work_has_strip
+            || (!is_maximized && (!has_caption || !has_thickframe)));
 
     Some((
         WindowEval {
             hwnd,
             pid,
             hmon,
+            mon_key: monitor_key(&mon),
             rect,
             style,
             ex_style,
@@ -555,146 +570,385 @@ unsafe fn eval_window_state(
     ))
 }
 
-/// Detect whether the active foreground window (excluding desktop, shell, and our own process)
-/// is currently `(is_fullscreen, is_maximized)`.
+/// Evaluate EVERY connected display independently and return a sorted `Vec<MonitorWindowState>`
+/// keyed by `monitor_key`.
 ///
-/// When the foreground window is an in-app popup, context menu, dropdown, or owned dialog
-/// inside a fullscreen/maximized application (such as Telegram right-click menus or browser
-/// dropdowns), this resolves the owning or underlying application window so stealth/taskbar
-/// fullscreen policies remain stable.
-pub fn detect_foreground_state() -> (bool, bool) {
+/// For the monitor hosting the active foreground window, transient popups / context menus /
+/// owned dialogs (e.g. Telegram right-click menus or Chromium dropdowns) are resolved to their
+/// underlying application window so per-monitor stealth & fullscreen policies never flicker.
+/// Every other monitor is evaluated independently from its own topmost visible application window.
+pub fn detect_all_monitor_states() -> Vec<MonitorWindowState> {
     unsafe {
-        let fg = GetForegroundWindow();
         let desktop = GetDesktopWindow();
         let shell = GetShellWindow();
-        if fg.0.is_null() || fg == desktop || fg == shell {
-            return (false, false);
-        }
-        if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return (false, false);
-        }
-
-        // Ignore NotchMonard's own floating overlays (Island, Taskbar, Start Menu),
-        // while allowing a maximized Settings window (`IsZoomed`) to count as maximized.
         let current_pid = GetCurrentProcessId();
-        let mut fg_pid = 0u32;
-        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        if fg_pid == current_pid {
-            return (false, IsZoomed(fg).as_bool());
-        }
+        let total_monitors = all_monitors().len().max(1);
 
-        // Check Windows Shell's official user notification state (only true for real D3D/busy fullscreen).
-        let quns_fullscreen = SHQueryUserNotificationState()
-            .map(|st| {
-                st == QUNS_RUNNING_D3D_FULL_SCREEN
-                    || st == QUNS_BUSY
-                    || st == QUNS_PRESENTATION_MODE
-            })
-            .unwrap_or(false);
+        let quns = SHQueryUserNotificationState().ok();
+        let quns_d3d_exclusive = quns == Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        let quns_fullscreen = matches!(
+            quns,
+            Some(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE)
+        );
 
-        let Some((fg_eval, fg_class)) =
-            eval_window_state(fg, quns_fullscreen, desktop, shell, current_pid)
-        else {
-            return (false, false);
+        let make_state = |eval: &WindowEval, cls: &str, is_fg_mon: bool| -> MonitorWindowState {
+            let gaming_fullscreen = if eval.is_fullscreen {
+                let exe = process_exe_name_for_pid(eval.pid);
+                classify_gaming_fullscreen(true, is_fg_mon && quns_d3d_exclusive, cls, &exe)
+            } else {
+                false
+            };
+            MonitorWindowState {
+                monitor_key: eval.mon_key,
+                fullscreen: eval.is_fullscreen,
+                maximized: eval.is_maximized,
+                gaming_fullscreen,
+            }
         };
 
-        if fg_eval.is_fullscreen || fg_eval.is_maximized {
-            return (fg_eval.is_fullscreen, fg_eval.is_maximized);
+        let mut states: Vec<MonitorWindowState> = Vec::with_capacity(total_monitors);
+
+        // 1. Resolve the active foreground window first (including owner/popup fallback)
+        //    so its monitor always reflects the underlying application cleanly.
+        if let Some((fg_eval, fg_cls)) =
+            resolve_foreground_eval(quns_fullscreen, desktop, shell, current_pid)
+        {
+            states.push(make_state(&fg_eval, &fg_cls, true));
         }
 
-        // Tier 1: Walk explicit Win32 owner chain (`GW_OWNER`, plus `GA_ROOTOWNER` fallback) so owned
-        // menus, reaction bars, Save/Open dialogs, and modal popups preserve the parent app state.
-        let mut cur = fg;
-        for _ in 0..8 {
-            let mut owner = GetWindow(cur, GW_OWNER).unwrap_or_default();
-            if owner.0.is_null() && cur == fg {
-                let root_owner = GetAncestor(fg, GA_ROOTOWNER);
-                if !root_owner.0.is_null() && root_owner != fg {
-                    owner = root_owner;
-                }
-            }
-            if owner.0.is_null() || owner == cur || owner == fg {
-                break;
-            }
-            if let Some((owner_eval, _)) =
-                eval_window_state(owner, quns_fullscreen, desktop, shell, current_pid)
-            {
-                if owner_eval.hmon == fg_eval.hmon
-                    && (owner_eval.is_fullscreen || owner_eval.is_maximized)
+        // 2. Scan remaining monitors independently in Z-order (topmost normal window per display).
+        let mut cur = GetTopWindow(HWND::default()).unwrap_or_default();
+        let mut guard = 0usize;
+        while !cur.0.is_null() && guard < 160 && states.len() < total_monitors {
+            guard += 1;
+            if let Some((ev, cls)) = eval_window_state(cur, false, desktop, shell, current_pid) {
+                let is_tool = (ev.ex_style & WS_EX_TOOLWINDOW.0) != 0
+                    && (ev.ex_style & WS_EX_APPWINDOW.0) == 0;
+                let (is_transient, _) = classify_foreground_window(
+                    &cls,
+                    ev.style,
+                    ev.ex_style,
+                    ev.covers_monitor,
+                    ev.is_maximized,
+                );
+                if !is_tool
+                    && !is_transient
+                    && !states.iter().any(|s| s.monitor_key == ev.mon_key)
                 {
-                    return (owner_eval.is_fullscreen, owner_eval.is_maximized);
+                    states.push(make_state(&ev, &cls, false));
                 }
             }
-            cur = owner;
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
         }
 
-        // Tier 2 & 3: For unowned in-app popups (e.g. Qt context menus in Telegram, Chromium
-        // `<select>`/right-click menus, `#32768`, tooltips), walk downwards in Z-order on the same
-        // monitor, skipping sibling popups until we hit the underlying application window.
-        let (is_transient, allow_cross_process) = classify_foreground_window(
-            &fg_class,
-            fg_eval.style,
-            fg_eval.ex_style,
-            fg_eval.covers_monitor,
-            fg_eval.is_maximized,
-        );
-        if is_transient {
-            let mut zcur = GetWindow(fg, GW_HWNDNEXT).unwrap_or_default();
-            let mut guard = 0usize;
-            let mut first_cross_pid: Option<(bool, bool)> = None;
-            while !zcur.0.is_null() && guard < 160 {
-                guard += 1;
-                if zcur != fg {
-                    let cls = window_class_name(zcur);
-                    if is_desktop_class(&cls)
-                        && IsWindowVisible(zcur).as_bool()
-                        && !is_window_cloaked(zcur)
+        states.sort_by_key(|s| s.monitor_key);
+        states
+    }
+}
+
+unsafe fn resolve_foreground_eval(
+    quns_fullscreen: bool,
+    desktop: HWND,
+    shell: HWND,
+    current_pid: u32,
+) -> Option<(WindowEval, String)> {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() || fg == desktop || fg == shell {
+        return None;
+    }
+    if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+        return None;
+    }
+
+    let mut fg_pid = 0u32;
+    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+    if fg_pid == current_pid {
+        // Our own overlay/Settings window: let Z-order scan inspect the underlying app,
+        // unless Settings itself is maximized on its monitor.
+        if IsZoomed(fg).as_bool() {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if let Some(mon) = monitor_rect_from_hmonitor(hmon) {
+                return Some((
+                    WindowEval {
+                        hwnd: fg,
+                        pid: fg_pid,
+                        hmon,
+                        mon_key: monitor_key(&mon),
+                        rect: RECT::default(),
+                        style: 0,
+                        ex_style: 0,
+                        covers_monitor: false,
+                        is_fullscreen: false,
+                        is_maximized: true,
+                    },
+                    String::new(),
+                ));
+            }
+        }
+        return None;
+    }
+
+    let (fg_eval, fg_class) =
+        eval_window_state(fg, quns_fullscreen, desktop, shell, current_pid)?;
+
+    if fg_eval.is_fullscreen || fg_eval.is_maximized {
+        return Some((fg_eval, fg_class));
+    }
+
+    // Tier 1: Walk explicit Win32 owner chain (`GW_OWNER`, plus `GA_ROOTOWNER` fallback)
+    let mut cur = fg;
+    for _ in 0..8 {
+        let mut owner = GetWindow(cur, GW_OWNER).unwrap_or_default();
+        if owner.0.is_null() && cur == fg {
+            let root_owner = GetAncestor(fg, GA_ROOTOWNER);
+            if !root_owner.0.is_null() && root_owner != fg {
+                owner = root_owner;
+            }
+        }
+        if owner.0.is_null() || owner == cur || owner == fg {
+            break;
+        }
+        if let Some((owner_eval, owner_cls)) =
+            eval_window_state(owner, quns_fullscreen, desktop, shell, current_pid)
+        {
+            if (owner_eval.hmon == fg_eval.hmon
+                || rects_overlap_or_near(owner_eval.rect, fg_eval.rect, 32))
+                && (owner_eval.is_fullscreen || owner_eval.is_maximized)
+            {
+                return Some((owner_eval, owner_cls));
+            }
+        }
+        cur = owner;
+    }
+
+    // Tier 2 & 3: Unowned in-app popups (Qt context menus, Chromium dropdowns, `#32768`)
+    let (is_transient, allow_cross_process) = classify_foreground_window(
+        &fg_class,
+        fg_eval.style,
+        fg_eval.ex_style,
+        fg_eval.covers_monitor,
+        fg_eval.is_maximized,
+    );
+    if is_transient {
+        let mut zcur = GetWindow(fg, GW_HWNDNEXT).unwrap_or_default();
+        let mut guard = 0usize;
+        let mut first_cross_pid: Option<(WindowEval, String)> = None;
+        while !zcur.0.is_null() && guard < 160 {
+            guard += 1;
+            if zcur != fg {
+                let cls = window_class_name(zcur);
+                if is_desktop_class(&cls)
+                    && IsWindowVisible(zcur).as_bool()
+                    && !is_window_cloaked(zcur)
+                {
+                    break;
+                }
+                if let Some((cand_eval, cand_cls)) =
+                    eval_window_state(zcur, quns_fullscreen, desktop, shell, current_pid)
+                {
+                    if cand_eval.hmon == fg_eval.hmon
+                        || rects_overlap_or_near(cand_eval.rect, fg_eval.rect, 32)
                     {
-                        break;
-                    }
-                    if let Some((cand_eval, cand_cls)) =
-                        eval_window_state(zcur, quns_fullscreen, desktop, shell, current_pid)
-                    {
-                        if cand_eval.hmon == fg_eval.hmon {
-                            let (cand_transient, _) = classify_foreground_window(
-                                &cand_cls,
-                                cand_eval.style,
-                                cand_eval.ex_style,
-                                cand_eval.covers_monitor,
-                                cand_eval.is_maximized,
-                            );
-                            if !cand_transient {
-                                if cand_eval.pid == fg_eval.pid {
-                                    return (cand_eval.is_fullscreen, cand_eval.is_maximized);
-                                }
-                                if allow_cross_process
-                                    && first_cross_pid.is_none()
-                                    && rects_overlap_or_near(cand_eval.rect, fg_eval.rect, 32)
-                                {
-                                    first_cross_pid =
-                                        Some((cand_eval.is_fullscreen, cand_eval.is_maximized));
-                                }
+                        let (cand_transient, _) = classify_foreground_window(
+                            &cand_cls,
+                            cand_eval.style,
+                            cand_eval.ex_style,
+                            cand_eval.covers_monitor,
+                            cand_eval.is_maximized,
+                        );
+                        if !cand_transient {
+                            if cand_eval.pid == fg_eval.pid {
+                                return Some((cand_eval, cand_cls));
+                            }
+                            if allow_cross_process
+                                && first_cross_pid.is_none()
+                                && rects_overlap_or_near(cand_eval.rect, fg_eval.rect, 32)
+                            {
+                                first_cross_pid = Some((cand_eval, cand_cls));
                             }
                         }
                     }
                 }
-                zcur = GetWindow(zcur, GW_HWNDNEXT).unwrap_or_default();
             }
-            if allow_cross_process {
-                if let Some(state) = first_cross_pid {
-                    return state;
-                }
+            zcur = GetWindow(zcur, GW_HWNDNEXT).unwrap_or_default();
+        }
+        if allow_cross_process {
+            if let Some(found) = first_cross_pid {
+                return Some(found);
             }
         }
-
-        (fg_eval.is_fullscreen, fg_eval.is_maximized)
     }
+
+    Some((fg_eval, fg_class))
+}
+
+fn process_exe_name_for_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
+
+/// Returns `true` if the window class or executable belongs to a known non-game desktop
+/// application (IDEs like Antigravity/VS Code, browsers, chat clients, terminals, media
+/// players, productivity tools) so `Disable Notch while gaming` never hides the Island on them.
+fn is_non_game_desktop_app(class_name: &str, exe_name: &str) -> bool {
+    let cls_non_game = matches!(
+        class_name,
+        "Chrome_WidgetWin_1"
+            | "Chrome_WidgetWin_0"
+            | "MozillaWindowClass"
+            | "ApplicationFrameWindow"
+            | "CabinetWClass"
+            | "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "ConsoleWindowClass"
+            | "Qt5QWindowIcon"
+            | "Qt6QWindowIcon"
+            | "Notepad"
+            | "OpusApp"
+            | "XLMAIN"
+            | "PPTFrameClass"
+    );
+    if cls_non_game {
+        return true;
+    }
+    let exe = exe_name.trim().to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "antigravity.exe"
+            | "code.exe"
+            | "code - insiders.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+            | "brave.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "telegram.exe"
+            | "discord.exe"
+            | "slack.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "olk.exe"
+            | "outlook.exe"
+            | "spotify.exe"
+            | "vlc.exe"
+            | "mpv.exe"
+            | "potplayermini64.exe"
+            | "explorer.exe"
+            | "windowsterminal.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "cmd.exe"
+            | "obs64.exe"
+            | "obs32.exe"
+            | "notion.exe"
+            | "obsidian.exe"
+            | "figma.exe"
+            | "devenv.exe"
+            | "idea64.exe"
+            | "pycharm64.exe"
+            | "rider64.exe"
+            | "webstorm64.exe"
+            | "clion64.exe"
+            | "goland64.exe"
+            | "androidstudio64.exe"
+            | "photoshop.exe"
+            | "premiere.exe"
+            | "afterfx.exe"
+            | "blender.exe"
+            | "lightshot.exe"
+            | "snippingtool.exe"
+            | "mstsc.exe"
+            | "anydesk.exe"
+            | "rustdesk.exe"
+            | "teamviewer.exe"
+    )
+}
+
+fn classify_gaming_fullscreen(
+    is_fullscreen: bool,
+    quns_d3d_exclusive: bool,
+    class_name: &str,
+    exe_name: &str,
+) -> bool {
+    if !is_fullscreen {
+        return false;
+    }
+    if quns_d3d_exclusive {
+        return true;
+    }
+    !is_non_game_desktop_app(class_name, exe_name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+    #[test]
+    fn classifies_non_game_desktop_apps_vs_fullscreen_games() {
+        // Antigravity / Electron / Brave / Telegram in F11 fullscreen must NOT trigger gaming blackout
+        assert!(!classify_gaming_fullscreen(
+            true,
+            false,
+            "Chrome_WidgetWin_1",
+            "antigravity.exe"
+        ));
+        assert!(!classify_gaming_fullscreen(
+            true,
+            false,
+            "Chrome_WidgetWin_1",
+            "brave.exe"
+        ));
+        assert!(!classify_gaming_fullscreen(
+            true,
+            false,
+            "Qt662QWindowIcon",
+            "telegram.exe"
+        ));
+        // Borderless DX12 game (e.g. Battlefield 6 / CS2) triggers gaming blackout
+        assert!(classify_gaming_fullscreen(
+            true,
+            false,
+            "Battlefield 6",
+            "bf6.exe"
+        ));
+        // Exclusive D3D fullscreen always triggers gaming blackout
+        assert!(classify_gaming_fullscreen(
+            true,
+            true,
+            "SDL_app",
+            "cs2.exe"
+        ));
+        // Non-fullscreen never triggers gaming blackout
+        assert!(!classify_gaming_fullscreen(false, false, "Battlefield 6", "bf6.exe"));
+    }
 
     #[test]
     fn popup_and_menu_classification_handles_qt_chromium_and_dialogs() {

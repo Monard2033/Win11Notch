@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::canonical_app_key;
 use crate::services::{wpn_activate, ComGuard, should_quit};
-use crate::state::{AppState, NoticeKind, NotificationActivation};
+use crate::state::{AppState, NoticeKind, NotificationActivation, NotificationItem};
 use crate::theme::Rgba;
 
 const MAX_INBOX_ITEMS: usize = 50;
@@ -120,6 +120,32 @@ pub fn spawn(state: AppState) {
             let mut recent_uia_hashes: HashMap<u64, Instant> = HashMap::new();
             let mut color_cache: HashMap<String, Option<Rgba>> = HashMap::new();
             let mut last_winrt_retry = Instant::now();
+
+            // Backfill recent Windows Notification Center history without popping banners
+            let history = wpn_activate::load_windows_notification_history(MAX_INBOX_ITEMS);
+            if !history.is_empty() {
+                let mut seeded = Vec::with_capacity(history.len());
+                for h in history {
+                    seen_winrt_ids.insert(h.wpn_id);
+                    let display_app =
+                        normalize_app_display_name(h.app.trim(), h.activation.aumid.as_deref());
+                    let clean_title = h.title.trim().to_string();
+                    let clean_body = deduplicate_body(&clean_title, h.body.trim());
+                    seeded.push(NotificationItem {
+                        id: 0,
+                        app: display_app,
+                        title: clean_title,
+                        body: clean_body,
+                        timestamp: h.timestamp,
+                        kind: NoticeKind::Notification,
+                        accent_color: None,
+                        activation: Some(h.activation),
+                    });
+                }
+                if let Ok(mut s) = state.lock() {
+                    s.seed_notification_history(seeded);
+                }
+            }
 
             let automation: Option<IUIAutomation> = unsafe {
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()

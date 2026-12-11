@@ -60,13 +60,11 @@ Name: "{group}\{#MyAppName} Settings"; Filename: "{app}\{#MyAppExeName}"; Parame
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
-[Registry]
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "NotchMonard"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
-
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+Filename: "schtasks.exe"; Parameters: "/Delete /TN ""Win11Notch"" /F"; Flags: runhidden; RunOnceId: "RemoveStartupTask"
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitWin11Notch"
 Filename: "{cmd}"; Parameters: "/C taskkill /F /IM {#MyAppExeName} >NUL 2>&1"; Flags: runhidden; RunOnceId: "StopWin11Notch"
 

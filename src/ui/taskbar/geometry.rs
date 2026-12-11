@@ -204,37 +204,47 @@ pub(super) fn work_area_drifted(
     pos: TaskbarPosition,
     thickness: i32,
     mon: &MonitorRect,
-    _windows_tray_hidden: bool,
+    windows_tray_hidden: bool,
 ) -> bool {
     let Some(rc_work) = dpi::monitor_work_area(mon) else {
         return false;
     };
-    // Windows keeps the hidden native taskbar strip in secondary-display work
-    // areas even after its AppBar entry is removed, so the effective edge is
-    // the larger reservation between ours and the native strip on that edge.
     let mut top_target = mon.top + thickness;
     let mut bottom_target = mon.bottom - thickness;
     let mut left_target = mon.left + thickness;
     let mut right_target = mon.right - thickness;
-    if let Some(tray) = dpi::native_tray_rect(mon) {
-        if tray.top <= mon.top + 4 {
-            top_target = top_target.max(tray.bottom);
-        }
-        if tray.bottom >= mon.bottom - 4 {
-            bottom_target = bottom_target.min(tray.top);
-        }
-        if tray.left <= mon.left + 4 {
-            left_target = left_target.max(tray.right);
-        }
-        if tray.right >= mon.right - 4 {
-            right_target = right_target.min(tray.left);
+    // Only factor in the native Windows taskbar's strip when it is actually visible
+    // ("Both" mode). When hidden/replaced, `enforce_work_area_and_clamp_maximized`
+    // targets `mon.top + thickness` directly — comparing against the hidden tray's
+    // stale rect would cause an infinite 1.5s re-reserve & re-clamp loop!
+    if !windows_tray_hidden {
+        if let Some(tray) = dpi::native_tray_rect(mon) {
+            if tray.top <= mon.top + 4 {
+                top_target = top_target.max(tray.bottom);
+            }
+            if tray.bottom >= mon.bottom - 4 {
+                bottom_target = bottom_target.min(tray.top);
+            }
+            if tray.left <= mon.left + 4 {
+                left_target = left_target.max(tray.right);
+            }
+            if tray.right >= mon.right - 4 {
+                right_target = right_target.min(tray.left);
+            }
         }
     }
+    // Any intrusion into the reserved strip counts as drift (even 1-2px):
+    // Explorer re-applies the hidden native taskbar's 48-logical-px strip,
+    // which at 125% is exactly 2px short of our bar + notch overhang, so a
+    // symmetric tolerance let maximized apps (AnyDesk) sit under the notch.
+    // Over-reservation keeps a small tolerance to avoid rounding loops.
     match pos {
-        TaskbarPosition::Top => (rc_work.top - top_target).abs() > 2,
-        TaskbarPosition::Bottom => (rc_work.bottom - bottom_target).abs() > 2,
-        TaskbarPosition::Left => (rc_work.left - left_target).abs() > 2,
-        TaskbarPosition::Right => (rc_work.right - right_target).abs() > 2,
+        TaskbarPosition::Top => rc_work.top < top_target || rc_work.top - top_target > 2,
+        TaskbarPosition::Bottom => {
+            rc_work.bottom > bottom_target || bottom_target - rc_work.bottom > 2
+        }
+        TaskbarPosition::Left => rc_work.left < left_target || rc_work.left - left_target > 2,
+        TaskbarPosition::Right => rc_work.right > right_target || right_target - rc_work.right > 2,
         TaskbarPosition::Detached => false,
     }
 }

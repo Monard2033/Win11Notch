@@ -10,12 +10,16 @@ pub mod downloads;
 pub mod files_shelf;
 pub mod lyrics;
 pub mod media;
+pub mod network;
 pub mod notifications;
+pub mod ocr;
 pub mod pet;
+pub mod privacy;
 pub mod quick_tools;
 pub mod scratchpad;
 pub mod system_monitor;
 pub mod timer;
+pub mod vpn;
 pub mod wpn_activate;
 
 /// Check whether the application has signaled shutdown.
@@ -92,5 +96,8 @@ pub fn spawn_all(state: AppState) {
     timer::spawn(state.clone());
     downloads::spawn(state.clone());
     notifications::spawn(state.clone());
+    vpn::spawn(state.clone());
+    network::spawn(state.clone());
+    privacy::spawn(state.clone());
     ai_agents::spawn(state);
 }

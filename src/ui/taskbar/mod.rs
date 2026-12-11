@@ -21,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{ExtractIconExW, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, FindWindowW,
-    GetWindowLongPtrW, IsWindowVisible, LoadCursorW, RegisterClassExW, SetCursor,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HICON, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetCursor,
+    SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, HICON,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE,
     SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -38,11 +38,13 @@ use crate::theme::{resolve_font_family, Rgba, SurfacePalette};
 use crate::win32::d2d::{D2dEngine, LayeredSurface};
 use crate::win32::dpi;
 use crate::win32::taskbar_ctrl::{
-    clamp_maximized_around_bar, close_window, enforce_windows_taskbar_hidden,
-    enforce_work_area_and_clamp_maximized, enumerate_background_apps, enumerate_running_apps,
-    find_app_window, focus_or_toggle_window, hicon_to_rgba32, launch_exe,
-    open_windows_action_center, open_windows_settings, open_windows_start_menu,
-    reclaim_work_area_if_replaced, AppBarGuard,
+    activate_background_app, clamp_maximized_around_bar, close_window,
+    clamp_maximized_to_current_work, enforce_windows_taskbar_hidden,
+    enforce_work_area_and_clamp_maximized,
+    enumerate_background_apps, enumerate_running_apps, focus_or_toggle_window, hicon_to_rgba32,
+    is_occluded_by_native_tray, launch_exe, open_file_location, open_windows_action_center,
+    open_windows_settings, open_windows_start_menu, quit_background_app,
+    raise_taskbar_above_native_tray, reclaim_work_area_if_replaced, AppBarGuard,
 };
 use crate::win32::{set_capture_exclusion, to_wide};
 
@@ -91,13 +93,15 @@ pub(super) enum HitTarget {
         exe_path: String,
         name: String,
         is_pinned: bool,
+        group: Vec<isize>,
     },
     MediaPill,
     MetricsPill,
     VolumeQuick,
     DockToggle,
     RotateDetached,
-    SettingsGear,
+    /// Network indicator (Wi-Fi / Ethernet).
+    Network,
     ToggleAppsPanel,
     CloseAppsPanel,
     OpenWindowsSettings,
@@ -131,6 +135,8 @@ pub(super) struct DisplayApp {
     pub(super) is_active: bool,
     pub(super) is_minimized: bool,
     pub(super) icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// All windows behind this button in stable order (len > 1 when grouped).
+    pub(super) group: Vec<isize>,
 }
 
 #[derive(Debug, Clone)]
@@ -191,9 +197,35 @@ struct TaskbarInner {
     last_appbar_reserve_at: Option<Instant>,
     last_enforce: Instant,
     last_workarea_check: Instant,
+    last_zorder_check: Instant,
+    /// Remember an unmovable upper tray window (higher Windows Z-order band) so we never
+    /// spam `SetWindowPos(HWND_TOPMOST)` every 400ms (which dismisses Chromium/Brave popups).
+    last_unmovable_tray: Option<isize>,
     /// Throttle for clamping maximized windows around the bar on secondary displays.
     last_bar_clamp: Instant,
     local_dirty: bool,
+    /// Stable button order: first-seen sequence number per window handle.
+    /// `EnumWindows` returns Z-order, so without this the focused window
+    /// would jump to the front of the list on every focus change.
+    app_first_seen: HashMap<isize, u64>,
+    next_app_seq: u64,
+    /// Windows shell flyout opened from one of our buttons, so the next click
+    /// (same button = close, anywhere else on the bar = dismiss) can close it.
+    shell_flyout: Option<ShellFlyout>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlyoutKind {
+    Networks,
+    NotificationCenter,
+    WindowsStart,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShellFlyout {
+    kind: FlyoutKind,
+    /// Window that was active before the flyout opened (gets activation back).
+    restore_to: isize,
 }
 
 /// Detachable & Top-Bar-Dockable NotchMonard Taskbar window.
@@ -333,8 +365,13 @@ impl TaskbarWindow {
             last_appbar_reserve_at: None,
             last_enforce: Instant::now() - Duration::from_secs(5),
             last_workarea_check: Instant::now(),
+            last_zorder_check: Instant::now() - Duration::from_secs(5),
+            last_unmovable_tray: None,
             last_bar_clamp: Instant::now() - Duration::from_secs(5),
             local_dirty: true,
+            app_first_seen: HashMap::new(),
+            next_app_seq: 0,
+            shell_flyout: None,
         }));
 
         unsafe {
@@ -416,28 +453,22 @@ impl TaskbarWindow {
         // 3. Snapshot config & visibility flags
         let (
             cfg,
-            maximized,
-            fullscreen,
+            mon_st,
             state_dirty,
             is_dragging,
             mouse_inside,
             hwnd,
             currently_visible,
         ) = {
-            let inner = self.inner.borrow();
-            let (cfg, max_d, full_d, dirty) = match inner.state.lock() {
-                Ok(s) => (
-                    s.config.clone(),
-                    s.maximized_detected,
-                    s.fullscreen_detected,
-                    s.dirty_taskbar,
-                ),
+            let mut inner = self.inner.borrow_mut();
+            let my_key = dpi::monitor_key(&inner.monitor());
+            let (cfg, st, dirty) = match inner.state.lock() {
+                Ok(s) => (s.config.clone(), s.monitor_state(my_key), s.dirty_taskbar),
                 Err(_) => return,
             };
             (
                 cfg,
-                max_d,
-                full_d,
+                st,
                 dirty,
                 inner.drag.is_some(),
                 inner.mouse_inside,
@@ -446,23 +477,21 @@ impl TaskbarWindow {
             )
         };
 
-        let top_attached = cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
-        let hide_fs = if top_attached {
-            cfg.hide_in_fullscreen_attached
-        } else {
-            cfg.hide_in_fullscreen
-        };
+        // Strictly per-monitor fullscreen/maximized visibility:
+        // Only hide the Taskbar on the specific monitor displaying a true fullscreen
+        // video/app/game (or maximized app when `taskbar_hide_over_maximized` is ON);
+        // Taskbars on all other monitors ALWAYS remain visible!
         let should_show = cfg.taskbar_enabled
-            && !(cfg.taskbar_hide_over_maximized && maximized && !is_dragging && !mouse_inside)
-            && !(hide_fs && fullscreen && !is_dragging);
+            && !(cfg.taskbar_hide_over_maximized && mon_st.maximized && !is_dragging && !mouse_inside)
+            && !(mon_st.fullscreen && !is_dragging);
 
-        // Only enumerate windows while the bar is actually visible and no
-        // fullscreen game is running (keeps the poller out of the game's way).
+        // Only enumerate windows while this bar is actually visible and THIS monitor
+        // is not running a fullscreen game.
         {
             let inner = self.inner.borrow();
             inner
                 .poller_gate
-                .store(should_show && !fullscreen, Ordering::Relaxed);
+                .store(should_show && !mon_st.gaming_fullscreen, Ordering::Relaxed);
         }
 
         // 3b. Click-away dismissal for the background-apps popover: a mouse click
@@ -510,9 +539,9 @@ impl TaskbarWindow {
                     inner.apps_panel_open = false;
                     inner.apps_panel_anchor = None;
                 }
-                // Lightshot's capture overlay (and games) count as fullscreen: hide the bar,
-                // but keep the AppBar registered so the reserved work area is not reset.
-                let keep_reservation = cfg.taskbar_enabled && fullscreen;
+                // Keep the AppBar registered while this monitor's bar is hidden under a
+                // fullscreen video/game/capture overlay so windows do not jump on exit.
+                let keep_reservation = cfg.taskbar_enabled && mon_st.fullscreen;
                 if inner.appbar.is_registered() && !keep_reservation {
                     inner.appbar.remove();
                     inner.last_appbar_spec = None;
@@ -601,25 +630,38 @@ impl TaskbarWindow {
         if !currently_visible {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let island_hwnd =
-                    FindWindowW(w!("NotchMonard_IslandWindow"), PCWSTR::null()).unwrap_or_default();
-                let insert_after =
-                    if !island_hwnd.0.is_null() && IsWindowVisible(island_hwnd).as_bool() {
-                        island_hwnd
-                    } else {
-                        HWND_TOPMOST
-                    };
-                let _ = SetWindowPos(
-                    hwnd,
-                    insert_after,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
             }
-            self.inner.borrow_mut().visible = true;
+            raise_taskbar_above_native_tray(hwnd, cfg.taskbar_position == TaskbarPosition::Top);
+            let mut inner = self.inner.borrow_mut();
+            inner.visible = true;
+            inner.last_unmovable_tray = None;
+        } else if !mon_st.fullscreen {
+            let need_zorder = {
+                let mut inner = self.inner.borrow_mut();
+                if inner.last_zorder_check.elapsed() >= Duration::from_millis(400) {
+                    inner.last_zorder_check = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_zorder {
+                if let Some(upper_tray) = is_occluded_by_native_tray(hwnd) {
+                    let uid = upper_tray.0 as isize;
+                    let already_unmovable = self.inner.borrow().last_unmovable_tray == Some(uid);
+                    if !already_unmovable {
+                        raise_taskbar_above_native_tray(
+                            hwnd,
+                            cfg.taskbar_position == TaskbarPosition::Top,
+                        );
+                        if is_occluded_by_native_tray(hwnd).is_some_and(|u| u.0 as isize == uid) {
+                            self.inner.borrow_mut().last_unmovable_tray = Some(uid);
+                        }
+                    }
+                } else if self.inner.borrow().last_unmovable_tray.is_some() {
+                    self.inner.borrow_mut().last_unmovable_tray = None;
+                }
+            }
         }
 
         // 7. Manage AppBar reservation & clamp maximized windows when docked & enabled
@@ -645,11 +687,15 @@ impl TaskbarWindow {
                         } else {
                             0.0
                         };
-                        // Reserved flush with the bar for the rounded Island style;
-                        // the Notch style keeps its extra open zone so the notch can
-                        // protrude cleanly below the bar.
-                        let open_zone = if cfg.taskbar_style == crate::config::IslandShape::Notch {
-                            10.0 * dpi_s
+                        // When the Island/Notch is enabled on the Top bar, its resting pill
+                        // intentionally overhangs `hh + 7px` below the bar (`compute_target_logical_size`),
+                        // so reserve that overhang in the work area too so the Notch never overlaps
+                        // maximized app titlebars (e.g. Antigravity / Brave) on either monitor.
+                        let open_zone = if cfg.island_enabled
+                            && (cfg.shape == crate::config::IslandShape::Notch
+                                || cfg.taskbar_style == crate::config::IslandShape::Notch)
+                        {
+                            8.0 * dpi_s
                         } else {
                             0.0
                         };
@@ -734,34 +780,31 @@ impl TaskbarWindow {
                         enforce_windows_taskbar_hidden();
                         inner.last_enforce = Instant::now();
                     }
-                    // Ensure Top Taskbar stays strictly underneath the Island/Notch after AppBar reserve
-                    if cfg.taskbar_position == TaskbarPosition::Top {
-                        unsafe {
-                            if let Ok(island_hwnd) =
-                                FindWindowW(w!("NotchMonard_IslandWindow"), PCWSTR::null())
-                            {
-                                if !island_hwnd.0.is_null()
-                                    && IsWindowVisible(island_hwnd).as_bool()
-                                {
-                                    let _ = SetWindowPos(
-                                        island_hwnd,
-                                        HWND_TOPMOST,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    // Keep Taskbar above native Shell_TrayWnd / Shell_SecondaryTrayWnd and
+                    // keep every Island window strictly above the Top Bar after AppBar reserve.
+                    raise_taskbar_above_native_tray(
+                        inner.hwnd,
+                        cfg.taskbar_position == TaskbarPosition::Top,
+                    );
                     inner.local_dirty = true;
                 } else if cfg.taskbar_replace_windows
                     && inner.last_enforce.elapsed() >= Duration::from_millis(150)
                 {
                     enforce_windows_taskbar_hidden();
                     inner.last_enforce = Instant::now();
+                }
+
+                // Primary display: windows maximized *after* the last reserve (or apps
+                // that compute their own maximized rect) were never re-checked, so
+                // they could sit under the bar/notch. Same throttled watchdog as the
+                // secondary path; windows already in place cost one EnumWindows pass.
+                if primary_like
+                    && !need_reserve
+                    && !mon_st.fullscreen
+                    && inner.last_bar_clamp.elapsed() >= Duration::from_millis(500)
+                {
+                    inner.last_bar_clamp = Instant::now();
+                    clamp_maximized_to_current_work(&mon, cfg.taskbar_replace_windows);
                 }
 
                 // Secondary displays: Windows ignores third-party AppBar
@@ -777,7 +820,7 @@ impl TaskbarWindow {
                         left: inner.bar_screen_x,
                         top: inner.bar_screen_y,
                         right: inner.bar_screen_x + inner.bar_w_px,
-                        bottom: inner.bar_screen_y + inner.bar_h_px,
+                        bottom: (inner.bar_screen_y + inner.bar_h_px).max(mon.top + thickness),
                     };
                     clamp_maximized_around_bar(cfg.taskbar_position, &mon, bar);
                 }
@@ -846,6 +889,27 @@ impl TaskbarInner {
         self.cached_mon
     }
 
+    /// Called at the start of every click on the bar. If a shell flyout we opened
+    /// is still in front it gets dismissed; returns true when the click was on the
+    /// button that opened it (pure toggle-close, so the caller must not reopen it).
+    fn dismiss_flyout_for_click(&mut self, clicked: Option<FlyoutKind>) -> bool {
+        let Some(fly) = self.shell_flyout.take() else {
+            return false;
+        };
+        if !crate::win32::taskbar_ctrl::foreground_is_shell_flyout() {
+            return false;
+        }
+        crate::win32::taskbar_ctrl::dismiss_shell_flyout(fly.restore_to);
+        clicked == Some(fly.kind)
+    }
+
+    /// Open a shell flyout from a bar button and remember it for toggling.
+    fn open_shell_flyout(&mut self, kind: FlyoutKind, open: impl FnOnce()) {
+        let restore_to = crate::win32::taskbar_ctrl::foreground_hwnd();
+        open();
+        self.shell_flyout = Some(ShellFlyout { kind, restore_to });
+    }
+
     fn merge_apps(&mut self, cfg: &AppConfig, running: &[RunningApp]) -> Vec<DisplayApp> {
         // Per-monitor button placement: "All taskbars" mirrors every window on
         // every display (legacy), the window modes keep an app button only on
@@ -853,7 +917,7 @@ impl TaskbarInner {
         let mon = self.monitor();
         let mon_key = dpi::monitor_key(&mon);
         let is_main = mon.is_primary;
-        let local: Vec<&RunningApp> = running
+        let mut local: Vec<&RunningApp> = running
             .iter()
             .filter(|r| match cfg.taskbar_apps_mode {
                 crate::config::TaskbarAppsMode::AllTaskbars => true,
@@ -863,6 +927,7 @@ impl TaskbarInner {
                 }
             })
             .collect();
+        stable_order_apps(&mut local, &mut self.app_first_seen, &mut self.next_app_seq, running);
 
         let mut consumed = vec![false; local.len()];
         let mut result = Vec::with_capacity(cfg.taskbar_pinned_apps.len() + local.len());
@@ -890,6 +955,7 @@ impl TaskbarInner {
                     is_active: r.is_active,
                     is_minimized: r.is_minimized,
                     icon_rgba: r.icon_rgba.clone(),
+                    group: vec![r.hwnd],
                 });
             } else {
                 let icon = self.cached_pinned_icon(&pinned.exe_path);
@@ -903,6 +969,7 @@ impl TaskbarInner {
                     is_active: false,
                     is_minimized: false,
                     icon_rgba: icon,
+                    group: Vec::new(),
                 });
             }
         }
@@ -919,10 +986,14 @@ impl TaskbarInner {
                     is_active: r.is_active,
                     is_minimized: r.is_minimized,
                     icon_rgba: r.icon_rgba.clone(),
+                    group: vec![r.hwnd],
                 });
             }
         }
 
+        if cfg.taskbar_group_windows {
+            group_display_apps(&mut result, running);
+        }
         result
     }
 
@@ -955,6 +1026,7 @@ impl TaskbarInner {
                 s.audio.master_muted,
                 s.notifications.len(),
                 s.agents.iter().any(|a| a.needs_attention),
+                s.network.clone(),
                 s.island_width_for(mon_key)
                     .unwrap_or(s.island_current_width),
             ),
@@ -973,6 +1045,7 @@ impl TaskbarInner {
             audio_muted,
             notif_count,
             agent_attention,
+            network,
             island_w,
         ) = snap;
 
@@ -1070,6 +1143,7 @@ impl TaskbarInner {
                     audio_muted,
                     notif_count,
                     agent_attention,
+                    &network,
                     &time_str,
                     &date_str,
                     island_w,
@@ -1093,6 +1167,7 @@ impl TaskbarInner {
                     audio_muted,
                     notif_count,
                     agent_attention,
+                    &network,
                     &time_str,
                     &date_str,
                     hover_pos,
@@ -1115,6 +1190,7 @@ impl TaskbarInner {
                     audio_muted,
                     notif_count,
                     agent_attention,
+                    &network,
                     &time_str,
                     &date_str,
                     panel_open,
@@ -1406,6 +1482,13 @@ impl TaskbarInner {
         }
 
         let hit = self.hit_test(x, y).map(|r| (r.rect, r.target.clone()));
+        let clicked_kind = match hit.as_ref().map(|(_, t)| t) {
+            Some(HitTarget::Network) => Some(FlyoutKind::Networks),
+            _ => None,
+        };
+        if self.dismiss_flyout_for_click(clicked_kind) {
+            return;
+        }
         let Some((hit_rect, target)) = hit else {
             // Click on the popover's own padding keeps it open; any other click
             // on the bar dismisses the flyout.
@@ -1446,10 +1529,17 @@ impl TaskbarInner {
                 self.pending_start_menu_anchor = Some((anchor_x, anchor_y));
             }
             HitTarget::AppItem {
-                hwnd, exe_path, ..
+                hwnd, exe_path, group, ..
             } => {
                 if let Some(h) = hwnd {
-                    focus_or_toggle_window(h);
+                    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+                    if group.len() > 1 && group.contains(&fg) {
+                        // Grouped app already in front: bring its next window forward.
+                        let pos = group.iter().position(|w| *w == fg).unwrap_or(0);
+                        focus_or_toggle_window(group[(pos + 1) % group.len()]);
+                    } else {
+                        focus_or_toggle_window(h);
+                    }
                 } else {
                     launch_exe(&exe_path);
                 }
@@ -1466,13 +1556,9 @@ impl TaskbarInner {
                     if let Ok(mut s) = self.state.lock() {
                         s.request_open_settings = true;
                     }
-                } else if let Some(h) = find_app_window(pid) {
-                    focus_or_toggle_window(h);
-                } else if !exe_path.trim().is_empty() {
-                    launch_exe(&exe_path);
+                } else {
+                    activate_background_app(pid, &exe_path);
                 }
-                self.apps_panel_open = false;
-                self.apps_panel_anchor = None;
                 self.local_dirty = true;
                 self.redraw();
             }
@@ -1514,17 +1600,13 @@ impl TaskbarInner {
             HitTarget::MetricsPill => {
                 let key = self.island_expand_key();
                 if let Ok(mut s) = self.state.lock() {
-                    s.active_tab = IslandTab::System;
-                    s.request_island_expand(key, Some(IslandTab::System));
-                    s.dirty_island = true;
+                    s.toggle_island_tab(key, IslandTab::System);
                 }
             }
             HitTarget::VolumeQuick => {
                 let key = self.island_expand_key();
                 if let Ok(mut s) = self.state.lock() {
-                    s.active_tab = IslandTab::Controls;
-                    s.request_island_expand(key, Some(IslandTab::Controls));
-                    s.dirty_island = true;
+                    s.toggle_island_tab(key, IslandTab::Controls);
                 }
             }
             HitTarget::DockToggle => {
@@ -1564,26 +1646,22 @@ impl TaskbarInner {
                 }
                 self.redraw();
             }
-            HitTarget::SettingsGear => {
-                if let Ok(mut s) = self.state.lock() {
-                    s.request_open_settings = true;
-                    s.dirty_settings = true;
-                }
+            HitTarget::Network => {
+                // Windows 11 "available networks" flyout (Wi-Fi list / connect).
+                self.open_shell_flyout(FlyoutKind::Networks, || {
+                    crate::win32::taskbar_ctrl::open_shell_uri("ms-availablenetworks:")
+                });
             }
             HitTarget::ClockDate => {
                 let key = self.island_expand_key();
                 if let Ok(mut s) = self.state.lock() {
-                    s.active_tab = IslandTab::Timer;
-                    s.request_island_expand(key, Some(IslandTab::Timer));
-                    s.dirty_island = true;
+                    s.toggle_island_tab(key, IslandTab::Timer);
                 }
             }
             HitTarget::NotificationBell => {
                 let key = self.island_expand_key();
                 if let Ok(mut s) = self.state.lock() {
-                    s.active_tab = IslandTab::Notifications;
-                    s.request_island_expand(key, Some(IslandTab::Notifications));
-                    s.dirty_island = true;
+                    s.toggle_island_tab(key, IslandTab::Notifications);
                 }
             }
             HitTarget::ShowDesktop => {
@@ -1601,6 +1679,14 @@ impl TaskbarInner {
 
     fn handle_rbutton_up(&mut self, x: f32, y: f32) {
         let target = self.hit_test(x, y).map(|r| r.target.clone());
+        let clicked_kind = match target {
+            Some(HitTarget::ClockDate) => Some(FlyoutKind::NotificationCenter),
+            Some(HitTarget::StartButton) => Some(FlyoutKind::WindowsStart),
+            _ => None,
+        };
+        if self.dismiss_flyout_for_click(clicked_kind) {
+            return;
+        }
         let Some(target) = target else {
             return;
         };
@@ -1639,7 +1725,10 @@ impl TaskbarInner {
                 }
                 self.redraw();
             }
-            HitTarget::DockToggle => {
+            HitTarget::Network => {
+                crate::win32::taskbar_ctrl::open_shell_uri("ms-settings:network-status");
+            }
+            HitTarget::DockToggle | HitTarget::DragHandle => {
                 if let Ok(mut s) = self.state.lock() {
                     let next = match s.config.taskbar_position {
                         TaskbarPosition::Top => TaskbarPosition::Bottom,
@@ -1660,12 +1749,125 @@ impl TaskbarInner {
                 }
                 self.redraw();
             }
+            HitTarget::BackgroundApp {
+                pid,
+                exe_path,
+                name,
+            } => {
+                if pid == std::process::id() {
+                    let cfg_opt = self.state.lock().ok().map(|s| s.config.clone());
+                    if let Some(cfg) = cfg_opt {
+                        if let Some(action) = crate::win32::tray::show_tray_menu(self.hwnd, &cfg) {
+                            self.apps_panel_open = false;
+                            self.apps_panel_anchor = None;
+                            match action {
+                                crate::win32::tray::TrayAction::OpenSettings => {
+                                    if let Ok(mut s) = self.state.lock() {
+                                        s.request_open_settings = true;
+                                    }
+                                }
+                                crate::win32::tray::TrayAction::ToggleIsland => {
+                                    if let Ok(mut s) = self.state.lock() {
+                                        s.config.island_enabled = !s.config.island_enabled;
+                                        s.dirty_island = true;
+                                        s.dirty_settings = true;
+                                        let _ = s.config.save();
+                                    }
+                                }
+                                crate::win32::tray::TrayAction::ToggleTaskbar => {
+                                    if let Ok(mut s) = self.state.lock() {
+                                        s.config.taskbar_enabled = !s.config.taskbar_enabled;
+                                        s.dirty_taskbar = true;
+                                        s.dirty_settings = true;
+                                        let _ = s.config.save();
+                                    }
+                                }
+                                crate::win32::tray::TrayAction::SetTaskbarPosition(pos) => {
+                                    if let Ok(mut s) = self.state.lock() {
+                                        s.config.taskbar_position = pos;
+                                        s.mark_all_dirty();
+                                        let _ = s.config.save();
+                                    }
+                                }
+                                crate::win32::tray::TrayAction::ToggleReplaceWinTaskbar => {
+                                    if let Ok(mut s) = self.state.lock() {
+                                        s.config.taskbar_replace_windows =
+                                            !s.config.taskbar_replace_windows;
+                                        s.dirty_taskbar = true;
+                                        s.dirty_settings = true;
+                                        let _ = s.config.save();
+                                    }
+                                }
+                                crate::win32::tray::TrayAction::ToggleKeepAwake => {
+                                    let enabled_opt = self.state.lock().ok().map(|mut s| {
+                                        s.config.keep_awake_enabled =
+                                            !s.config.keep_awake_enabled;
+                                        let enabled = s.config.keep_awake_enabled;
+                                        s.keep_awake_active = enabled;
+                                        s.dirty_island = true;
+                                        s.dirty_settings = true;
+                                        s.push_notice(
+                                            "Keep Awake",
+                                            if enabled {
+                                                "Display sleep prevented"
+                                            } else {
+                                                "Normal sleep restored"
+                                            },
+                                            None,
+                                            NoticeKind::Power,
+                                        );
+                                        let _ = s.config.save();
+                                        enabled
+                                    });
+                                    if let Some(enabled) = enabled_opt {
+                                        crate::services::quick_tools::apply_keep_awake(enabled);
+                                    }
+                                }
+                                crate::win32::tray::TrayAction::Quit => {
+                                    if let Ok(mut s) = self.state.lock() {
+                                        s.request_quit = true;
+                                    }
+                                    unsafe {
+                                        windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+                                    }
+                                }
+                            }
+                            self.local_dirty = true;
+                            self.redraw();
+                        }
+                    }
+                } else if let Some(action) = crate::win32::tray::show_background_app_menu(
+                    self.hwnd,
+                    &name,
+                    !exe_path.trim().is_empty(),
+                ) {
+                    self.apps_panel_open = false;
+                    self.apps_panel_anchor = None;
+                    match action {
+                        crate::win32::tray::BackgroundAppAction::Open => {
+                            activate_background_app(pid, &exe_path);
+                        }
+                        crate::win32::tray::BackgroundAppAction::OpenFolder => {
+                            open_file_location(&exe_path);
+                        }
+                        crate::win32::tray::BackgroundAppAction::Quit => {
+                            if quit_background_app(pid) {
+                                if let Ok(mut s) = self.state.lock() {
+                                    s.background_apps.retain(|a| a.pid != pid);
+                                    s.dirty_taskbar = true;
+                                }
+                                self.apps_dirty_flag.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    self.local_dirty = true;
+                    self.redraw();
+                }
+            }
             HitTarget::MediaPill => {
                 let key = self.island_expand_key();
                 if let Ok(mut s) = self.state.lock() {
-                    s.active_tab = IslandTab::Music;
-                    s.request_island_expand(key, Some(IslandTab::Music));
-                    s.dirty_island = true;
+                    s.toggle_island_tab(key, IslandTab::Music);
                 }
             }
             HitTarget::VolumeQuick => {
@@ -1676,10 +1878,10 @@ impl TaskbarInner {
                 }
             }
             HitTarget::ClockDate => {
-                open_windows_action_center();
+                self.open_shell_flyout(FlyoutKind::NotificationCenter, open_windows_action_center);
             }
             HitTarget::StartButton => {
-                open_windows_start_menu();
+                self.open_shell_flyout(FlyoutKind::WindowsStart, open_windows_start_menu);
             }
             _ => {}
         }
@@ -1779,6 +1981,97 @@ fn matches_pinned(pinned: &PinnedApp, running: &RunningApp) -> bool {
         }
     }
     !pinned.name.is_empty() && pinned.name.eq_ignore_ascii_case(&running.exe_name)
+}
+
+fn display_group_key(exe_path: &str, name: &str) -> String {
+    if exe_path.is_empty() {
+        name.to_ascii_lowercase()
+    } else {
+        exe_path.to_ascii_lowercase()
+    }
+}
+
+/// Collapse buttons of the same executable into the first one (keeping its
+/// stable slot). The button targets the group's active window, else its most
+/// recently used one (`running` is Z-ordered, front first).
+fn group_display_apps(apps: &mut Vec<DisplayApp>, running: &[RunningApp]) {
+    let z_rank = |h: isize| running.iter().position(|r| r.hwnd == h).unwrap_or(usize::MAX);
+    let mut out: Vec<DisplayApp> = Vec::with_capacity(apps.len());
+    for app in apps.drain(..) {
+        let key = display_group_key(&app.exe_path, &app.name);
+        let target = out.iter_mut().find(|o| {
+            !o.group.is_empty() && !app.group.is_empty() && display_group_key(&o.exe_path, &o.name) == key
+        });
+        match target {
+            Some(head) => {
+                head.group.extend(app.group.iter().copied());
+                head.is_active |= app.is_active;
+                head.is_minimized &= app.is_minimized;
+            }
+            None => out.push(app),
+        }
+    }
+    for app in out.iter_mut().filter(|a| a.group.len() > 1) {
+        let rep = app
+            .group
+            .iter()
+            .copied()
+            .find(|h| running.iter().any(|r| r.hwnd == *h && r.is_active))
+            .or_else(|| app.group.iter().copied().min_by_key(|h| z_rank(*h)));
+        if let Some(h) = rep {
+            app.hwnd = Some(h);
+            if let Some(r) = running.iter().find(|r| r.hwnd == h) {
+                app.title = r.title.clone();
+                if app.icon_rgba.is_none() {
+                    app.icon_rgba = r.icon_rgba.clone();
+                }
+            }
+        }
+    }
+    *apps = out;
+}
+
+/// Re-orders `local` (Z-ordered, as returned by `EnumWindows`) into a stable
+/// launch order: each window keeps the slot it got when first seen, and windows
+/// of the same executable stay grouped at the slot of the oldest one (Windows
+/// taskbar behaviour). Focus changes therefore never reshuffle the buttons.
+fn stable_order_apps(
+    local: &mut [&RunningApp],
+    first_seen: &mut HashMap<isize, u64>,
+    next_seq: &mut u64,
+    all_running: &[RunningApp],
+) {
+    // Forget windows that no longer exist (on any display).
+    if first_seen.len() > all_running.len() {
+        first_seen.retain(|h, _| all_running.iter().any(|r| r.hwnd == *h));
+    }
+    // New windows: assign from the back of the Z-order first, so on a cold start
+    // long-lived background windows land before the one currently focused.
+    for r in all_running.iter().rev() {
+        first_seen.entry(r.hwnd).or_insert_with(|| {
+            *next_seq += 1;
+            *next_seq
+        });
+    }
+    let group_key = |r: &RunningApp| -> String {
+        if r.exe_path.is_empty() {
+            r.exe_name.to_ascii_lowercase()
+        } else {
+            r.exe_path.to_ascii_lowercase()
+        }
+    };
+    let mut group_seq: HashMap<String, u64> = HashMap::new();
+    for r in local.iter() {
+        let s = first_seen.get(&r.hwnd).copied().unwrap_or(u64::MAX);
+        group_seq
+            .entry(group_key(r))
+            .and_modify(|g| *g = (*g).min(s))
+            .or_insert(s);
+    }
+    local.sort_by_key(|r| {
+        let own = first_seen.get(&r.hwnd).copied().unwrap_or(u64::MAX);
+        (group_seq.get(&group_key(r)).copied().unwrap_or(own), own)
+    });
 }
 
 fn running_apps_changed(old: &[RunningApp], new: &[RunningApp]) -> bool {
@@ -1943,5 +2236,74 @@ unsafe extern "system" fn taskbar_wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod stable_order_tests {
+    use super::*;
+
+    fn app(hwnd: isize, exe: &str) -> RunningApp {
+        RunningApp {
+            hwnd,
+            pid: 1,
+            title: String::new(),
+            exe_path: format!("C:\\{exe}.exe"),
+            exe_name: exe.to_string(),
+            is_active: false,
+            is_minimized: false,
+            monitor_key: 0,
+            icon_rgba: None,
+        }
+    }
+
+    fn order(running: &[RunningApp], map: &mut HashMap<isize, u64>, seq: &mut u64) -> Vec<isize> {
+        let mut local: Vec<&RunningApp> = running.iter().collect();
+        stable_order_apps(&mut local, map, seq, running);
+        local.iter().map(|r| r.hwnd).collect()
+    }
+
+    fn disp(hwnd: isize, exe: &str) -> DisplayApp {
+        DisplayApp {
+            hwnd: Some(hwnd),
+            name: exe.to_string(),
+            title: format!("{exe}#{hwnd}"),
+            exe_path: format!("C:\\{exe}.exe"),
+            is_pinned: false,
+            is_running: true,
+            is_active: false,
+            is_minimized: false,
+            icon_rgba: None,
+            group: vec![hwnd],
+        }
+    }
+
+    #[test]
+    fn grouping_collapses_same_exe_and_targets_mru_window() {
+        // Stable order: brave#1, telegram#2, brave#4. Z-order: brave#4 most recent.
+        let mut apps = vec![disp(1, "brave"), disp(2, "telegram"), disp(4, "brave")];
+        let running = vec![app(4, "brave"), app(2, "telegram"), app(1, "brave")];
+        group_display_apps(&mut apps, &running);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].group, vec![1, 4]);
+        assert_eq!(apps[0].hwnd, Some(4));
+        assert_eq!(apps[1].group, vec![2]);
+    }
+    #[test]
+    fn focus_change_does_not_reorder_and_same_exe_stays_grouped() {
+        let mut map = HashMap::new();
+        let mut seq = 0;
+        // Z-order: brave#1 on top, then telegram, then notepad.
+        let z1 = vec![app(1, "brave"), app(2, "telegram"), app(3, "notepad")];
+        assert_eq!(order(&z1, &mut map, &mut seq), vec![3, 2, 1]);
+        // A second Brave window opens and gets focus (top of Z-order).
+        let z2 = vec![app(4, "brave"), app(1, "brave"), app(2, "telegram"), app(3, "notepad")];
+        assert_eq!(order(&z2, &mut map, &mut seq), vec![3, 2, 1, 4]);
+        // Focus notepad: Z-order changes, the button order does not.
+        let z3 = vec![app(3, "notepad"), app(4, "brave"), app(1, "brave"), app(2, "telegram")];
+        assert_eq!(order(&z3, &mut map, &mut seq), vec![3, 2, 1, 4]);
+        // Closing a window drops it; the rest keep their slots.
+        let z4 = vec![app(4, "brave"), app(3, "notepad")];
+        assert_eq!(order(&z4, &mut map, &mut seq), vec![3, 4]);
     }
 }
