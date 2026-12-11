@@ -27,8 +27,8 @@ pub(super) fn render_tab_system(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
+    let card_bg = palette.ink(0.045);
+    let card_border = palette.ink(0.08);
     let hdr_h = 22.0 * scale;
     let tabs = [
         (SysSubTab::Overview, "Overview"),
@@ -151,7 +151,7 @@ pub(super) fn render_tab_system(
             let bar_x = x + 10.0 * scale;
             let bar_y = body_y + top_h - 11.0 * scale;
             let bar_w = left_w - 20.0 * scale;
-            canvas.draw_rounded_bar(bar_x, bar_y, bar_w, 4.0 * scale, Rgba::WHITE.with_alpha(0.08));
+            canvas.draw_rounded_bar(bar_x, bar_y, bar_w, 4.0 * scale, palette.ink(0.08));
             if cpu_pct > 0.5 {
                 let fill_w = (bar_w * (cpu_pct / 100.0)).max(4.0 * scale);
                 canvas.draw_rounded_bar(bar_x, bar_y - 1.0 * scale, fill_w, 6.0 * scale, cpu_col.with_alpha(0.24));
@@ -477,7 +477,7 @@ pub(super) fn render_tab_scratchpad(
         note_h,
         10.0 * scale,
         10.0 * scale,
-        Rgba::WHITE.with_alpha(0.045),
+        palette.ink(0.045),
     );
     canvas.stroke_rounded_rect(
         x,
@@ -487,7 +487,7 @@ pub(super) fn render_tab_scratchpad(
         10.0 * scale,
         10.0 * scale,
         hairline,
-        Rgba::WHITE.with_alpha(0.08),
+        palette.ink(0.08),
     );
 
     let content = state
@@ -583,8 +583,8 @@ pub(super) fn render_tab_agents(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
+    let card_bg = palette.ink(0.045);
+    let card_border = palette.ink(0.08);
     let hdr_h = 22.0 * scale;
     let now = Instant::now();
     let active_count = state
@@ -640,9 +640,9 @@ pub(super) fn render_tab_agents(
     let hook_hov = hover_pos
         .is_some_and(|(hx, hy)| hx >= hook_x && hx <= hook_x + hook_w && hy >= y && hy <= y + hdr_h);
     let hook_bg = if hook_hov {
-        Rgba::WHITE.with_alpha(0.09)
+        palette.ink(0.09)
     } else {
-        Rgba::WHITE.with_alpha(0.035)
+        palette.ink(0.035)
     };
     canvas.fill_rounded_rect(hook_x, y + 1.0 * scale, hook_w, hdr_h - 2.0 * scale, 7.0 * scale, 7.0 * scale, hook_bg);
     let hook_dot = if active_count > 0 { palette.success } else { palette.text_muted };
@@ -869,7 +869,7 @@ pub(super) fn render_tab_agents(
                 st_pill_h,
                 6.0 * scale,
                 6.0 * scale,
-                Rgba::WHITE.with_alpha(0.07),
+                palette.ink(0.07),
             );
             canvas.draw_text(
                 &hero.last_event,
@@ -957,7 +957,7 @@ pub(super) fn render_tab_agents(
             row_h,
             9.0 * scale,
             9.0 * scale,
-            if row_hov { Rgba::WHITE.with_alpha(0.09) } else { card_bg },
+            if row_hov { palette.ink(0.09) } else { card_bg },
         );
         canvas.stroke_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, hairline, card_border);
         if let Some(ref mut list) = hits {
@@ -1087,12 +1087,12 @@ pub(super) fn render_tab_mixer(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
+    let card_bg = palette.ink(0.045);
+    let card_border = palette.ink(0.08);
     // Master Row
     let master_h = 30.0 * scale;
-    canvas.fill_rounded_rect(x, y, w, master_h, 9.0 * scale, 9.0 * scale, Rgba::WHITE.with_alpha(0.07));
-    canvas.stroke_rounded_rect(x, y, w, master_h, 9.0 * scale, 9.0 * scale, hairline, Rgba::WHITE.with_alpha(0.12));
+    canvas.fill_rounded_rect(x, y, w, master_h, 9.0 * scale, 9.0 * scale, palette.ink(0.07));
+    canvas.stroke_rounded_rect(x, y, w, master_h, 9.0 * scale, 9.0 * scale, hairline, palette.ink(0.12));
     canvas.draw_text(
         "Master",
         x + 10.0 * scale,
@@ -1249,8 +1249,8 @@ pub(super) fn render_tab_downloads(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
+    let card_bg = palette.ink(0.045);
+    let card_border = palette.ink(0.08);
     let hdr_h = 22.0 * scale;
     canvas.draw_text(
         &format!("Recent Downloads ({})", state.downloads.len()),
@@ -1315,7 +1315,7 @@ pub(super) fn render_tab_downloads(
             row_h,
             8.0 * scale,
             8.0 * scale,
-            if row_hov { Rgba::WHITE.with_alpha(0.08) } else { card_bg },
+            if row_hov { palette.ink(0.08) } else { card_bg },
         );
         canvas.stroke_rounded_rect(x, ry, w, row_h, 8.0 * scale, 8.0 * scale, hairline, card_border);
 
@@ -1440,11 +1440,11 @@ pub(super) fn render_tab_tools(
         let hovered = is_hovered(hover_pos, tx, ty, cw, ch);
 
         let bg = if active {
-            Rgba::WHITE.with_alpha(if hovered { 0.14 } else { 0.09 })
+            palette.ink(if hovered { 0.14 } else { 0.09 })
         } else if hovered {
-            Rgba::WHITE.with_alpha(0.08)
+            palette.ink(0.08)
         } else {
-            Rgba::WHITE.with_alpha(0.045)
+            palette.ink(0.045)
         };
         canvas.fill_rounded_rect(tx, ty, cw, ch, 11.0 * scale, 11.0 * scale, bg);
         canvas.stroke_rounded_rect(
@@ -1456,9 +1456,9 @@ pub(super) fn render_tab_tools(
             11.0 * scale,
             hairline,
             if active {
-                Rgba::WHITE.with_alpha(0.32)
+                palette.ink(0.32)
             } else {
-                Rgba::WHITE.with_alpha(0.08)
+                palette.ink(0.08)
             },
         );
 
@@ -1617,7 +1617,7 @@ pub(super) fn draw_volume_row_with_peak(
 
     let mute_hov = is_hovered(hover_pos, x, y, icon_w, h);
     if mute_hov {
-        canvas.fill_rounded_rect(x, y + 2.0 * scale, icon_w, h - 4.0 * scale, 6.0 * scale, 6.0 * scale, Rgba::WHITE.with_alpha(0.08));
+        canvas.fill_rounded_rect(x, y + 2.0 * scale, icon_w, h - 4.0 * scale, 6.0 * scale, 6.0 * scale, palette.ink(0.08));
     }
     icons::draw_icon(
         canvas,
@@ -1736,11 +1736,11 @@ pub(super) fn draw_icon_pill(
     let border_w = 1.0 * scale;
     let hovered = is_hovered(hover_pos, x, y, w, h);
     let bg = if active {
-        Rgba::WHITE.with_alpha(0.16)
+        palette.ink(0.16)
     } else if hovered {
-        Rgba::WHITE.with_alpha(0.09)
+        palette.ink(0.09)
     } else {
-        Rgba::WHITE.with_alpha(0.05)
+        palette.ink(0.05)
     };
     let fg = if active || hovered {
         palette.text_primary
@@ -1758,9 +1758,9 @@ pub(super) fn draw_icon_pill(
         r,
         border_w,
         if active {
-            Rgba::WHITE.with_alpha(0.34)
+            palette.ink(0.34)
         } else {
-            Rgba::WHITE.with_alpha(0.18)
+            palette.ink(0.18)
         },
     );
     icons::draw_icon(
@@ -1795,11 +1795,11 @@ pub(super) fn draw_icon_text_pill(
     let border_w = 1.0 * scale;
     let hovered = is_hovered(hover_pos, x, y, w, h);
     let bg = if active {
-        Rgba::WHITE.with_alpha(0.16)
+        palette.ink(0.16)
     } else if hovered {
-        Rgba::WHITE.with_alpha(0.09)
+        palette.ink(0.09)
     } else {
-        Rgba::WHITE.with_alpha(0.05)
+        palette.ink(0.05)
     };
     let fg = if active || hovered {
         palette.text_primary
@@ -1817,9 +1817,9 @@ pub(super) fn draw_icon_text_pill(
         r,
         border_w,
         if active {
-            Rgba::WHITE.with_alpha(0.34)
+            palette.ink(0.34)
         } else {
-            Rgba::WHITE.with_alpha(0.18)
+            palette.ink(0.18)
         },
     );
     let icon_sz = (h * 0.50).clamp(9.0 * scale, 12.0 * scale);
@@ -1866,11 +1866,11 @@ pub(super) fn draw_small_pill(
     let border_w = 1.0 * scale;
     let hovered = is_hovered(hover_pos, x, y, w, h);
     let bg = if active {
-        Rgba::WHITE.with_alpha(0.16)
+        palette.ink(0.16)
     } else if hovered {
-        Rgba::WHITE.with_alpha(0.09)
+        palette.ink(0.09)
     } else {
-        Rgba::WHITE.with_alpha(0.05)
+        palette.ink(0.05)
     };
     let fg = if active || hovered {
         palette.text_primary
@@ -1888,9 +1888,9 @@ pub(super) fn draw_small_pill(
         r,
         border_w,
         if active {
-            Rgba::WHITE.with_alpha(0.34)
+            palette.ink(0.34)
         } else {
-            Rgba::WHITE.with_alpha(0.18)
+            palette.ink(0.18)
         },
     );
     canvas.draw_text(

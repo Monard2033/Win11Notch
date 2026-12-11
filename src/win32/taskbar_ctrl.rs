@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDPREV, GW_OWNER, HICON, HWND_BROADCAST,
     HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SPI_GETWORKAREA,
     SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_GETICON, WM_SETTINGCHANGE,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -1958,15 +1958,17 @@ fn downsample_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> V
     dst
 }
 
-/// Unhiding, restoring, and attaching thread input so `WS_EX_NOACTIVATE` / `MA_NOACTIVATE`
+/// Restoring and attaching thread input so `WS_EX_NOACTIVATE` / `MA_NOACTIVATE`
 /// on the Notch bar never blocks bringing `hwnd` to the foreground.
+///
+/// A hidden window is never made visible: hidden windows are toolkit helpers
+/// (Qt's `ThemeChangeObserverWindow` showed up as a blank white window) or main
+/// windows that only their own app can show correctly (WPF paints nothing).
+/// Use `activate_background_app` for apps that live in the tray.
 pub fn focus_hwnd_force(hwnd: HWND) {
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             return;
-        }
-        if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);

@@ -163,6 +163,31 @@ unsafe fn track_popup_menu_at_cursor(hwnd: HWND, menu: windows::Win32::UI::Windo
     cmd
 }
 
+/// Keyboard layout menu: returns the chosen layout index, or `Some(usize::MAX)`
+/// for "Language settings".
+pub fn show_input_lang_menu(hwnd: HWND, items: &[(String, bool)]) -> Option<usize> {
+    const CMD_BASE: u32 = 4100;
+    const CMD_SETTINGS: u32 = 4099;
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, (label, checked)) in items.iter().enumerate() {
+            let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, (CMD_BASE + i as u32) as usize, PCWSTR(wide.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("Language settings"));
+        let cmd = track_popup_menu_at_cursor(hwnd, menu);
+        let _ = DestroyMenu(menu);
+        match cmd {
+            0 => None,
+            CMD_SETTINGS => Some(usize::MAX),
+            c if c >= CMD_BASE => Some((c - CMD_BASE) as usize),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardItemAction {
     Copy,

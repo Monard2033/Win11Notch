@@ -209,6 +209,15 @@ pub struct NetworkStatus {
     pub ipv4: String,
 }
 
+/// Keyboard layout of the window the user is typing into.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputLang {
+    /// Short code shown in the bar ("ENG").
+    pub code: String,
+    /// Localized language name ("English (United States)").
+    pub name: String,
+}
+
 /// Apps currently using the camera / microphone (privacy indicator dots).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrivacyState {
@@ -731,6 +740,7 @@ pub struct SharedState {
     pub vpn_entries: Vec<VpnEntry>,
     pub network: NetworkStatus,
     pub privacy: PrivacyState,
+    pub input_lang: InputLang,
 
     next_id: u64,
 }
@@ -793,6 +803,7 @@ impl SharedState {
             vpn_entries: Vec::new(),
             network: NetworkStatus::default(),
             privacy: PrivacyState::default(),
+            input_lang: InputLang::default(),
             next_id: 1,
         }
     }

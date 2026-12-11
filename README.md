@@ -19,6 +19,8 @@ Fast, ultra-low-RAM native Windows 11 **Dynamic Island / MacBook Notch** + **Det
   - Grab the drag handle (`⋮⋮`) to peel off into a floating bar and drag near any screen edge to snap-dock.
   - Optional Windows `SHAppBarMessage` work-area reservation and safe RAII Windows taskbar replacement (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd` are unconditionally restored on exit, shutdown, or panic).
   - Live running-window enumeration with extracted app icons, pinned apps, media pill, CPU/RAM metrics, volume control, clock, and Start/Notification Center triggers.
+  - Right-zone status: network (Wi-Fi/Ethernet), battery level and charging (laptops), and the keyboard layout of the window you are typing into (`ENG`/`RON`/`RUS`). Click the layout to switch it from a menu.
+  - Light mode: the **Taskbar & Notch theme** setting (System / Dark / Light) applies to the Taskbar, the Notch/Island and Start. Light uses the new **Pure White** or **Frost** surface, and System follows the Windows app theme.
 - **Click-Through Gamer Telemetry Strip (`src/ui/gamer_overlay.rs`)**
   - Lightweight FPS, CPU, GPU, RAM, and Network HUD strip (fullscreen-only or always-on).
 - **Native Dark/Light Settings Window (`src/ui/settings/`)**

@@ -98,7 +98,7 @@ impl StartMenuInner {
             self.refresh_search_results(&cfg.taskbar_pinned_apps);
         }
 
-        let palette = SurfacePalette::from_style(cfg.surface, cfg.higher_contrast_text);
+        let palette = SurfacePalette::for_config(&cfg);
         let font = resolve_font_family(cfg.font_family);
         let query_str = self.query.clone();
         let selected_idx = self.selected_idx;
