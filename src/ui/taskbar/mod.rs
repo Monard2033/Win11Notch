@@ -103,6 +103,10 @@ pub(super) enum HitTarget {
     /// Network indicator (Wi-Fi / Ethernet).
     Network,
     ToggleAppsPanel,
+    /// Keyboard layout indicator (click: layout menu).
+    InputLang,
+    /// Battery indicator (laptops).
+    Battery,
     CloseAppsPanel,
     OpenWindowsSettings,
     BackgroundApp {
@@ -903,6 +907,44 @@ impl TaskbarInner {
         clicked == Some(fly.kind)
     }
 
+    /// Keyboard layout menu. The menu takes activation from the window the user
+    /// was typing into, so remember it, switch *its* layout, and give it focus back.
+    fn show_input_lang_menu(&mut self) {
+        let target = crate::win32::taskbar_ctrl::foreground_hwnd();
+        let layouts = crate::services::input_lang::installed_layouts();
+        let current = crate::services::input_lang::current().map(|(hkl, _)| hkl);
+        let items: Vec<(String, bool)> = layouts
+            .iter()
+            .map(|l| (format!("{}\t{}", l.code, l.name), Some(l.hkl) == current))
+            .collect();
+        let choice = crate::win32::tray::show_input_lang_menu(self.hwnd, &items);
+        match choice {
+            Some(usize::MAX) => {
+                crate::win32::taskbar_ctrl::open_shell_uri("ms-settings:regionlanguage");
+            }
+            Some(i) => {
+                if target != 0 {
+                    crate::win32::taskbar_ctrl::focus_hwnd_force(windows::Win32::Foundation::HWND(
+                        target as *mut core::ffi::c_void,
+                    ));
+                    // Let the activation land before the request (it is ignored
+                    // for background windows).
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                if let Some(layout) = layouts.get(i) {
+                    crate::services::input_lang::switch_to(target, layout.hkl);
+                }
+            }
+            None => {
+                if target != 0 {
+                    crate::win32::taskbar_ctrl::focus_hwnd_force(windows::Win32::Foundation::HWND(
+                        target as *mut core::ffi::c_void,
+                    ));
+                }
+            }
+        }
+    }
+
     /// Open a shell flyout from a bar button and remember it for toggling.
     fn open_shell_flyout(&mut self, kind: FlyoutKind, open: impl FnOnce()) {
         let restore_to = crate::win32::taskbar_ctrl::foreground_hwnd();
@@ -1027,6 +1069,13 @@ impl TaskbarInner {
                 s.notifications.len(),
                 s.agents.iter().any(|a| a.needs_attention),
                 s.network.clone(),
+                render::TrayExtras {
+                    lang: s.input_lang.clone(),
+                    battery: s
+                        .stats
+                        .has_battery
+                        .then_some((s.stats.battery_percent, s.stats.battery_charging)),
+                },
                 s.island_width_for(mon_key)
                     .unwrap_or(s.island_current_width),
             ),
@@ -1046,11 +1095,12 @@ impl TaskbarInner {
             notif_count,
             agent_attention,
             network,
+            extras,
             island_w,
         ) = snap;
 
         let apps = self.merge_apps(&cfg, &running_apps);
-        let palette = SurfacePalette::from_style(cfg.surface, cfg.higher_contrast_text);
+        let palette = SurfacePalette::for_config(&cfg);
         let font = resolve_font_family(cfg.font_family);
         let snap_preview = self.drag.as_ref().and_then(|d| d.snap_preview);
         let is_dragging = self.drag.is_some();
@@ -1144,6 +1194,7 @@ impl TaskbarInner {
                     notif_count,
                     agent_attention,
                     &network,
+                    &extras,
                     &time_str,
                     &date_str,
                     island_w,
@@ -1648,6 +1699,12 @@ impl TaskbarInner {
                     s.mark_all_dirty();
                 }
                 self.redraw();
+            }
+            HitTarget::InputLang => {
+                self.show_input_lang_menu();
+            }
+            HitTarget::Battery => {
+                crate::win32::taskbar_ctrl::open_shell_uri("ms-settings:batterysaver");
             }
             HitTarget::Network => {
                 // Windows 11 "available networks" flyout (Wi-Fi list / connect).

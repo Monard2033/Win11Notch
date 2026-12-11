@@ -172,7 +172,7 @@ impl GamerOverlayWindow {
         self.last_surface_style = Some(cfg.surface);
         self.last_top_offset = top_offset_logical;
 
-        let palette = SurfacePalette::from_style(cfg.surface, cfg.higher_contrast_text);
+        let palette = SurfacePalette::for_config(&cfg);
         let font = resolve_font_family(cfg.font_family);
         let chips = build_metric_chips(&cfg, &stats, &palette);
 

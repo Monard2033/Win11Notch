@@ -183,7 +183,7 @@ pub(super) fn render_island_surface(
     hover_pos: Option<(f32, f32)>,
     mut hits: Option<&mut Vec<HitRegion>>,
 ) {
-    let palette = SurfacePalette::from_style(cfg.surface, cfg.higher_contrast_text);
+    let palette = SurfacePalette::for_config(&cfg);
     let font = resolve_font_family(cfg.font_family);
     let corner_t = (cfg.corner_percent as f32 / 100.0).clamp(0.0, 1.0);
     let o = openness.max(0.0);
@@ -221,7 +221,7 @@ pub(super) fn render_island_surface(
             (2.0 * scale, col.with_alpha(0.40 + 0.60 * phase))
         }
     } else {
-        (hairline, Rgba::WHITE.with_alpha(0.09))
+        (hairline, palette.ink(0.09))
     };
 
     // 1. Notice aura, drop shadow, and shell background fill
@@ -520,7 +520,7 @@ pub(super) fn render_island_surface(
                     x + w - inset,
                     y + 0.75 * scale,
                     hairline,
-                    Rgba::WHITE.with_alpha(rim_alpha),
+                    palette.ink(rim_alpha),
                 );
             }
         }
@@ -1373,7 +1373,7 @@ fn render_collapsed_notice(
                 20.0 * scale,
                 6.0 * scale,
                 6.0 * scale,
-                Rgba::WHITE.with_alpha(0.14),
+                palette.ink(0.14),
             );
         }
         icons::draw_icon(
@@ -1740,7 +1740,7 @@ fn render_expanded_content(
         x + w - 2.0 * scale,
         div_y,
         (0.75 * scale).max(0.5),
-        Rgba::WHITE.with_alpha(0.08),
+        palette.ink(0.08),
     );
 
     // 2. Active Tab Body (smooth iOS/macOS easeOutCubic slide + fade)
@@ -2050,7 +2050,7 @@ fn render_top_tab_strip(
         h,
         7.0 * scale,
         7.0 * scale,
-        Rgba::WHITE.with_alpha(0.08),
+        palette.ink(0.08),
     );
     canvas.fill_circle(
         pill_x + tw * 0.5,
@@ -2072,7 +2072,7 @@ fn render_top_tab_strip(
                 h,
                 7.0 * scale,
                 7.0 * scale,
-                Rgba::WHITE.with_alpha(0.06),
+                palette.ink(0.06),
             );
         }
 
@@ -2157,7 +2157,7 @@ fn render_top_tab_strip(
         right_x - 6.0 * scale,
         y + h - 4.0 * scale,
         1.0 * scale,
-        Rgba::WHITE.with_alpha(0.10),
+        palette.ink(0.10),
     );
 
     let gear_hovered = is_hovered(hover_pos, right_x, y, util_btn_w, h);
@@ -2168,7 +2168,7 @@ fn render_top_tab_strip(
         h,
         8.0 * scale,
         8.0 * scale,
-        Rgba::WHITE.with_alpha(if gear_hovered { 0.14 } else { 0.06 }),
+        palette.ink(if gear_hovered { 0.14 } else { 0.06 }),
     );
     canvas.stroke_rounded_rect(
         right_x,
@@ -2178,7 +2178,7 @@ fn render_top_tab_strip(
         8.0 * scale,
         8.0 * scale,
         1.0 * scale,
-        Rgba::WHITE.with_alpha(if gear_hovered { 0.28 } else { 0.18 }),
+        palette.ink(if gear_hovered { 0.28 } else { 0.18 }),
     );
     icons::draw_icon(
         canvas,
@@ -2204,7 +2204,7 @@ fn render_top_tab_strip(
         h,
         8.0 * scale,
         8.0 * scale,
-        Rgba::WHITE.with_alpha(if pal_hovered { 0.16 } else { 0.08 }),
+        palette.ink(if pal_hovered { 0.16 } else { 0.08 }),
     );
     canvas.stroke_rounded_rect(
         pal_x,
@@ -2214,7 +2214,7 @@ fn render_top_tab_strip(
         8.0 * scale,
         8.0 * scale,
         1.0 * scale,
-        Rgba::WHITE.with_alpha(if pal_hovered { 0.30 } else { 0.18 }),
+        palette.ink(if pal_hovered { 0.30 } else { 0.18 }),
     );
     icons::draw_icon(
         canvas,

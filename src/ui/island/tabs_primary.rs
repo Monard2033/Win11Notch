@@ -104,7 +104,7 @@ pub(super) fn render_tab_music(
         6.0 * scale,
         6.0 * scale,
         hairline,
-        Rgba::WHITE.with_alpha(0.22),
+        palette.ink(0.22),
     );
     icons::draw_icon(
         canvas,
@@ -151,13 +151,13 @@ pub(super) fn render_tab_music(
         };
         let border_a = if is_main { 0.34 } else { 0.20 };
         let border_w = if is_main { 1.2 * scale } else { 1.0 * scale };
-        canvas.fill_circle(bx + d * 0.5, ctrl_cy, d * 0.5, Rgba::WHITE.with_alpha(fill_a));
+        canvas.fill_circle(bx + d * 0.5, ctrl_cy, d * 0.5, palette.ink(fill_a));
         canvas.stroke_circle(
             bx + d * 0.5,
             ctrl_cy,
             d * 0.5 - border_w * 0.5,
             border_w,
-            Rgba::WHITE.with_alpha(if hov { border_a + 0.12 } else { border_a }),
+            palette.ink(if hov { border_a + 0.12 } else { border_a }),
         );
         icons::draw_icon(
             canvas,
@@ -325,7 +325,7 @@ pub(super) fn render_tab_music(
             artist,
             &state.media.visualizer_bars,
             accent.lerp(Rgba::WHITE, 0.35),
-            Rgba::WHITE.with_alpha(0.30),
+            palette.ink(0.30),
         );
     }
     push_hit(
@@ -701,7 +701,7 @@ fn render_music_lyrics_panel(
             artist,
             &state.media.visualizer_bars,
             accent.lerp(Rgba::WHITE, 0.35),
-            Rgba::WHITE.with_alpha(0.30),
+            palette.ink(0.30),
         );
     }
     push_hit(
@@ -1203,7 +1203,7 @@ pub(super) fn render_tab_controls(
     let total_sliders = n_mon + 1; // 1..=3 monitor brightness sliders + 1 volume slider
     let pill_w = (sliders_total_w - gap * (total_sliders as f32 - 1.0)) / total_sliders as f32;
     let pill_r = (pill_w * 0.34).clamp(13.0 * scale, 22.0 * scale);
-    let pill_border = Rgba::WHITE.with_alpha(0.11);
+    let pill_border = palette.ink(0.11);
     let pct_font = if total_sliders >= 4 {
         9.6 * scale
     } else {
@@ -1226,7 +1226,7 @@ pub(super) fn render_tab_controls(
         let bright_ratio = (bright_pct as f32 / 100.0).clamp(0.0, 1.0);
         let px = x + m_idx as f32 * (pill_w + gap);
         let hov = is_hovered(hover_pos, px, y, pill_w, body_h);
-        let pill_bg = Rgba::WHITE.with_alpha(if hov { 0.11 } else { 0.065 });
+        let pill_bg = palette.ink(if hov { 0.11 } else { 0.065 });
 
         canvas.fill_rounded_rect(px, y, pill_w, body_h, pill_r, pill_r, pill_bg);
         if bright_ratio > 0.02 {
@@ -1238,7 +1238,7 @@ pub(super) fn render_tab_controls(
                 fill_h,
                 pill_r,
                 pill_r,
-                Rgba::WHITE.with_alpha(0.88),
+                palette.ink(0.88),
             );
         }
         canvas.stroke_rounded_rect(px, y, pill_w, body_h, pill_r, pill_r, hairline, pill_border);
@@ -1323,7 +1323,7 @@ pub(super) fn render_tab_controls(
         body_h,
         pill_r,
         pill_r,
-        Rgba::WHITE.with_alpha(if vol_hov { 0.11 } else { 0.065 }),
+        palette.ink(if vol_hov { 0.11 } else { 0.065 }),
     );
     if vol_ratio > 0.02 {
         let fill_h = (body_h * vol_ratio).max(pill_r * 1.4).min(body_h);
@@ -1334,7 +1334,7 @@ pub(super) fn render_tab_controls(
             fill_h,
             pill_r,
             pill_r,
-            Rgba::WHITE.with_alpha(0.88),
+            palette.ink(0.88),
         );
     }
     canvas.stroke_rounded_rect(vol_x, y, pill_w, body_h, pill_r, pill_r, hairline, pill_border);
@@ -1395,12 +1395,12 @@ pub(super) fn render_tab_controls(
         let card_bg = if any_connected {
             green.with_alpha(0.16)
         } else {
-            Rgba::WHITE.with_alpha(0.065)
+            palette.ink(0.065)
         };
         let card_border = if any_connected {
             green.with_alpha(0.42)
         } else {
-            Rgba::WHITE.with_alpha(0.10)
+            palette.ink(0.10)
         };
         canvas.fill_rounded_rect(vpn_x, vpn_y, vpn_w, vpn_h, tile_r, tile_r, card_bg);
         canvas.stroke_rounded_rect(vpn_x, vpn_y, vpn_w, vpn_h, tile_r, tile_r, hairline, card_border);
@@ -1450,7 +1450,7 @@ pub(super) fn render_tab_controls(
                 gear_x + gear_sz * 0.5,
                 gear_y + gear_sz * 0.5,
                 gear_sz * 0.5,
-                Rgba::WHITE.with_alpha(0.14),
+                palette.ink(0.14),
             );
         }
         icons::draw_icon(
@@ -1534,7 +1534,7 @@ pub(super) fn render_tab_controls(
                 btn_h,
                 btn_h * 0.5,
                 btn_h * 0.5,
-                Rgba::WHITE.with_alpha(if bhov { 0.20 } else { 0.12 }),
+                palette.ink(if bhov { 0.20 } else { 0.12 }),
             );
             canvas.stroke_rounded_rect(
                 bx,
@@ -1544,7 +1544,7 @@ pub(super) fn render_tab_controls(
                 btn_h * 0.5,
                 btn_h * 0.5,
                 hairline,
-                Rgba::WHITE.with_alpha(0.18),
+                palette.ink(0.18),
             );
             canvas.draw_text(
                 "Add VPN",
@@ -1570,11 +1570,11 @@ pub(super) fn render_tab_controls(
                 let ry = list_y + slot as f32 * (row_h + row_gap);
                 let rhov = is_hovered(hover_pos, inner_x, ry, inner_w, row_h);
                 let row_bg = if rhov {
-                    Rgba::WHITE.with_alpha(0.12)
+                    palette.ink(0.12)
                 } else if entry.connected {
                     green.with_alpha(0.12)
                 } else {
-                    Rgba::WHITE.with_alpha(0.045)
+                    palette.ink(0.045)
                 };
                 let row_r = 6.5 * scale;
                 canvas.fill_rounded_rect(inner_x, ry, inner_w, row_h, row_r, row_r, row_bg);
@@ -1587,7 +1587,7 @@ pub(super) fn render_tab_controls(
                 } else if entry.connected {
                     green
                 } else {
-                    Rgba::WHITE.with_alpha(0.32)
+                    palette.ink(0.32)
                 };
                 canvas.fill_circle(dot_x, dot_cy, dot_r, dot_col);
 
@@ -1613,7 +1613,7 @@ pub(super) fn render_tab_controls(
                 } else if entry.connected {
                     green.with_alpha(if rhov { 0.34 } else { 0.24 })
                 } else {
-                    Rgba::WHITE.with_alpha(if rhov { 0.22 } else { 0.12 })
+                    palette.ink(if rhov { 0.22 } else { 0.12 })
                 };
                 canvas.fill_rounded_rect(
                     pill_x,
@@ -1727,14 +1727,14 @@ pub(super) fn render_tab_controls(
         let t_bg = if active {
             badge_col.with_alpha(if hov { 0.24 } else { 0.18 })
         } else if hov {
-            Rgba::WHITE.with_alpha(0.11)
+            palette.ink(0.11)
         } else {
-            Rgba::WHITE.with_alpha(0.065)
+            palette.ink(0.065)
         };
         let t_border = if active {
             badge_col.with_alpha(0.38)
         } else {
-            Rgba::WHITE.with_alpha(0.10)
+            palette.ink(0.10)
         };
 
         canvas.fill_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, t_bg);
@@ -1751,7 +1751,7 @@ pub(super) fn render_tab_controls(
             if active {
                 badge_col
             } else {
-                Rgba::WHITE.with_alpha(0.14)
+                palette.ink(0.14)
             },
         );
         icons::draw_icon(
@@ -1798,8 +1798,8 @@ pub(super) fn render_tab_controls(
     // Bottom: Full-width One UI 7 Power Profile segmented pill (Battery | Balanced | Performance)
     let bar_y = y + body_h + section_gap;
     let bar_r = footer_h * 0.5;
-    canvas.fill_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, Rgba::WHITE.with_alpha(0.065));
-    canvas.stroke_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, hairline, Rgba::WHITE.with_alpha(0.10));
+    canvas.fill_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, palette.ink(0.065));
+    canvas.stroke_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, hairline, palette.ink(0.10));
 
     let segs = [
         ("Battery", HitAction::SetPowerPlan(0)),
@@ -1819,7 +1819,7 @@ pub(super) fn render_tab_controls(
             let fill = if selected {
                 palette.accent.with_alpha(if hov { 0.34 } else { 0.24 })
             } else {
-                Rgba::WHITE.with_alpha(0.11)
+                palette.ink(0.11)
             };
             canvas.fill_rounded_rect(sx, sy, seg_w, sh, sh * 0.5, sh * 0.5, fill);
             if selected {
@@ -1908,7 +1908,7 @@ pub(super) fn render_tab_notifications(
         hdr_h,
         7.0 * scale,
         7.0 * scale,
-        Rgba::WHITE.with_alpha(if toggle_hov { 0.15 } else { 0.08 }),
+        palette.ink(if toggle_hov { 0.15 } else { 0.08 }),
     );
     canvas.stroke_rounded_rect(
         toggle_x,
@@ -1918,7 +1918,7 @@ pub(super) fn render_tab_notifications(
         7.0 * scale,
         7.0 * scale,
         hairline,
-        Rgba::WHITE.with_alpha(0.14),
+        palette.ink(0.14),
     );
     let tcx = toggle_x + toggle_w * 0.5;
     let tcy = y + hdr_h * 0.5;
@@ -1988,9 +1988,9 @@ pub(super) fn render_tab_notifications(
     let all_bg = if all_active {
         palette.accent.lerp(Rgba::WHITE, 0.12)
     } else if all_hov {
-        Rgba::WHITE.with_alpha(0.13)
+        palette.ink(0.13)
     } else {
-        Rgba::WHITE.with_alpha(0.065)
+        palette.ink(0.065)
     };
     canvas.fill_rounded_rect(fx, y, all_w, hdr_h, hdr_h * 0.5, hdr_h * 0.5, all_bg);
     canvas.draw_text(
@@ -2023,9 +2023,9 @@ pub(super) fn render_tab_notifications(
         let bg = if active {
             palette.accent.lerp(Rgba::WHITE, 0.12)
         } else if hov {
-            Rgba::WHITE.with_alpha(0.13)
+            palette.ink(0.13)
         } else {
-            Rgba::WHITE.with_alpha(0.065)
+            palette.ink(0.065)
         };
         canvas.fill_rounded_rect(fx, y, pill_w, hdr_h, hdr_h * 0.5, hdr_h * 0.5, bg);
         canvas.draw_text(
@@ -2143,7 +2143,7 @@ pub(super) fn render_tab_notifications(
             body_h,
             track_w * 0.5,
             track_w * 0.5,
-            Rgba::WHITE.with_alpha(0.08),
+            palette.ink(0.08),
         );
         canvas.fill_rounded_rect(
             track_x,
@@ -2152,7 +2152,7 @@ pub(super) fn render_tab_notifications(
             thumb_h,
             track_w * 0.5,
             track_w * 0.5,
-            Rgba::WHITE.with_alpha(0.38),
+            palette.ink(0.38),
         );
     }
 }
@@ -2252,7 +2252,7 @@ fn render_notifications_masonry(
             .accent_color
             .unwrap_or_else(|| notice_kind_color(item.kind, palette));
 
-        let bg = Rgba::WHITE.with_alpha(if hov { 0.095 } else { 0.052 });
+        let bg = palette.ink(if hov { 0.095 } else { 0.052 });
         canvas.fill_rounded_rect(cx, cy, card_w, ch, card_r, card_r, bg);
 
         // Tinted top header bar with rounded top clip + hairline divider
@@ -2273,7 +2273,7 @@ fn render_notifications_masonry(
             cx + card_w - 1.0,
             cy + card_hdr_h,
             hairline,
-            Rgba::WHITE.with_alpha(0.08),
+            palette.ink(0.08),
         );
 
         // Header right: close button + timestamp
@@ -2402,7 +2402,7 @@ fn render_notifications_masonry(
             if hov {
                 kind_col.with_alpha(0.38)
             } else {
-                Rgba::WHITE.with_alpha(0.09)
+                palette.ink(0.09)
             },
         );
 
@@ -2488,7 +2488,7 @@ fn render_notifications_compact(
             .accent_color
             .unwrap_or_else(|| notice_kind_color(item.kind, palette));
 
-        let bg = Rgba::WHITE.with_alpha(if hov { 0.095 } else { 0.05 });
+        let bg = palette.ink(if hov { 0.095 } else { 0.05 });
         canvas.fill_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, bg);
 
         // Left colored app badge + dot
@@ -2603,7 +2603,7 @@ fn render_notifications_compact(
             if hov {
                 kind_col.with_alpha(0.38)
             } else {
-                Rgba::WHITE.with_alpha(0.085)
+                palette.ink(0.085)
             },
         );
 
@@ -2654,8 +2654,8 @@ pub(super) fn render_tab_files(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
+    let card_bg = palette.ink(0.045);
+    let card_border = palette.ink(0.08);
     let hdr_h = 22.0 * scale;
     let count = state.shelf_files.len();
     canvas.draw_text(
@@ -2872,7 +2872,7 @@ pub(super) fn render_tab_files(
             row_h,
             8.0 * scale,
             8.0 * scale,
-            if row_hov { Rgba::WHITE.with_alpha(0.08) } else { card_bg },
+            if row_hov { palette.ink(0.08) } else { card_bg },
         );
         canvas.stroke_rounded_rect(
             x,
@@ -3095,9 +3095,9 @@ pub(super) fn render_tab_clipboard(
         let bg = if active {
             palette.accent.lerp(Rgba::WHITE, 0.12)
         } else if hov {
-            Rgba::WHITE.with_alpha(0.13)
+            palette.ink(0.13)
         } else {
-            Rgba::WHITE.with_alpha(0.065)
+            palette.ink(0.065)
         };
         canvas.fill_rounded_rect(fx, y, pill_w, hdr_h, hdr_h * 0.5, hdr_h * 0.5, bg);
         canvas.draw_text(
@@ -3127,7 +3127,7 @@ pub(super) fn render_tab_clipboard(
         hdr_h,
         7.0 * scale,
         7.0 * scale,
-        Rgba::WHITE.with_alpha(if toggle_hov { 0.15 } else { 0.08 }),
+        palette.ink(if toggle_hov { 0.15 } else { 0.08 }),
     );
     canvas.stroke_rounded_rect(
         toggle_x,
@@ -3137,7 +3137,7 @@ pub(super) fn render_tab_clipboard(
         7.0 * scale,
         7.0 * scale,
         (0.75 * scale).max(0.5),
-        Rgba::WHITE.with_alpha(0.14),
+        palette.ink(0.14),
     );
     let tcx = toggle_x + toggle_w * 0.5;
     let tcy = y + hdr_h * 0.5;
@@ -3269,8 +3269,8 @@ pub(super) fn render_tab_clipboard(
         let frac = (scroll / max_scroll).clamp(0.0, 1.0);
         let thumb_y = body_y + (body_h - thumb_h) * frac;
         let r = track_w * 0.5;
-        canvas.fill_rounded_rect(track_x, body_y, track_w, body_h, r, r, Rgba::WHITE.with_alpha(0.08));
-        canvas.fill_rounded_rect(track_x, thumb_y, track_w, thumb_h, r, r, Rgba::WHITE.with_alpha(0.38));
+        canvas.fill_rounded_rect(track_x, body_y, track_w, body_h, r, r, palette.ink(0.08));
+        canvas.fill_rounded_rect(track_x, thumb_y, track_w, thumb_h, r, r, palette.ink(0.38));
     }
 }
 
@@ -3338,9 +3338,9 @@ fn render_clipboard_cards(
         let bg = if is_active {
             palette.accent.with_alpha(if hov { 0.16 } else { 0.11 })
         } else if hov {
-            Rgba::WHITE.with_alpha(0.095)
+            palette.ink(0.095)
         } else {
-            Rgba::WHITE.with_alpha(0.052)
+            palette.ink(0.052)
         };
         canvas.fill_rounded_rect(cx, y, card_w, h, card_r, card_r, bg);
 
@@ -3365,7 +3365,7 @@ fn render_clipboard_cards(
                 (sw.with_alpha(0.22), palette.text_primary, "Color")
             }
             ClipKind::Text => (
-                Rgba::WHITE.with_alpha(0.075),
+                palette.ink(0.075),
                 palette.text_secondary,
                 "Text",
             ),
@@ -3380,7 +3380,7 @@ fn render_clipboard_cards(
             cx + card_w - 1.0,
             y + hdr_h,
             hairline,
-            Rgba::WHITE.with_alpha(0.07),
+            palette.ink(0.07),
         );
 
         // Header type badge + label + relative age
@@ -3500,7 +3500,7 @@ fn render_clipboard_cards(
                         img_r,
                         img_r,
                         hairline,
-                        Rgba::WHITE.with_alpha(0.16),
+                        palette.ink(0.16),
                     );
                 }
                 if let Some((dw, dh)) = item.image_dims {
@@ -3563,7 +3563,7 @@ fn render_clipboard_cards(
                     6.0 * scale,
                     6.0 * scale,
                     hairline,
-                    Rgba::WHITE.with_alpha(0.35),
+                    palette.ink(0.35),
                 );
                 let label_y = inner_y + bar_h + 6.0 * scale;
                 canvas.draw_text_wrapped(
@@ -3649,7 +3649,7 @@ fn render_clipboard_cards(
             if is_active {
                 palette.accent.lerp(Rgba::WHITE, 0.28)
             } else {
-                Rgba::WHITE.with_alpha(0.09)
+                palette.ink(0.09)
             },
         );
 
@@ -3727,9 +3727,9 @@ fn render_clipboard_compact(
         let bg = if is_active {
             palette.accent.with_alpha(if hov { 0.16 } else { 0.11 })
         } else if hov {
-            Rgba::WHITE.with_alpha(0.095)
+            palette.ink(0.095)
         } else {
-            Rgba::WHITE.with_alpha(0.05)
+            palette.ink(0.05)
         };
         canvas.fill_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, bg);
 
@@ -3766,7 +3766,7 @@ fn render_clipboard_compact(
                     thumb_r,
                     thumb_r,
                     hairline,
-                    Rgba::WHITE.with_alpha(0.18),
+                    palette.ink(0.18),
                 );
             }
             ClipKind::Color => {
@@ -3784,7 +3784,7 @@ fn render_clipboard_compact(
                     thumb_r,
                     thumb_r,
                     hairline,
-                    Rgba::WHITE.with_alpha(0.42),
+                    palette.ink(0.42),
                 );
             }
             ClipKind::File => {
@@ -3815,7 +3815,7 @@ fn render_clipboard_compact(
                     thumb_sz,
                     thumb_r,
                     thumb_r,
-                    Rgba::WHITE.with_alpha(0.085),
+                    palette.ink(0.085),
                 );
                 canvas.draw_text(
                     "T",
@@ -3912,7 +3912,7 @@ fn render_clipboard_compact(
             if is_active {
                 palette.accent.lerp(Rgba::WHITE, 0.28)
             } else {
-                Rgba::WHITE.with_alpha(0.085)
+                palette.ink(0.085)
             },
         );
 
@@ -4155,12 +4155,12 @@ pub(super) fn draw_album_art(
         } else {
             canvas.draw_rgba_bitmap(rgba, *iw, *ih, x, y, w, h, r);
         }
-        canvas.stroke_rounded_rect(x, y, w, h, r, r, hairline, Rgba::WHITE.with_alpha(0.14));
+        canvas.stroke_rounded_rect(x, y, w, h, r, r, hairline, palette.ink(0.14));
     } else {
-        let top = Rgba::WHITE.with_alpha(0.12);
-        let bot = Rgba::WHITE.with_alpha(0.04);
+        let top = palette.ink(0.12);
+        let bot = palette.ink(0.04);
         canvas.fill_vertical_gradient_rounded_rect(x, y, w, h, r, top, bot);
-        canvas.stroke_rounded_rect(x, y, w, h, r, r, hairline, Rgba::WHITE.with_alpha(0.10));
+        canvas.stroke_rounded_rect(x, y, w, h, r, r, hairline, palette.ink(0.10));
         icons::draw_icon(
             canvas,
             IconId::Music,
@@ -4213,7 +4213,7 @@ pub(super) fn draw_visualizer(
                 for s in 0..lit {
                     let sy = y + h - (s as f32 + 1.0) * seg_h - s as f32 * seg_gap;
                     let seg_col = if s + 1 == max_segs {
-                        Rgba::WHITE.with_alpha(0.92)
+                        palette.ink(0.92)
                     } else {
                         col
                     };

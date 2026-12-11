@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::PrintWindow;
 
 use crate::config::{AppConfig, IslandAlignment, IslandShape, TaskbarLayout, TaskbarPosition};
-use crate::state::{BackgroundApp, NetworkKind, NetworkStatus};
+use crate::state::{BackgroundApp, InputLang, NetworkKind, NetworkStatus};
 use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{draw_icon, IconId};
 use crate::win32::d2d::{Canvas, NotchEdge, TextAlign};
@@ -38,6 +38,7 @@ pub(super) fn draw_top_bar(
     notif_count: usize,
     agent_attention: bool,
     net: &NetworkStatus,
+    extras: &TrayExtras,
     time_str: &str,
     date_str: &str,
     island_w: f32,
@@ -52,9 +53,9 @@ pub(super) fn draw_top_bar(
     let border_col = if snap_preview.is_some() {
         p.accent
     } else if is_split {
-        Rgba::from_hex_alpha(0xFFFFFF, 0.18)
+        p.ink(0.18)
     } else {
-        Rgba::from_hex_alpha(0xFFFFFF, 0.16)
+        p.ink(0.16)
     };
 
     let (left_wing, right_wing) = if is_split {
@@ -171,6 +172,7 @@ pub(super) fn draw_top_bar(
     let right_reserve = m.bell_w
         + clock_w
         + m.btn_sz * 3.0
+        + extras_width(c, font, &m, extras)
         + if cfg.taskbar_show_desktop_btn {
             m.strip_w + 8.0
         } else {
@@ -230,7 +232,7 @@ pub(super) fn draw_top_bar(
                 strip.y,
                 strip.w,
                 strip.h,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                p.ink(0.12),
             );
         }
         c.fill_rect(
@@ -238,7 +240,7 @@ pub(super) fn draw_top_bar(
             strip.y + 6.0,
             1.0,
             (strip.h - 12.0).max(4.0),
-            Rgba::from_hex_alpha(0xFFFFFF, 0.16),
+            p.ink(0.16),
         );
         regions.push(HitRegion {
             rect: strip,
@@ -313,6 +315,25 @@ pub(super) fn draw_top_bar(
         rx -= btn_sz + 4.0;
     }
 
+    // 4. Battery (laptops only)
+    if let Some((pct, charging)) = extras.battery {
+        let bw = battery_width(c, font, &m);
+        let bat_rect = RectF::new(rx - bw, cy - btn_sz * 0.5, bw, btn_sz);
+        if bat_rect.x >= min_right_x {
+            draw_battery_button(c, p, font, bat_rect, pct, charging, is_hovered(hover_pos, bat_rect));
+            regions.push(HitRegion {
+                rect: bat_rect,
+                target: HitTarget::Battery,
+                tooltip: Some(format!(
+                    "Battery {:.0}%{} (Click: Battery settings)",
+                    pct.clamp(0.0, 100.0),
+                    if charging { " · charging" } else { "" }
+                )),
+            });
+            rx -= bw + 4.0;
+        }
+    }
+
     // 5. Volume / Quick Controls
     let vol_rect = RectF::new(rx - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
     if vol_rect.x >= min_right_x {
@@ -323,6 +344,24 @@ pub(super) fn draw_top_bar(
             tooltip: Some("Audio Controls (Right-click: Mute)".to_string()),
         });
         rx -= btn_sz + 4.0;
+    }
+
+    // 5b. Keyboard layout (input language)
+    if !extras.lang.code.is_empty() {
+        let lw = lang_width(c, font, &m, &extras.lang);
+        let lang_rect = RectF::new(rx - lw, cy - btn_sz * 0.5, lw, btn_sz);
+        if lang_rect.x >= min_right_x {
+            draw_lang_button(c, p, font, lang_rect, &extras.lang, is_hovered(hover_pos, lang_rect));
+            regions.push(HitRegion {
+                rect: lang_rect,
+                target: HitTarget::InputLang,
+                tooltip: Some(format!(
+                    "{} (Click: switch layout · Win+Space)",
+                    if extras.lang.name.is_empty() { &extras.lang.code } else { &extras.lang.name }
+                )),
+            });
+            rx -= lw + 4.0;
+        }
     }
 
     // 6. Expandable open-apps panel (with the Windows Settings shortcut)
@@ -489,7 +528,7 @@ pub(super) fn draw_horizontal_dock(
                 strip.y,
                 strip.w,
                 strip.h,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                p.ink(0.12),
             );
         }
         c.fill_rect(
@@ -497,7 +536,7 @@ pub(super) fn draw_horizontal_dock(
             strip.y + 6.0,
             1.0,
             (strip.h - 12.0).max(4.0),
-            Rgba::from_hex_alpha(0xFFFFFF, 0.16),
+            p.ink(0.16),
         );
         regions.push(HitRegion {
             rect: strip,
@@ -789,7 +828,7 @@ pub(super) fn draw_vertical_dock(
                 strip.y,
                 strip.w,
                 strip.h,
-                Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+                p.ink(0.12),
             );
         }
         c.fill_rect(
@@ -797,7 +836,7 @@ pub(super) fn draw_vertical_dock(
             strip.y,
             (strip.w - 12.0).max(4.0),
             1.0,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.16),
+            p.ink(0.16),
         );
         regions.push(HitRegion {
             rect: strip,
@@ -960,7 +999,7 @@ pub(super) fn draw_vertical_dock(
             let bg = if is_hovered(hover_pos, med) {
                 p.card_hover
             } else if media_playing {
-                Rgba::from_hex_alpha(0xFFFFFF, 0.11)
+                p.ink(0.11)
             } else {
                 p.card
             };
@@ -1062,7 +1101,7 @@ fn draw_start_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, hovered: bool
         p.card.with_alpha(p.card.a * 0.65)
     };
     c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, bg);
-    let col = if hovered { Rgba::WHITE } else { p.text_primary };
+    let col = if hovered && !p.is_light { Rgba::WHITE } else { p.text_primary };
     let icon_sz = (r.w.min(r.h) * 0.58).clamp(14.0, 36.0);
     draw_icon(
         c,
@@ -1096,7 +1135,7 @@ fn draw_app_slot(
             r.h,
             rad,
             rad,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+            p.ink(0.12),
         );
         c.stroke_rounded_rect(
             r.x + 0.5,
@@ -1106,7 +1145,7 @@ fn draw_app_slot(
             rad,
             rad,
             1.0,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.18),
+            p.ink(0.18),
         );
     } else if hovered {
         c.fill_rounded_rect(
@@ -1116,7 +1155,7 @@ fn draw_app_slot(
             r.h,
             rad,
             rad,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.16),
+            p.ink(0.16),
         );
         c.stroke_rounded_rect(
             r.x + 0.5,
@@ -1126,7 +1165,7 @@ fn draw_app_slot(
             rad,
             rad,
             1.0,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.28),
+            p.ink(0.28),
         );
     }
 
@@ -1151,7 +1190,7 @@ fn draw_app_slot(
     } else {
         // Fallback crisp monochrome monogram pill
         let badge_col = if app.is_active {
-            Rgba::from_hex_alpha(0xFFFFFF, 0.18)
+            p.ink(0.18)
         } else {
             p.card
         };
@@ -1199,9 +1238,9 @@ fn draw_app_slot(
         let ind_col = if app.is_active {
             Rgba::WHITE
         } else if app.is_minimized {
-            Rgba::from_hex_alpha(0xFFFFFF, 0.30)
+            p.ink(0.30)
         } else {
-            Rgba::from_hex_alpha(0xFFFFFF, 0.50)
+            p.ink(0.50)
         };
         let pill_len = if app.is_active {
             (slot_min * 0.38).clamp(10.0, 24.0)
@@ -1254,7 +1293,7 @@ fn draw_media_pill(
     let bg = if hovered {
         p.card_hover
     } else if playing {
-        Rgba::from_hex_alpha(0xFFFFFF, 0.10)
+        p.ink(0.10)
     } else {
         p.card
     };
@@ -1359,7 +1398,7 @@ fn draw_dock_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, detached: bool
     let bg = if hovered {
         p.card_hover
     } else if detached {
-        Rgba::from_hex_alpha(0xFFFFFF, 0.10)
+        p.ink(0.10)
     } else {
         Rgba::TRANSPARENT
     };
@@ -2031,7 +2070,7 @@ pub(super) fn draw_window_preview_card(
         r,
         r,
         1.0,
-        Rgba::from_hex_alpha(0xFFFFFF, 0.20),
+        p.ink(0.20),
     );
 
     let hdr_h = 24.0 * s;
@@ -2094,7 +2133,7 @@ pub(super) fn draw_window_preview_card(
             6.0 * s,
             6.0 * s,
             0.8,
-            Rgba::from_hex_alpha(0xFFFFFF, 0.12),
+            p.ink(0.12),
         );
     }
 
@@ -2275,4 +2314,130 @@ pub(super) fn draw_floating_badge(
 
 fn is_hovered(hover: Option<(f32, f32)>, r: RectF) -> bool {
     hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false)
+}
+
+/// Extra right-zone items of the Top Bar (keyboard layout, battery).
+#[derive(Debug, Clone, Default)]
+pub(super) struct TrayExtras {
+    pub(super) lang: InputLang,
+    /// `(percent, charging)` when the device has a battery.
+    pub(super) battery: Option<(f32, bool)>,
+}
+
+fn lang_font_size(m: &HorizDockMetrics) -> f32 {
+    (m.btn_sz * 0.36).clamp(10.0, 13.0)
+}
+
+fn lang_width(c: &Canvas<'_>, font: &str, m: &HorizDockMetrics, lang: &InputLang) -> f32 {
+    let (tw, _) = c.measure_text(&lang.code, font, lang_font_size(m), true, 200.0, m.btn_sz);
+    (tw + 14.0).max(m.btn_sz)
+}
+
+fn battery_width(c: &Canvas<'_>, font: &str, m: &HorizDockMetrics) -> f32 {
+    let (tw, _) = c.measure_text("100%", font, lang_font_size(m), false, 200.0, m.btn_sz);
+    m.btn_sz * 0.62 + tw + 12.0
+}
+
+fn extras_width(c: &Canvas<'_>, font: &str, m: &HorizDockMetrics, extras: &TrayExtras) -> f32 {
+    let mut w = 0.0;
+    if !extras.lang.code.is_empty() {
+        w += lang_width(c, font, m, &extras.lang) + 4.0;
+    }
+    if extras.battery.is_some() {
+        w += battery_width(c, font, m) + 4.0;
+    }
+    w
+}
+
+fn draw_lang_button(
+    c: &Canvas<'_>,
+    p: &SurfacePalette,
+    font: &str,
+    rect: RectF,
+    lang: &InputLang,
+    hovered: bool,
+) {
+    let r = (rect.h * 0.28).min(9.0);
+    if hovered {
+        c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, r, p.ink(0.10));
+    }
+    let size = (rect.h * 0.36).clamp(10.0, 13.0);
+    c.draw_text(
+        &lang.code,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        font,
+        size,
+        true,
+        if hovered { p.text_primary } else { p.text_secondary },
+        TextAlign::Center,
+    );
+}
+
+/// Battery glyph (outline + level fill, bolt when charging) and percentage.
+fn draw_battery_button(
+    c: &Canvas<'_>,
+    p: &SurfacePalette,
+    font: &str,
+    rect: RectF,
+    pct: f32,
+    charging: bool,
+    hovered: bool,
+) {
+    let r = (rect.h * 0.28).min(9.0);
+    if hovered {
+        c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, r, p.ink(0.10));
+    }
+    let level = (pct / 100.0).clamp(0.0, 1.0);
+    let col = if charging {
+        p.success
+    } else if level <= 0.2 {
+        p.danger
+    } else {
+        p.text_primary
+    };
+    let body_w = rect.h * 0.50;
+    let body_h = rect.h * 0.27;
+    let bx = rect.x + 7.0;
+    let by = rect.y + (rect.h - body_h) * 0.5;
+    let stroke = (rect.h * 0.045).clamp(1.0, 1.6);
+    c.stroke_rounded_rect(bx, by, body_w, body_h, 2.5, 2.5, stroke, p.text_secondary);
+    c.fill_rounded_rect(
+        bx + body_w + 0.5,
+        by + body_h * 0.3,
+        2.0,
+        body_h * 0.4,
+        1.0,
+        1.0,
+        p.text_secondary,
+    );
+    let inset = stroke + 1.2;
+    let fill_w = ((body_w - inset * 2.0) * level).max(1.5);
+    c.fill_rounded_rect(bx + inset, by + inset, fill_w, body_h - inset * 2.0, 1.2, 1.2, col);
+    if charging {
+        // Small bolt over the cell.
+        let cx = bx + body_w * 0.5;
+        let cy = by + body_h * 0.5;
+        let s = body_h * 0.42;
+        let bolt_col = if p.is_light { Rgba::WHITE } else { Rgba::new(0.0, 0.0, 0.0, 0.85) };
+        c.draw_line(cx + s * 0.25, cy - s, cx - s * 0.35, cy + s * 0.1, 1.4, bolt_col);
+        c.draw_line(cx - s * 0.35, cy + s * 0.1, cx + s * 0.35, cy - s * 0.1, 1.4, bolt_col);
+        c.draw_line(cx + s * 0.35, cy - s * 0.1, cx - s * 0.25, cy + s, 1.4, bolt_col);
+    }
+    let text_x = bx + body_w + 5.0;
+    let size = (rect.h * 0.36).clamp(10.0, 13.0);
+    c.draw_text(
+        &format!("{:.0}%", pct.clamp(0.0, 100.0)),
+        text_x,
+        rect.y,
+        (rect.x + rect.w - text_x).max(10.0),
+        rect.h,
+        font,
+        size,
+        false,
+        if hovered { p.text_primary } else { p.text_secondary },
+        TextAlign::Left,
+    );
 }

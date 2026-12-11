@@ -8,6 +8,7 @@ pub mod brightness;
 pub mod clipboard;
 pub mod downloads;
 pub mod files_shelf;
+pub mod input_lang;
 pub mod lyrics;
 pub mod media;
 pub mod network;
@@ -99,5 +100,6 @@ pub fn spawn_all(state: AppState) {
     vpn::spawn(state.clone());
     network::spawn(state.clone());
     privacy::spawn(state.clone());
+    input_lang::spawn(state.clone());
     ai_agents::spawn(state);
 }

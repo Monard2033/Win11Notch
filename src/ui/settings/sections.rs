@@ -106,7 +106,21 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
             (st.label(), cfg.surface == st, Some(pal.accent), Action::SetSurface(st))
         })
         .collect();
-    b.segmented_row("Surface", "Dark glass, graphite, pure black, or pastel tints", &surfaces);
+    b.segmented_row(
+        "Surface",
+        "Dark glass, graphite, pure black, pastel tints, or white",
+        &surfaces,
+    );
+
+    let bar_themes: Vec<_> = SettingsTheme::ALL
+        .iter()
+        .map(|&t| (t.label(), cfg.bar_theme == t, None, Action::SetBarTheme(t)))
+        .collect();
+    b.segmented_row(
+        "Taskbar & Notch theme",
+        "Dark uses the Surface above, Light uses a white surface, System follows Windows",
+        &bar_themes,
+    );
 
     let settings_themes: Vec<_> = SettingsTheme::ALL
         .iter()

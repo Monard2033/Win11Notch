@@ -126,6 +126,22 @@ pub struct SurfacePalette {
 }
 
 impl SurfacePalette {
+    /// Palette of the desktop surfaces for the current config, honouring the
+    /// Taskbar & Notch theme (System / Dark / Light).
+    pub fn for_config(cfg: &crate::config::AppConfig) -> Self {
+        Self::from_style(effective_surface(cfg), cfg.higher_contrast_text)
+    }
+
+    /// Neutral overlay "ink": white on dark surfaces, near-black on light ones.
+    /// Use for translucent fills/strokes instead of a hard-coded white.
+    pub fn ink(&self, alpha: f32) -> Rgba {
+        if self.is_light {
+            Rgba::new(0.04, 0.06, 0.10, (alpha * 1.15).min(1.0))
+        } else {
+            Rgba::WHITE.with_alpha(alpha)
+        }
+    }
+
     pub fn from_style(style: SurfaceStyle, higher_contrast: bool) -> Self {
         let mut p = match style {
             SurfaceStyle::Glass => Self {
@@ -290,8 +306,52 @@ impl SurfacePalette {
                 danger: Rgba::from_hex(0xFB7185),
                 is_light: false,
             },
+            SurfaceStyle::PureWhite => Self {
+                bg: Rgba::from_hex_alpha(0xFFFFFF, 0.98),
+                card: Rgba::from_hex_alpha(0xF1F2F5, 0.96),
+                card_hover: Rgba::from_hex_alpha(0xE5E7EB, 0.98),
+                border: Rgba::from_hex_alpha(0x000000, 0.10),
+                accent: Rgba::from_hex(0x2563EB),
+                accent_soft: Rgba::from_hex_alpha(0x2563EB, 0.14),
+                text_primary: Rgba::from_hex_alpha(0x0B0F19, 0.94),
+                text_secondary: Rgba::from_hex_alpha(0x374151, 0.86),
+                text_muted: Rgba::from_hex_alpha(0x6B7280, 0.80),
+                glow: Rgba::from_hex_alpha(0x2563EB, 0.16),
+                pill_bg: Rgba::from_hex(0x111827),
+                pill_fg: Rgba::from_hex(0xFFFFFF),
+                success: Rgba::from_hex(0x16A34A),
+                warning: Rgba::from_hex(0xD97706),
+                danger: Rgba::from_hex(0xDC2626),
+                is_light: true,
+            },
+            SurfaceStyle::Frost => Self {
+                bg: Rgba::from_hex_alpha(0xF8FAFC, 0.80),
+                card: Rgba::from_hex_alpha(0xFFFFFF, 0.62),
+                card_hover: Rgba::from_hex_alpha(0xFFFFFF, 0.82),
+                border: Rgba::from_hex_alpha(0x0F172A, 0.12),
+                accent: Rgba::from_hex(0x0EA5E9),
+                accent_soft: Rgba::from_hex_alpha(0x0EA5E9, 0.16),
+                text_primary: Rgba::from_hex_alpha(0x0F172A, 0.94),
+                text_secondary: Rgba::from_hex_alpha(0x334155, 0.86),
+                text_muted: Rgba::from_hex_alpha(0x64748B, 0.80),
+                glow: Rgba::from_hex_alpha(0x0EA5E9, 0.18),
+                pill_bg: Rgba::from_hex_alpha(0x0EA5E9, 0.22),
+                pill_fg: Rgba::from_hex(0x0F172A),
+                success: Rgba::from_hex(0x059669),
+                warning: Rgba::from_hex(0xD97706),
+                danger: Rgba::from_hex(0xE11D48),
+                is_light: true,
+            },
         };
 
+        if higher_contrast && p.is_light {
+            p.bg = p.bg.with_alpha((p.bg.a + 0.08).min(0.99));
+            p.text_primary = Rgba::from_hex(0x000000);
+            p.text_secondary = p.text_secondary.with_alpha(0.95);
+            p.text_muted = p.text_muted.with_alpha(0.88);
+            p.border = p.border.with_alpha((p.border.a + 0.10).min(0.40));
+            return p;
+        }
         if higher_contrast {
             p.bg = p.bg.with_alpha((p.bg.a + 0.08).min(0.99));
             p.text_primary = Rgba::WHITE;
@@ -302,6 +362,42 @@ impl SurfacePalette {
 
         p
     }
+}
+
+/// Surface actually used for the Taskbar / Island / Start: the chosen Surface
+/// in Dark mode, a white surface in Light mode (the chosen one if it is
+/// already light), and Windows' app theme decides for System.
+pub fn effective_surface(cfg: &crate::config::AppConfig) -> SurfaceStyle {
+    use crate::config::SettingsTheme;
+    let light = match cfg.bar_theme {
+        SettingsTheme::Dark => false,
+        SettingsTheme::Light => true,
+        SettingsTheme::System => windows_light_theme_cached(),
+    };
+    match (light, cfg.surface.is_light()) {
+        (true, true) | (false, false) => cfg.surface,
+        (true, false) => SurfaceStyle::PureWhite,
+        (false, true) => SurfaceStyle::Glass,
+    }
+}
+
+/// `AppsUseLightTheme`, re-read at most once per second (called every frame).
+fn windows_light_theme_cached() -> bool {
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    static VALUE: AtomicU8 = AtomicU8::new(2);
+    static READ_AT_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let cached = VALUE.load(Ordering::Relaxed);
+    if cached != 2 && now_ms.saturating_sub(READ_AT_MS.load(Ordering::Relaxed)) < 1000 {
+        return cached == 1;
+    }
+    let light = crate::services::quick_tools::is_windows_light_theme();
+    VALUE.store(light as u8, Ordering::Relaxed);
+    READ_AT_MS.store(now_ms, Ordering::Relaxed);
+    light
 }
 
 /// Critically/slightly under-damped spring animator for smooth Dynamic Island geometry & opacity.

@@ -309,6 +309,8 @@ pub enum SurfaceStyle {
     Peach,
     Sakura,
     Candy,
+    PureWhite,
+    Frost,
 }
 
 impl SurfaceStyle {
@@ -322,6 +324,8 @@ impl SurfaceStyle {
         SurfaceStyle::Peach,
         SurfaceStyle::Sakura,
         SurfaceStyle::Candy,
+        SurfaceStyle::PureWhite,
+        SurfaceStyle::Frost,
     ];
 
     pub fn label(self) -> &'static str {
@@ -335,6 +339,8 @@ impl SurfaceStyle {
             SurfaceStyle::Peach => "Peach",
             SurfaceStyle::Sakura => "Sakura",
             SurfaceStyle::Candy => "Candy",
+            SurfaceStyle::PureWhite => "Pure White",
+            SurfaceStyle::Frost => "Frost",
         }
     }
 }
@@ -437,6 +443,13 @@ pub enum SettingsTheme {
     System,
     Dark,
     Light,
+}
+
+impl SurfaceStyle {
+    /// Light (white) surfaces that use dark text.
+    pub fn is_light(self) -> bool {
+        matches!(self, SurfaceStyle::PureWhite | SurfaceStyle::Frost)
+    }
 }
 
 impl SettingsTheme {
@@ -560,6 +573,10 @@ pub struct AppConfig {
     pub run_at_startup: bool,
     pub monitor_mode: MonitorMode,
     pub settings_theme: SettingsTheme,
+    /// Theme of the desktop surfaces (Taskbar, Notch/Island, Start, HUD):
+    /// Dark = chosen Surface, Light = white surface, System = follow Windows.
+    #[serde(default = "default_bar_theme")]
+    pub bar_theme: SettingsTheme,
     pub lyrics_enabled: bool,
     pub show_song_title_closed: bool,
 
@@ -667,6 +684,7 @@ impl Default for AppConfig {
             run_at_startup: true,
             monitor_mode: MonitorMode::PrimaryOnly,
             settings_theme: SettingsTheme::System,
+            bar_theme: SettingsTheme::Dark,
             lyrics_enabled: false,
             show_song_title_closed: true,
 
@@ -975,4 +993,8 @@ mod tests {
         );
         assert_eq!(canonical_app_key("Microsoft.Office.OUTLOOK.EXE.15"), "outlook");
     }
+}
+
+fn default_bar_theme() -> SettingsTheme {
+    SettingsTheme::Dark
 }
