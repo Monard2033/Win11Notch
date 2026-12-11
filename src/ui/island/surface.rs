@@ -606,6 +606,9 @@ fn render_orbit_buttons(
     if anim_t <= 0.01 {
         return;
     }
+    // Orbs follow the Taskbar & Notch theme: dark glass at night, white by day.
+    let orb_pal = SurfacePalette::for_config(&state.config);
+    let light = orb_pal.is_light;
     let btn_d = 47.0 * scale * (0.72 + 0.28 * anim_t);
     let r = btn_d * 0.5;
     let icon_sz = 23.0 * scale * (0.72 + 0.28 * anim_t);
@@ -621,14 +624,15 @@ fn render_orbit_buttons(
             cx,
             cy + 2.0 * scale,
             r + 1.0 * scale,
-            Rgba::new(0.0, 0.0, 0.0, 0.24 * anim_t),
+            Rgba::new(0.0, 0.0, 0.0, (if light { 0.12 } else { 0.24 }) * anim_t),
         );
-        let fill = if active {
-            Rgba::from_hex_alpha(0x1C1C24, (if hov { 0.96 } else { 0.90 }) * anim_t)
-        } else {
-            Rgba::from_hex_alpha(0x0E0E12, (if hov { 0.95 } else { 0.88 }) * anim_t)
+        let fill = match (light, active) {
+            (true, true) => orb_pal.accent_soft.lerp(Rgba::WHITE, 0.55).with_alpha((if hov { 0.99 } else { 0.96 }) * anim_t),
+            (true, false) => Rgba::from_hex_alpha(0xFFFFFF, (if hov { 0.99 } else { 0.94 }) * anim_t),
+            (false, true) => Rgba::from_hex_alpha(0x1C1C24, (if hov { 0.96 } else { 0.90 }) * anim_t),
+            (false, false) => Rgba::from_hex_alpha(0x0E0E12, (if hov { 0.95 } else { 0.88 }) * anim_t),
         };
-        let rim = Rgba::WHITE.with_alpha((if hov || active { 0.32 } else { 0.16 }) * anim_t);
+        let rim = orb_pal.ink((if hov || active { 0.32 } else { 0.16 }) * anim_t);
         canvas.fill_circle(cx, cy, r, fill);
         canvas.stroke_circle(cx, cy, r, rim_w, rim);
         icons::draw_icon(
@@ -637,7 +641,7 @@ fn render_orbit_buttons(
             cx,
             cy,
             icon_sz,
-            Rgba::WHITE.with_alpha((if hov || active { 1.0 } else { 0.88 }) * anim_t),
+            orb_pal.ink((if hov || active { 1.0 } else { 0.88 }) * anim_t),
             stroke_w,
         );
         push_hit(hits, bx, by, btn_d, btn_d, action);
@@ -715,13 +719,14 @@ fn render_orbit_buttons(
             compute_orbit_label_rect(cx, cy, r, tw, side, scale, win_w, bottom_step);
         let tip_r = tip_h * 0.5;
         let highlighted = hov || active;
-        let fill = if highlighted {
-            Rgba::from_hex_alpha(0x1C1C24, 0.96)
-        } else {
-            Rgba::from_hex_alpha(0x0E0E12, 0.90)
+        let fill = match (light, highlighted) {
+            (true, true) => Rgba::from_hex_alpha(0xFFFFFF, 0.99),
+            (true, false) => Rgba::from_hex_alpha(0xFFFFFF, 0.94),
+            (false, true) => Rgba::from_hex_alpha(0x1C1C24, 0.96),
+            (false, false) => Rgba::from_hex_alpha(0x0E0E12, 0.90),
         };
-        let border = Rgba::WHITE.with_alpha(if highlighted { 0.34 } else { 0.16 });
-        let text_col = Rgba::WHITE.with_alpha(if highlighted { 1.0 } else { 0.92 });
+        let border = orb_pal.ink(if highlighted { 0.34 } else { 0.16 });
+        let text_col = orb_pal.ink(if highlighted { 1.0 } else { 0.92 });
 
         canvas.fill_rounded_rect(tip_x, tip_y, tip_w, tip_h, tip_r, tip_r, fill);
         canvas.stroke_rounded_rect(tip_x, tip_y, tip_w, tip_h, tip_r, tip_r, border_w, border);

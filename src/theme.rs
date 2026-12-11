@@ -129,7 +129,97 @@ impl SurfacePalette {
     /// Palette of the desktop surfaces for the current config, honouring the
     /// Taskbar & Notch theme (System / Dark / Light).
     pub fn for_config(cfg: &crate::config::AppConfig) -> Self {
-        Self::from_style(effective_surface(cfg), cfg.higher_contrast_text)
+        Self::from_style_theme(cfg.surface, theme_is_light(cfg), cfg.higher_contrast_text)
+    }
+
+    /// Surface = colour family, `light` = day/night base. Every surface has a
+    /// dark variant (the original design) and a light variant with the same hue.
+    pub fn from_style_theme(style: SurfaceStyle, light: bool, higher_contrast: bool) -> Self {
+        let style = normalized_surface(style);
+        if !light {
+            return Self::from_style(style, higher_contrast);
+        }
+        let mut p = Self::light_variant(style);
+        if higher_contrast {
+            p.bg = p.bg.with_alpha((p.bg.a + 0.08).min(0.99));
+            p.text_primary = Rgba::from_hex(0x000000);
+            p.text_secondary = p.text_secondary.with_alpha(0.95);
+            p.text_muted = p.text_muted.with_alpha(0.88);
+            p.border = p.border.with_alpha((p.border.a + 0.10).min(0.40));
+        }
+        p
+    }
+
+    /// Light (day) variant of a colour family: a pale tinted base with dark,
+    /// hue-matched text and a deeper accent that keeps contrast on white.
+    fn light_variant(style: SurfaceStyle) -> Self {
+        #[allow(clippy::too_many_arguments)]
+        fn tinted(
+            bg: u32,
+            bg_a: f32,
+            card: u32,
+            card_a: f32,
+            hover: u32,
+            accent: u32,
+            text: u32,
+            text2: u32,
+            muted: u32,
+            border: u32,
+            glow: u32,
+        ) -> SurfacePalette {
+            SurfacePalette {
+                bg: Rgba::from_hex_alpha(bg, bg_a),
+                card: Rgba::from_hex_alpha(card, card_a),
+                card_hover: Rgba::from_hex_alpha(hover, (card_a + 0.10).min(1.0)),
+                border: Rgba::from_hex_alpha(border, 0.16),
+                accent: Rgba::from_hex(accent),
+                accent_soft: Rgba::from_hex_alpha(accent, 0.14),
+                text_primary: Rgba::from_hex_alpha(text, 0.95),
+                text_secondary: Rgba::from_hex_alpha(text2, 0.86),
+                text_muted: Rgba::from_hex_alpha(muted, 0.78),
+                glow: Rgba::from_hex_alpha(glow, 0.18),
+                pill_bg: Rgba::from_hex_alpha(accent, 0.16),
+                pill_fg: Rgba::from_hex(text),
+                success: Rgba::from_hex(0x16A34A),
+                warning: Rgba::from_hex(0xD97706),
+                danger: Rgba::from_hex(0xDC2626),
+                is_light: true,
+            }
+        }
+        match style {
+            SurfaceStyle::Glass => tinted(
+                0xF4F7FC, 0.88, 0xFFFFFF, 0.72, 0xE8EEF8, 0x2563EB, 0x0F172A, 0x334155,
+                0x64748B, 0x1E3A8A, 0x60A5FA,
+            ),
+            SurfaceStyle::Graphite => tinted(
+                0xF4F4F5, 0.96, 0xFFFFFF, 0.92, 0xE4E4E7, 0x7C3AED, 0x18181B, 0x3F3F46,
+                0x71717A, 0x18181B, 0xA78BFA,
+            ),
+            SurfaceStyle::Acrylic | SurfaceStyle::Frost => Self::from_style(SurfaceStyle::Frost, false),
+            SurfaceStyle::PureBlack | SurfaceStyle::PureWhite => {
+                Self::from_style(SurfaceStyle::PureWhite, false)
+            }
+            SurfaceStyle::Rose => tinted(
+                0xFFF1F2, 0.95, 0xFFFFFF, 0.84, 0xFFE4E6, 0xE11D48, 0x4C0519, 0x881337,
+                0x9F1239, 0xE11D48, 0xFB7185,
+            ),
+            SurfaceStyle::Lavender => tinted(
+                0xF5F3FF, 0.95, 0xFFFFFF, 0.84, 0xEDE9FE, 0x9333EA, 0x2E1065, 0x5B21B6,
+                0x7C3AED, 0x7C3AED, 0xC084FC,
+            ),
+            SurfaceStyle::Peach => tinted(
+                0xFFF7ED, 0.95, 0xFFFFFF, 0.84, 0xFFEDD5, 0xEA580C, 0x431407, 0x7C2D12,
+                0x9A3412, 0xEA580C, 0xFB923C,
+            ),
+            SurfaceStyle::Sakura => tinted(
+                0xFDF2F8, 0.95, 0xFFFFFF, 0.84, 0xFCE7F3, 0xDB2777, 0x500724, 0x831843,
+                0x9D174D, 0xDB2777, 0xF472B6,
+            ),
+            SurfaceStyle::Candy => tinted(
+                0xFAF5FF, 0.93, 0xFFFFFF, 0.82, 0xF3E8FF, 0xC026D3, 0x2E1065, 0x4C1D95,
+                0x6D28D9, 0x0EA5E9, 0x38BDF8,
+            ),
+        }
     }
 
     /// Neutral overlay "ink": white on dark surfaces, near-black on light ones.
@@ -364,20 +454,24 @@ impl SurfacePalette {
     }
 }
 
-/// Surface actually used for the Taskbar / Island / Start: the chosen Surface
-/// in Dark mode, a white surface in Light mode (the chosen one if it is
-/// already light), and Windows' app theme decides for System.
-pub fn effective_surface(cfg: &crate::config::AppConfig) -> SurfaceStyle {
+/// Day/night base of the desktop surfaces (Taskbar, Notch/Island, Start):
+/// Light/Dark as chosen, or Windows' app theme for System.
+pub fn theme_is_light(cfg: &crate::config::AppConfig) -> bool {
     use crate::config::SettingsTheme;
-    let light = match cfg.bar_theme {
+    match cfg.bar_theme {
         SettingsTheme::Dark => false,
         SettingsTheme::Light => true,
         SettingsTheme::System => windows_light_theme_cached(),
-    };
-    match (light, cfg.surface.is_light()) {
-        (true, true) | (false, false) => cfg.surface,
-        (true, false) => SurfaceStyle::PureWhite,
-        (false, true) => SurfaceStyle::Glass,
+    }
+}
+
+/// `Pure White` / `Frost` were short-lived separate surfaces; they are now the
+/// light variants of `Pure Black` / `Acrylic` (configs saved with them keep working).
+pub fn normalized_surface(style: SurfaceStyle) -> SurfaceStyle {
+    match style {
+        SurfaceStyle::PureWhite => SurfaceStyle::PureBlack,
+        SurfaceStyle::Frost => SurfaceStyle::Acrylic,
+        other => other,
     }
 }
 

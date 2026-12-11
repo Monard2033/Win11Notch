@@ -324,8 +324,6 @@ impl SurfaceStyle {
         SurfaceStyle::Peach,
         SurfaceStyle::Sakura,
         SurfaceStyle::Candy,
-        SurfaceStyle::PureWhite,
-        SurfaceStyle::Frost,
     ];
 
     pub fn label(self) -> &'static str {
@@ -446,9 +444,15 @@ pub enum SettingsTheme {
 }
 
 impl SurfaceStyle {
-    /// Light (white) surfaces that use dark text.
-    pub fn is_light(self) -> bool {
-        matches!(self, SurfaceStyle::PureWhite | SurfaceStyle::Frost)
+    /// Name of the colour family as shown for the active day/night base.
+    pub fn themed_label(self, light: bool) -> &'static str {
+        match (self, light) {
+            (SurfaceStyle::PureBlack | SurfaceStyle::PureWhite, true) => "Pure White",
+            (SurfaceStyle::PureBlack | SurfaceStyle::PureWhite, false) => "Pure Black",
+            (SurfaceStyle::Acrylic | SurfaceStyle::Frost, true) => "Frost",
+            (SurfaceStyle::Acrylic | SurfaceStyle::Frost, false) => "Acrylic",
+            (other, _) => other.label(),
+        }
     }
 }
 
