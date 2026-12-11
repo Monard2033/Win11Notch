@@ -99,16 +99,19 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .collect();
     b.segmented_row("Font", "DirectWrite UI typeface (falls back cleanly if uninstalled)", &fonts);
 
+    // Surface = colour family; its light or dark variant follows the theme below.
+    let light = crate::theme::theme_is_light(cfg);
+    let current = crate::theme::normalized_surface(cfg.surface);
     let surfaces: Vec<_> = SurfaceStyle::ALL
         .iter()
         .map(|&st| {
-            let pal = SurfacePalette::from_style(st, false);
-            (st.label(), cfg.surface == st, Some(pal.accent), Action::SetSurface(st))
+            let pal = SurfacePalette::from_style_theme(st, light, false);
+            (st.themed_label(light), current == st, Some(pal.accent), Action::SetSurface(st))
         })
         .collect();
     b.segmented_row(
         "Surface",
-        "Dark glass, graphite, pure black, pastel tints, or white",
+        "Colour family of the Taskbar, Notch and Start, in its light or dark variant",
         &surfaces,
     );
 
@@ -118,7 +121,7 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .collect();
     b.segmented_row(
         "Taskbar & Notch theme",
-        "Dark uses the Surface above, Light uses a white surface, System follows Windows",
+        "Day or night base for the Surface above; System follows Windows",
         &bar_themes,
     );
 

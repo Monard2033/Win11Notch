@@ -365,7 +365,7 @@ pub(super) fn draw_live_preview_banner(
     c.fill_circle(rect.x + rect.w * 0.52, rect.y + rect.h * 0.95, 70.0 * s, Rgba::from_hex_alpha(0xEC4899, 0.10));
 
     let cfg = &snap.cfg;
-    let p = SurfacePalette::from_style(cfg.surface, cfg.higher_contrast_text);
+    let p = SurfacePalette::for_config(cfg);
     let corner_f = (cfg.corner_percent as f32 / 100.0).clamp(0.0, 1.0);
 
     // Optional live miniature Taskbar preview (especially on Taskbar tab!)
