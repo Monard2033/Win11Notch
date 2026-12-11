@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
@@ -23,20 +24,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     ExtractIconExW, SHAppBarMessage, SHGetFileInfoW, ShellExecuteW, ABE_BOTTOM, ABE_LEFT,
     ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHFILEINFOW,
-    SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DestroyIcon, EnumWindows, FindWindowExW, FindWindowW, GetClassLongPtrW,
-    GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SendNotifyMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, GCLP_HICON,
-    GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, ICON_BIG,
-    ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_GETICON, WM_SETTINGCHANGE,
+    AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, EnumWindows, FindWindowExW,
+    FindWindowW, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SwitchToThisWindow, SystemParametersInfoW, ASFW_ANY, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE,
+    GW_HWNDPREV, GW_OWNER, HICON, HWND_BROADCAST,
+    HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_GETICON, WM_SETTINGCHANGE,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
@@ -133,6 +135,21 @@ fn get_work_area() -> Option<RECT> {
         .ok()?;
     }
     Some(rc)
+}
+
+/// At most one replace-mode `WM_SETTINGCHANGE(SPI_SETWORKAREA)` broadcast per 5s.
+fn work_area_broadcast_allowed() -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return false;
+    };
+    let ok = last
+        .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+        .unwrap_or(true);
+    if ok {
+        *last = Some(std::time::Instant::now());
+    }
+    ok
 }
 
 fn set_work_area(rc: &mut RECT, broadcast: bool) {
@@ -648,6 +665,33 @@ struct ClampContext {
     fit_exact: bool,
 }
 
+fn rect_eq(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+/// Per-window clamp bookkeeping: (work area, frame we saw, last attempt, attempts).
+type ClampHist = HashMap<isize, (RECT, RECT, std::time::Instant, u8)>;
+
+fn clamp_history() -> &'static Mutex<ClampHist> {
+    static HIST: OnceLock<Mutex<ClampHist>> = OnceLock::new();
+    HIST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Max re-tries for a maximized window that keeps (or puts back) its frame
+/// inside the reserved strip, e.g. custom-frame apps like AnyDesk that compute
+/// their own maximized rect from a cached work area.
+const CLAMP_MAX_RETRIES: u8 = 3;
+const CLAMP_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
+const CLAMP_BUDGET_RESET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Re-clamp maximized windows on `monitor` to the live work area. Cheap enough
+/// for a ~500ms watchdog: windows already in place are skipped before any call.
+pub fn clamp_maximized_to_current_work(monitor: &MonitorRect, fit_exact: bool) {
+    if let Some(work) = get_work_area() {
+        clamp_maximized_windows_to_work(work, monitor, fit_exact);
+    }
+}
+
 fn clamp_maximized_windows_to_work(work: RECT, monitor: &MonitorRect, fit_exact: bool) {
     unsafe extern "system" fn clamp_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &*(lparam.0 as *const ClampContext);
@@ -713,6 +757,34 @@ fn clamp_maximized_windows_to_work(work: RECT, monitor: &MonitorRect, fit_exact:
             return BOOL(1);
         }
 
+        // Never repeatedly call SetWindowPos on a maximized window (such as Brave / Chromium /
+        // Electron) that snaps its own custom frame bounds back by a few pixels — doing so every
+        // 400ms immediately dismisses autofill dropdowns and context menus!
+        // Exception: a window that really intrudes into the reserved strip (more than a
+        // rounding pixel) gets a few spaced-out retries instead of being exempted forever.
+        let key = hwnd.0 as isize;
+        let now = std::time::Instant::now();
+        if let Ok(mut hist) = clamp_history().lock() {
+            let mut attempts = 0u8;
+            if let Some(&(prev_work, prev_frame, at, n)) = hist.get(&key) {
+                if rect_eq(prev_work, w) && rect_eq(prev_frame, frame) {
+                    let real_intrusion = frame.top < w.top - 2
+                        || frame.left < w.left - 2
+                        || frame.bottom > w.bottom + 2
+                        || frame.right > w.right + 2;
+                    let budget_left = n < CLAMP_MAX_RETRIES || at.elapsed() >= CLAMP_BUDGET_RESET;
+                    if !(real_intrusion && budget_left && at.elapsed() >= CLAMP_RETRY_AFTER) {
+                        return BOOL(1);
+                    }
+                    attempts = if at.elapsed() >= CLAMP_BUDGET_RESET { 0 } else { n };
+                }
+            }
+            if hist.len() > 128 {
+                hist.clear();
+            }
+            hist.insert(key, (w, frame, now, attempts.saturating_add(1)));
+        }
+
         let dl = frame.left - win.left;
         let dt = frame.top - win.top;
         let dr = win.right - frame.right;
@@ -729,7 +801,7 @@ fn clamp_maximized_windows_to_work(work: RECT, monitor: &MonitorRect, fit_exact:
             target_top,
             target_w,
             target_h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
         BOOL(1)
     }
@@ -818,7 +890,12 @@ pub fn enforce_work_area_and_clamp_maximized(
     }
 
     if changed {
-        set_work_area(&mut rc_work, !windows_tray_hidden);
+        // Apps that cache the work area (custom-frame apps like AnyDesk) only
+        // re-read it on WM_SETTINGCHANGE. In replace mode we used to skip the
+        // broadcast entirely, so they kept Explorer's stale 48px strip.
+        // Rate-limited so an Explorer rewrite can never turn into a broadcast storm.
+        let broadcast = !windows_tray_hidden || work_area_broadcast_allowed();
+        set_work_area(&mut rc_work, broadcast);
     }
 
     if edge == TaskbarPosition::Detached {
@@ -940,16 +1017,15 @@ impl AppBarGuard {
             // Hidden Shell_TrayWnd keeps its AppBar entry inside explorer.exe; if Explorer
             // pushed our Top/Bottom/Left/Right strip inward, do NOT commit ABM_SETPOS on top
             // of that dead zone — manage SPI_SETWORKAREA directly instead.
-            let displaced_by_hidden_tray = replace_windows_taskbar
-                && match edge {
-                    TaskbarPosition::Top => abd.rc.top > monitor.top + 4,
-                    TaskbarPosition::Bottom => abd.rc.bottom < monitor.bottom - 4,
-                    TaskbarPosition::Left => abd.rc.left > monitor.left + 4,
-                    TaskbarPosition::Right => abd.rc.right < monitor.right - 4,
-                    TaskbarPosition::Detached => false,
-                };
+            let displaced_inward = match edge {
+                TaskbarPosition::Top => abd.rc.top > monitor.top + 4,
+                TaskbarPosition::Bottom => abd.rc.bottom < monitor.bottom - 4,
+                TaskbarPosition::Left => abd.rc.left > monitor.left + 4,
+                TaskbarPosition::Right => abd.rc.right < monitor.right - 4,
+                TaskbarPosition::Detached => false,
+            };
 
-            if displaced_by_hidden_tray {
+            if replace_windows_taskbar && displaced_inward {
                 self.remove();
                 self.direct_workarea = true;
                 return Some(RECT {
@@ -958,6 +1034,40 @@ impl AppBarGuard {
                     right: monitor.right,
                     bottom: monitor.bottom,
                 });
+            }
+
+            // In "Both" mode when the native Windows taskbar is ALSO docked on this exact
+            // same edge (e.g. native Top taskbar + Win11Notch Top bar), ABM_QUERYPOS pushes
+            // our rect inward past the native taskbar. Reserve ONLY the extra thickness beyond
+            // what the native taskbar already claims — never double-stack another 50px strip!
+            if !replace_windows_taskbar && displaced_inward {
+                let extra = match edge {
+                    TaskbarPosition::Top => (monitor.top + thickness) - abd.rc.top,
+                    TaskbarPosition::Bottom => abd.rc.bottom - (monitor.bottom - thickness),
+                    TaskbarPosition::Left => (monitor.left + thickness) - abd.rc.left,
+                    TaskbarPosition::Right => abd.rc.right - (monitor.right - thickness),
+                    TaskbarPosition::Detached => 0,
+                };
+                if extra <= 2 {
+                    self.remove();
+                    self.direct_workarea = true;
+                    return Some(RECT {
+                        left: monitor.left,
+                        top: monitor.top,
+                        right: monitor.right,
+                        bottom: monitor.bottom,
+                    });
+                }
+                self.direct_workarea = false;
+                match u_edge {
+                    ABE_TOP => abd.rc.bottom = abd.rc.top + extra,
+                    ABE_BOTTOM => abd.rc.top = abd.rc.bottom - extra,
+                    ABE_LEFT => abd.rc.right = abd.rc.left + extra,
+                    ABE_RIGHT => abd.rc.left = abd.rc.right - extra,
+                    _ => {}
+                }
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+                return Some(abd.rc);
             }
 
             self.direct_workarea = false;
@@ -1241,8 +1351,9 @@ pub fn enumerate_background_apps() -> Vec<BackgroundApp> {
     apps
 }
 
-/// Pick the most useful top-level window of `pid` so a background-app click can
-/// restore it to the foreground.
+/// Pick the most useful real top-level application window of `pid` so a
+/// background-app click can restore it to the foreground, ignoring tiny/hidden
+/// tray message-sink and tool windows.
 pub fn find_app_window(pid: u32) -> Option<isize> {
     struct FindCtx {
         pid: u32,
@@ -1262,16 +1373,31 @@ pub fn find_app_window(pid: u32) -> Option<isize> {
             || class == "ime"
             || class.contains("gdi+ hook")
             || class.contains(".net-broadcasteventwindow")
+            || class.contains("tray")
+            || class.contains("notif")
+            || class.contains("hidden")
         {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL(1);
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 100 || height <= 80 {
             return BOOL(1);
         }
         let visible = IsWindowVisible(hwnd).as_bool();
         let title_len = GetWindowTextLengthW(hwnd);
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let is_tool = (ex & WS_EX_TOOLWINDOW.0) != 0;
-        let score = (if visible { 4 } else { 0 })
-            + (if title_len > 0 { 3 } else { 0 })
-            + (if !is_tool { 1 } else { 0 });
+        let mut score = if visible { 100 } else { 50 };
+        if title_len > 0 {
+            score += 10;
+        }
         if score > ctx.best_score {
             ctx.best_score = score;
             ctx.best = hwnd.0 as isize;
@@ -1805,6 +1931,208 @@ fn downsample_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> V
     dst
 }
 
+/// Unhiding, restoring, and attaching thread input so `WS_EX_NOACTIVATE` / `MA_NOACTIVATE`
+/// on the Notch bar never blocks bringing `hwnd` to the foreground.
+pub fn focus_hwnd_force(hwnd: HWND) {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let fg = GetForegroundWindow();
+        let fg_thread = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_thread = GetCurrentThreadId();
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        let attached_fg = fg_thread != 0
+            && fg_thread != cur_thread
+            && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+        let attached_target = target_thread != 0
+            && target_thread != cur_thread
+            && target_thread != fg_thread
+            && AttachThreadInput(cur_thread, target_thread, true).as_bool();
+        SwitchToThisWindow(hwnd, true);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached_target {
+            let _ = AttachThreadInput(cur_thread, target_thread, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
+        }
+        if !IsZoomed(hwnd).as_bool() {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let mon = primary_monitor();
+                let is_fullscreen = rect.left <= mon.left
+                    && rect.top <= mon.top
+                    && rect.right >= mon.right
+                    && rect.bottom >= mon.bottom;
+                // Keep restored windows' title bars out of the reserved strip.
+                // Uses the live work area (DPI-aware) instead of a fixed 46px.
+                let cx = (rect.left + rect.right) / 2;
+                let on_primary = cx >= mon.left && cx < mon.right;
+                let top_limit = get_work_area()
+                    .map(|w| w.top)
+                    .filter(|t| *t > mon.top && *t < mon.top + (mon.bottom - mon.top) / 4)
+                    .unwrap_or(mon.top);
+                if !is_fullscreen && on_primary && rect.top < top_limit {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        rect.left,
+                        top_limit,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Activate a background app's real application window (unhiding, restoring, and
+/// attaching thread input so `MA_NOACTIVATE` on the Notch bar never blocks
+/// activation), or launch `exe_path` for tray-only single-instance apps.
+pub fn activate_background_app(pid: u32, exe_path: &str) {
+    if let Some(h) = find_app_window(pid) {
+        let hwnd = HWND(h as *mut c_void);
+        if unsafe { IsWindow(hwnd).as_bool() } {
+            focus_hwnd_force(hwnd);
+            return;
+        }
+    }
+    if !exe_path.trim().is_empty() {
+        launch_exe(exe_path);
+    }
+}
+
+/// Open Windows Explorer highlighting the executable for a background app.
+pub fn open_file_location(exe_path: &str) {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let args = super::to_wide(&format!("/select,\"{trimmed}\""));
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Terminate a specific background app process by `pid` (never terminating ourselves).
+pub fn quit_background_app(pid: u32) -> bool {
+    unsafe {
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+            return false;
+        };
+        let ok = TerminateProcess(handle, 0).is_ok();
+        let _ = CloseHandle(handle);
+        ok
+    }
+}
+
+/// Return `Some(tray_hwnd)` if a visible native Windows taskbar (`Shell_TrayWnd` or
+/// `Shell_SecondaryTrayWnd`) is currently stacked above `taskbar_hwnd` in Z-order AND
+/// actually overlaps `taskbar_hwnd`'s screen rectangle (same monitor).
+pub fn is_occluded_by_native_tray(taskbar_hwnd: HWND) -> Option<HWND> {
+    if taskbar_hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut my_rc = RECT::default();
+        if GetWindowRect(taskbar_hwnd, &mut my_rc).is_err() {
+            return None;
+        }
+        let mut cur = GetWindow(taskbar_hwnd, GW_HWNDPREV).unwrap_or_default();
+        let mut guard = 0usize;
+        while !cur.0.is_null() && guard < 48 {
+            guard += 1;
+            if IsWindowVisible(cur).as_bool() {
+                let cls = window_class(cur);
+                if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+                    let mut tray_rc = RECT::default();
+                    if GetWindowRect(cur, &mut tray_rc).is_ok()
+                        && tray_rc.left < my_rc.right
+                        && tray_rc.right > my_rc.left
+                        && tray_rc.top < my_rc.bottom
+                        && tray_rc.bottom > my_rc.top
+                    {
+                        return Some(cur);
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+        }
+    }
+    None
+}
+
+/// Raise `taskbar_hwnd` above the native Windows taskbar (`Shell_TrayWnd` /
+/// `Shell_SecondaryTrayWnd`), and when docked at the top, keep every visible
+/// `NotchMonard_IslandWindow` strictly above the Top Bar across all monitors.
+pub fn raise_taskbar_above_native_tray(taskbar_hwnd: HWND, keep_islands_above: bool) {
+    if taskbar_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            taskbar_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if keep_islands_above {
+            let mut island = HWND::default();
+            for _ in 0..8 {
+                island = FindWindowExW(
+                    HWND::default(),
+                    island,
+                    w!("NotchMonard_IslandWindow"),
+                    PCWSTR::null(),
+                )
+                .unwrap_or_default();
+                if island.0.is_null() {
+                    break;
+                }
+                if IsWindowVisible(island).as_bool() {
+                    let _ = SetWindowPos(
+                        island,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Focus a window (restoring if minimized), or minimize it if it is already the active foreground window.
 pub fn focus_or_toggle_window(hwnd: isize) {
     if hwnd == 0 {
@@ -1867,6 +2195,198 @@ pub fn open_windows_start_menu() {
 /// Open Windows 11 Notification Center / Calendar (`Win+N`) via `SendInput`.
 pub fn open_windows_action_center() {
     send_key_chord(&[VK_LWIN, VK_N]);
+}
+
+/// Window classes of Windows shell light-dismiss flyouts (Quick Settings /
+/// Wi-Fi list, Notification Center + calendar, Start, input switcher, tray overflow).
+const SHELL_FLYOUT_CLASSES: &[&str] = &[
+    "ControlCenterWindow",
+    "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow",
+    "Shell_InputSwitchTopLevelWindow",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+];
+
+fn class_name_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Current foreground window handle (as `isize`, 0 if none).
+pub fn foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// True when the foreground window is a shell flyout.
+pub fn foreground_is_shell_flyout() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let cls = class_name_of(fg);
+    SHELL_FLYOUT_CLASSES.iter().any(|c| *c == cls)
+}
+
+/// Close an open shell flyout by giving activation back to the window that
+/// was active before it opened (or the desktop). Flyouts light-dismiss on
+/// deactivation; Escape would only navigate back inside Quick Settings.
+/// Our bar is WS_EX_NOACTIVATE, so clicks on it never deactivate the flyout.
+pub fn dismiss_shell_flyout(restore_to: isize) {
+    if !foreground_is_shell_flyout() {
+        return;
+    }
+    let mut target = HWND(restore_to as *mut c_void);
+    let usable = !target.0.is_null()
+        && unsafe { IsWindow(target).as_bool() && IsWindowVisible(target).as_bool() }
+        && !SHELL_FLYOUT_CLASSES.iter().any(|c| *c == class_name_of(target));
+    if !usable {
+        target = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow() };
+    }
+    if !target.0.is_null() {
+        focus_hwnd_force(target);
+    }
+}
+
+/// Shell icon (32px) for any path the shell understands: `.exe`, `.lnk`,
+/// documents and folders. Used for Start menu tiles and recent files.
+pub fn extract_path_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("shell:") {
+        return extract_shell_item_icon_rgba(trimmed);
+    }
+    let wide = to_wide(trimmed);
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info as *mut SHFILEINFOW),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ok == 0 || info.hIcon.0.is_null() {
+            return None;
+        }
+        let rgba = hicon_to_rgba32(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        rgba
+    }
+}
+
+/// Icon of a shell namespace item such as `shell:AppsFolder\<AUMID>`
+/// (Store / packaged apps have no file path, so resolve a PIDL first).
+fn extract_shell_item_icon_rgba(parsing_name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{SHParseDisplayName, SHGFI_PIDL};
+    let wide = to_wide(parsing_name);
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_err()
+            || pidl.is_null()
+        {
+            return None;
+        }
+        let mut info = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(pidl as *const u16),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info as *mut SHFILEINFOW),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const c_void));
+        if ok == 0 || info.hIcon.0.is_null() {
+            return None;
+        }
+        let rgba = hicon_to_rgba32(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        rgba
+    }
+}
+
+/// Every app in the shell's "All apps" view (`shell:AppsFolder`), as
+/// `(display name, launchable path)`. Unlike the Start Menu `.lnk` scan this
+/// includes Microsoft Store / packaged apps (Calculator, Photos, WhatsApp...).
+/// Must run on a thread with COM initialized.
+pub fn enumerate_apps_folder() -> Vec<(String, String)> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem,
+        KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(folder) =
+            SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, HANDLE::default())
+        else {
+            return out;
+        };
+        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None::<&IBindCtx>, &BHID_EnumItems) else {
+            return out;
+        };
+        for _ in 0..4000 {
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else {
+                break;
+            };
+            let take = |sigdn| -> Option<String> {
+                let p = item.GetDisplayName(sigdn).ok()?;
+                let text = p.to_string().ok();
+                CoTaskMemFree(Some(p.0 as *const c_void));
+                text
+            };
+            if let (Some(name), Some(parsing)) = (take(SIGDN_NORMALDISPLAY), take(SIGDN_PARENTRELATIVEPARSING)) {
+                out.push((name, format!("shell:AppsFolder\\{parsing}")));
+            }
+        }
+    }
+    out
+}
+
+/// Generic shell icon for a file *type* (by name/extension only, no disk access
+/// and no shortcut-arrow overlay), e.g. `report.docx` -> Word document icon.
+pub fn extract_file_type_icon_rgba(file_name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let wide = to_wide(file_name.trim());
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info as *mut SHFILEINFOW),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if ok == 0 || info.hIcon.0.is_null() {
+            return None;
+        }
+        let rgba = hicon_to_rgba32(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        rgba
+    }
+}
+/// Open a shell URI / protocol (e.g. `ms-availablenetworks:`, `ms-settings:...`).
+pub fn open_shell_uri(uri: &str) {
+    let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// Open the native Windows 11 Settings app (`ms-settings:` protocol).

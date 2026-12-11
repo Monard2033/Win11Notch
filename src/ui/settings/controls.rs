@@ -1448,7 +1448,8 @@ impl<'a, 'b> UiBuilder<'a, 'b> {
             .c
             .measure_text(title, self.font, 14.5 * s, true, inner_max, 24.0 * s);
         let content_w = title_tw.max(body_tw);
-        let banner_w = (content_w + 32.0 * s).clamp(320.0 * s, max_w);
+        let min_banner_w = (320.0 * s).min(max_w);
+        let banner_w = (content_w + 32.0 * s).clamp(min_banner_w, max_w);
         let body_w = (banner_w - 32.0 * s).max(80.0);
         let body_h = if banner_w < max_w - 1.0 {
             self.c

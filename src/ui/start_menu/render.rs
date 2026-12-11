@@ -5,16 +5,30 @@ use crate::win32::d2d::{Canvas, TextAlign};
 use crate::win32::dpi;
 
 use super::indexer::{icon_for_app_name, monogram_for, resolution_scale};
+use super::recent::{relative_age, RecentItem};
 use super::{
-    quick_action_spec, HitAction, HitRegion, QuickActionId, RectF, RenderConfigSig, SearchEntry,
-    StartMenuInner, FEATURED_QUICK_ACTIONS,
+    stats_signature, HitAction, HitRegion, QuickActionId, RectF, RenderConfigSig, SearchEntry, SearchTarget,
+    StartMenuInner,
 };
+
+type Rgba32 = Option<(u32, u32, Vec<u8>)>;
 
 #[derive(Debug, Clone)]
 struct HomeTile {
     name: String,
     icon: Option<IconId>,
+    /// Path the shell icon is extracted from (empty for built-in tiles).
+    icon_path: String,
     action: HitAction,
+}
+
+/// Values shown in the system glance strip.
+#[derive(Debug, Clone, Copy)]
+struct Glance {
+    cpu: f32,
+    ram: f32,
+    disk: f32,
+    uptime_secs: u64,
 }
 
 fn build_home_tiles(pinned: &[PinnedApp]) -> Vec<HomeTile> {
@@ -24,6 +38,7 @@ fn build_home_tiles(pinned: &[PinnedApp]) -> Vec<HomeTile> {
         .map(|app| HomeTile {
             name: app.name.clone(),
             icon: icon_for_app_name(&app.name, &app.exe_path),
+            icon_path: app.exe_path.clone(),
             action: HitAction::LaunchPath(app.exe_path.clone()),
         })
         .collect();
@@ -36,6 +51,7 @@ fn build_home_tiles(pinned: &[PinnedApp]) -> Vec<HomeTile> {
         tiles.push(HomeTile {
             name: "Task Mgr".to_string(),
             icon: Some(IconId::Cpu),
+            icon_path: String::new(),
             action: HitAction::QuickAction(QuickActionId::TaskManager),
         });
     }
@@ -44,8 +60,20 @@ fn build_home_tiles(pinned: &[PinnedApp]) -> Vec<HomeTile> {
 
 impl StartMenuInner {
     pub(super) fn redraw(&mut self) -> bool {
-        let (cfg, keep_awake) = match self.state.lock() {
-            Ok(s) => (s.config.clone(), s.keep_awake_active),
+        let (cfg, keep_awake, glance, stats_sig) = match self.state.lock() {
+            Ok(s) => (
+                s.config.clone(),
+                s.keep_awake_active,
+                Glance {
+                    cpu: s.stats.cpu_percent,
+                    ram: s.stats.ram_percent,
+                    disk: s.stats.disk_percent,
+                    uptime_secs: unsafe {
+                        windows::Win32::System::SystemInformation::GetTickCount64()
+                    } / 1000,
+                },
+                stats_signature(&s.stats),
+            ),
             Err(_) => return false,
         };
 
@@ -55,6 +83,7 @@ impl StartMenuInner {
             higher_contrast: cfg.higher_contrast_text,
             keep_awake,
             pinned_len: cfg.taskbar_pinned_apps.len(),
+            stats_sig,
         });
 
         let mon = dpi::monitor_from_point(self.win_x + (self.win_w as i32 / 2), self.win_y);
@@ -81,6 +110,36 @@ impl StartMenuInner {
         } else {
             Vec::new()
         };
+
+        // Home data + shell icons are resolved before drawing (cached per path).
+        let tiles = build_home_tiles(&cfg.taskbar_pinned_apps);
+        let tile_icons: Vec<Rgba32> = tiles
+            .iter()
+            .map(|t| {
+                if t.icon_path.is_empty() {
+                    None
+                } else {
+                    self.cached_icon(&t.icon_path)
+                }
+            })
+            .collect();
+        // Real app icons for the visible search rows (apps, pinned, Store apps).
+        let result_icons: Vec<Rgba32> = results_snapshot
+            .iter()
+            .enumerate()
+            .map(|(i, e)| match &e.target {
+                SearchTarget::LaunchPath { path } if i < scroll_offset + 16 => self.cached_icon(path),
+                _ => None,
+            })
+            .collect();
+        let recent = self.recent_items.clone();
+        let recent_icons: Vec<Rgba32> = if is_search {
+            Vec::new()
+        } else {
+            recent.iter().map(|r| self.cached_type_icon(&r.name)).collect()
+        };
+        let power_armed = self.power_armed.map(|(id, _)| id);
+        let _ = keep_awake;
 
         let mut regions = Vec::with_capacity(32);
         let mut computed_vis_rows = self.visible_search_rows;
@@ -146,11 +205,15 @@ impl StartMenuInner {
                     s,
                     &palette,
                     font,
-                    &cfg.taskbar_pinned_apps,
+                    &tiles,
+                    &tile_icons,
                     hover_pos,
                     &mut regions,
                 );
-                draw_quick_actions(
+                let next_y = draw_glance_strip(
+                    c, inset_x, next_y, inner_w, s, &palette, font, glance, hover_pos, &mut regions,
+                );
+                draw_recent_files(
                     c,
                     inset_x,
                     next_y,
@@ -159,7 +222,8 @@ impl StartMenuInner {
                     s,
                     &palette,
                     font,
-                    keep_awake,
+                    &recent,
+                    &recent_icons,
                     hover_pos,
                     &mut regions,
                 );
@@ -174,6 +238,7 @@ impl StartMenuInner {
                     &palette,
                     font,
                     &results_snapshot,
+                    &result_icons,
                     selected_idx,
                     scroll_offset,
                     hover_pos,
@@ -191,6 +256,7 @@ impl StartMenuInner {
                 s,
                 &palette,
                 font,
+                power_armed,
                 hover_pos,
                 &mut regions,
             );
@@ -272,7 +338,7 @@ fn draw_search_bar(
             );
         }
         c.draw_text(
-            "Search apps & commands...",
+            "Search apps, settings · =12*7 · ?web",
             text_x + 4.0 * s,
             top_y,
             text_w - 4.0 * s,
@@ -358,14 +424,15 @@ fn draw_pinned_grid(
     s: f32,
     palette: &SurfacePalette,
     font: &str,
-    pinned_apps: &[PinnedApp],
+    tiles: &[HomeTile],
+    tile_icons: &[Rgba32],
     hover_pos: Option<(f32, f32)>,
     regions: &mut Vec<HitRegion>,
 ) -> f32 {
     let mut cur_y = body_top;
 
     c.draw_text(
-        "PINNED & QUICK APPS",
+        "PINNED",
         inset_x + 2.0 * s,
         cur_y,
         inner_w,
@@ -378,7 +445,6 @@ fn draw_pinned_grid(
     );
     cur_y += 18.0 * s;
 
-    let tiles = build_home_tiles(pinned_apps);
     let cols = 4usize;
     let tile_gap = 8.0 * s;
     let tile_w = (inner_w - tile_gap * (cols as f32 - 1.0)) / cols as f32;
@@ -424,16 +490,20 @@ fn draw_pinned_grid(
         } else {
             palette.text_primary.with_alpha(0.08)
         };
-        c.fill_rounded_rect(
-            badge_x, badge_y, badge_sz, badge_sz, badge_r, badge_r, badge_bg,
-        );
-
         let icon_col = if hovered {
             palette.text_primary
         } else {
             palette.text_secondary
         };
-        if let Some(icon_id) = tile.icon {
+        if let Some((iw, ih, rgba)) = tile_icons.get(i).and_then(|o| o.as_ref()) {
+            // Real application icon (shell), slightly larger than the glyph badge.
+            let isz = badge_sz * 1.08;
+            let ix = rect.x + (rect.w - isz) * 0.5;
+            c.draw_rgba_bitmap(rgba, *iw, *ih, ix, badge_y - (isz - badge_sz) * 0.5, isz, isz, 0.0);
+        } else if let Some(icon_id) = tile.icon {
+            c.fill_rounded_rect(
+                badge_x, badge_y, badge_sz, badge_sz, badge_r, badge_r, badge_bg,
+            );
             draw_icon(
                 c,
                 icon_id,
@@ -444,6 +514,9 @@ fn draw_pinned_grid(
                 1.4,
             );
         } else {
+            c.fill_rounded_rect(
+                badge_x, badge_y, badge_sz, badge_sz, badge_r, badge_r, badge_bg,
+            );
             let mono = monogram_for(&tile.name);
             c.draw_text(
                 &mono,
@@ -490,8 +563,112 @@ fn draw_pinned_grid(
         + 12.0 * s
 }
 
+fn gauge_color(palette: &SurfacePalette, pct: f32) -> Rgba {
+    if pct >= 90.0 {
+        palette.danger
+    } else if pct >= 75.0 {
+        palette.warning
+    } else {
+        palette.accent
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// One-row system glance: CPU / RAM / Disk gauges + uptime. Click opens Task Manager.
 #[allow(clippy::too_many_arguments)]
-fn draw_quick_actions(
+fn draw_glance_strip(
+    c: &Canvas<'_>,
+    inset_x: f32,
+    start_y: f32,
+    inner_w: f32,
+    s: f32,
+    palette: &SurfacePalette,
+    font: &str,
+    g: Glance,
+    hover_pos: Option<(f32, f32)>,
+    regions: &mut Vec<HitRegion>,
+) -> f32 {
+    let h = 34.0 * s;
+    let strip = RectF::new(inset_x, start_y, inner_w, h);
+    let hovered = hover_pos.map(|(x, y)| strip.contains(x, y)).unwrap_or(false);
+    let r = 10.0 * s;
+    c.fill_rounded_rect(
+        strip.x,
+        strip.y,
+        strip.w,
+        strip.h,
+        r,
+        r,
+        if hovered { palette.card_hover } else { palette.card },
+    );
+
+    let cells: [(&str, String, Option<f32>); 4] = [
+        ("CPU", format!("{:.0}%", g.cpu), Some(g.cpu)),
+        ("RAM", format!("{:.0}%", g.ram), Some(g.ram)),
+        ("Disk C:", format!("{:.0}%", g.disk), Some(g.disk)),
+        ("Uptime", format_uptime(g.uptime_secs), None),
+    ];
+    let cell_w = strip.w / cells.len() as f32;
+    for (i, (label, value, pct)) in cells.iter().enumerate() {
+        let cx = strip.x + i as f32 * cell_w;
+        if i > 0 {
+            c.fill_rect(cx, strip.y + 8.0 * s, 1.0, strip.h - 16.0 * s, palette.border);
+        }
+        c.draw_text(
+            label,
+            cx + 10.0 * s,
+            strip.y + 3.0 * s,
+            cell_w - 14.0 * s,
+            13.0 * s,
+            font,
+            9.0 * s,
+            false,
+            palette.text_muted,
+            TextAlign::Left,
+        );
+        c.draw_text(
+            value,
+            cx + 10.0 * s,
+            strip.y + 14.0 * s,
+            cell_w - 14.0 * s,
+            14.0 * s,
+            font,
+            11.5 * s,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        if let Some(p) = pct {
+            let bw = (cell_w - 20.0 * s).max(10.0);
+            let by = strip.y + strip.h - 5.5 * s;
+            let bh = 2.4 * s;
+            c.fill_rounded_rect(cx + 10.0 * s, by, bw, bh, bh * 0.5, bh * 0.5, palette.text_primary.with_alpha(0.10));
+            let fw = bw * (p / 100.0).clamp(0.0, 1.0);
+            c.fill_rounded_rect(cx + 10.0 * s, by, fw, bh, bh * 0.5, bh * 0.5, gauge_color(palette, *p));
+        }
+    }
+    regions.push(HitRegion {
+        rect: strip,
+        action: HitAction::QuickAction(QuickActionId::TaskManager),
+    });
+    start_y + h + 12.0 * s
+}
+
+/// Recently used files from the shell Recent folder (newest first).
+#[allow(clippy::too_many_arguments)]
+fn draw_recent_files(
     c: &Canvas<'_>,
     inset_x: f32,
     start_y: f32,
@@ -500,14 +677,14 @@ fn draw_quick_actions(
     s: f32,
     palette: &SurfacePalette,
     font: &str,
-    keep_awake: bool,
+    items: &[RecentItem],
+    icons: &[Rgba32],
     hover_pos: Option<(f32, f32)>,
     regions: &mut Vec<HitRegion>,
 ) {
     let mut cur_y = start_y;
-
     c.draw_text(
-        "QUICK ACTIONS",
+        "RECENT FILES",
         inset_x + 2.0 * s,
         cur_y,
         inner_w,
@@ -518,154 +695,106 @@ fn draw_quick_actions(
         palette.text_muted,
         TextAlign::Left,
     );
+    // "Show all" opens the shell Recent folder in Explorer.
+    let all_w = 64.0 * s;
+    let all = RectF::new(inset_x + inner_w - all_w, cur_y - 2.0 * s, all_w, 18.0 * s);
+    let all_hov = hover_pos.map(|(x, y)| all.contains(x, y)).unwrap_or(false);
+    c.draw_text(
+        "Show all",
+        all.x,
+        all.y,
+        all.w - 12.0 * s,
+        all.h,
+        font,
+        10.0 * s,
+        all_hov,
+        if all_hov { palette.text_primary } else { palette.text_muted },
+        TextAlign::Right,
+    );
+    draw_icon(
+        c,
+        IconId::ChevronRight,
+        all.x + all.w - 5.0 * s,
+        all.y + all.h * 0.5,
+        9.0 * s,
+        if all_hov { palette.text_primary } else { palette.text_muted },
+        1.3,
+    );
+    regions.push(HitRegion {
+        rect: all,
+        action: HitAction::LaunchPath("shell:recent".to_string()),
+    });
     cur_y += 18.0 * s;
 
-    let avail_qa_h = (body_bottom - cur_y).max(120.0 * s);
-    let qa_count = FEATURED_QUICK_ACTIONS.len();
-    let qa_row_h = (avail_qa_h / qa_count as f32).clamp(24.0 * s, 32.0 * s);
-    let divider_col = palette.border.with_alpha((palette.border.a * 0.55).max(0.05));
-
-    for (idx, &qa_id) in FEATURED_QUICK_ACTIONS.iter().enumerate() {
-        let Some(spec) = quick_action_spec(qa_id) else {
-            continue;
-        };
-        let ry = cur_y + idx as f32 * qa_row_h;
-        let rect = RectF::new(inset_x, ry, inner_w, qa_row_h);
-        let hovered = hover_pos
-            .map(|(x, y)| rect.contains(x, y))
-            .unwrap_or(false);
-        let next_hovered = if idx + 1 < qa_count {
-            let next_rect = RectF::new(inset_x, ry + qa_row_h, inner_w, qa_row_h);
-            hover_pos
-                .map(|(x, y)| next_rect.contains(x, y))
-                .unwrap_or(false)
-        } else {
-            false
-        };
-
-        if hovered {
-            c.fill_rounded_rect(
-                rect.x,
-                rect.y + 1.0,
-                rect.w,
-                rect.h - 2.0,
-                8.0 * s,
-                8.0 * s,
-                palette.card_hover,
-            );
-        }
-
-        let row_cy = rect.y + rect.h * 0.5;
-        let is_awake_on = qa_id == QuickActionId::KeepAwake && keep_awake;
-        let icon_col = if is_awake_on {
-            palette.accent
-        } else if hovered {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        };
-        draw_icon(
-            c,
-            spec.icon,
-            rect.x + 15.0 * s,
-            row_cy,
-            14.0 * s,
-            icon_col,
-            1.4,
-        );
-
-        let label = if qa_id == QuickActionId::ToggleDarkMode {
-            "Dark Mode"
-        } else {
-            spec.title
-        };
+    if items.is_empty() {
         c.draw_text(
-            label,
-            rect.x + 34.0 * s,
+            "Files you open will show up here",
+            inset_x,
+            cur_y,
+            inner_w,
+            (body_bottom - cur_y).clamp(20.0 * s, 60.0 * s),
+            font,
+            11.0 * s,
+            false,
+            palette.text_muted,
+            TextAlign::Center,
+        );
+        return;
+    }
+
+    let row_h = 31.0 * s;
+    let max_rows = ((body_bottom - cur_y) / row_h).floor().max(0.0) as usize;
+    let now = std::time::SystemTime::now();
+    for (i, item) in items.iter().take(max_rows).enumerate() {
+        let rect = RectF::new(inset_x, cur_y + i as f32 * row_h, inner_w, row_h);
+        let hovered = hover_pos.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+        if hovered {
+            c.fill_rounded_rect(rect.x, rect.y + 1.0, rect.w, rect.h - 2.0, 8.0 * s, 8.0 * s, palette.card_hover);
+        }
+        let icon_sz = 18.0 * s;
+        let ix = rect.x + 8.0 * s;
+        let iy = rect.y + (rect.h - icon_sz) * 0.5;
+        match icons.get(i).and_then(|o| o.as_ref()) {
+            Some((iw, ih, rgba)) => c.draw_rgba_bitmap(rgba, *iw, *ih, ix, iy, icon_sz, icon_sz, 0.0),
+            None => draw_icon(
+                c,
+                IconId::Note,
+                ix + icon_sz * 0.5,
+                iy + icon_sz * 0.5,
+                icon_sz * 0.8,
+                palette.text_secondary,
+                1.4,
+            ),
+        }
+        let age = relative_age(item.modified, now);
+        let age_w = 66.0 * s;
+        c.draw_text(
+            &item.name,
+            ix + icon_sz + 9.0 * s,
             rect.y,
-            rect.w - 110.0 * s,
+            rect.w - icon_sz - age_w - 26.0 * s,
             rect.h,
             font,
-            12.5 * s,
+            11.5 * s,
             hovered,
             palette.text_primary,
             TextAlign::Left,
         );
-
-        if qa_id == QuickActionId::KeepAwake {
-            let pill_w = 34.0 * s;
-            let pill_h = 18.0 * s;
-            let pill_x = rect.x + rect.w - pill_w - 8.0 * s;
-            let pill_y = row_cy - pill_h * 0.5;
-            let (pill_bg, pill_fg, txt) = if keep_awake {
-                (palette.pill_bg, palette.pill_fg, "ON")
-            } else {
-                (palette.card, palette.text_muted, "OFF")
-            };
-            c.fill_rounded_rect(
-                pill_x,
-                pill_y,
-                pill_w,
-                pill_h,
-                pill_h * 0.5,
-                pill_h * 0.5,
-                pill_bg,
-            );
-            c.draw_text(
-                txt,
-                pill_x,
-                pill_y,
-                pill_w,
-                pill_h,
-                font,
-                9.5 * s,
-                true,
-                pill_fg,
-                TextAlign::Center,
-            );
-        } else {
-            c.draw_text(
-                spec.short_hint,
-                rect.x + rect.w - 74.0 * s,
-                rect.y,
-                50.0 * s,
-                rect.h,
-                font,
-                10.5 * s,
-                false,
-                palette.text_muted,
-                TextAlign::Right,
-            );
-            draw_icon(
-                c,
-                IconId::ChevronRight,
-                rect.x + rect.w - 13.0 * s,
-                row_cy,
-                10.0 * s,
-                if hovered {
-                    palette.text_secondary
-                } else {
-                    palette.text_muted
-                },
-                1.3,
-            );
-        }
-
-        if idx + 1 < qa_count && !hovered && !next_hovered {
-            let div_y = ry + qa_row_h;
-            c.draw_line(
-                rect.x + 34.0 * s,
-                div_y,
-                rect.x + rect.w - 8.0 * s,
-                div_y,
-                1.0,
-                divider_col,
-            );
-        }
-
+        c.draw_text(
+            &age,
+            rect.x + rect.w - age_w - 8.0 * s,
+            rect.y,
+            age_w,
+            rect.h,
+            font,
+            10.0 * s,
+            false,
+            palette.text_muted,
+            TextAlign::Right,
+        );
         regions.push(HitRegion {
             rect,
-            action: HitAction::QuickAction(qa_id),
+            action: HitAction::OpenRecent(item.path.clone()),
         });
     }
 }
@@ -681,6 +810,7 @@ fn draw_search_results(
     palette: &SurfacePalette,
     font: &str,
     results_snapshot: &[SearchEntry],
+    result_icons: &[Rgba32],
     selected_idx: usize,
     scroll_offset: usize,
     hover_pos: Option<(f32, f32)>,
@@ -804,16 +934,21 @@ fn draw_search_results(
             } else {
                 palette.text_primary.with_alpha(0.08)
             };
-            c.fill_rounded_rect(
-                badge_x, badge_y, badge_sz, badge_sz, badge_r, badge_r, badge_bg,
-            );
+            let real_icon = result_icons.get(local_i).and_then(|i| i.as_ref());
+            if real_icon.is_none() {
+                c.fill_rounded_rect(
+                    badge_x, badge_y, badge_sz, badge_sz, badge_r, badge_r, badge_bg,
+                );
+            }
 
             let icon_col = if is_selected || hovered {
                 palette.text_primary
             } else {
                 palette.text_secondary
             };
-            if let Some(icon_id) = entry.icon {
+            if let Some((iw, ih, rgba)) = real_icon {
+                c.draw_rgba_bitmap(rgba, *iw, *ih, badge_x, badge_y, badge_sz, badge_sz, 0.0);
+            } else if let Some(icon_id) = entry.icon {
                 draw_icon(
                     c,
                     icon_id,
@@ -908,6 +1043,7 @@ fn draw_footer_bar(
     s: f32,
     palette: &SurfacePalette,
     font: &str,
+    power_armed: Option<QuickActionId>,
     hover_pos: Option<(f32, f32)>,
     regions: &mut Vec<HitRegion>,
 ) {
@@ -921,12 +1057,74 @@ fn draw_footer_bar(
         palette.border.with_alpha((palette.border.a * 0.6).max(0.06)),
     );
 
-    // Left: Open Windows Start fallback button
-    let win_btn_w = (154.0 * s).min(inner_w * 0.54);
-    let win_btn = RectF::new(inset_x, footer_y, win_btn_w, footer_h);
-    let win_hov = hover_pos
-        .map(|(x, y)| win_btn.contains(x, y))
-        .unwrap_or(false);
+    // Right: icon-only power row. Restart / Shut down arm on the first click.
+    let power: [(QuickActionId, IconId, &str); 4] = [
+        (QuickActionId::LockPc, IconId::Lock, "Lock"),
+        (QuickActionId::Sleep, IconId::Moon, "Sleep"),
+        (QuickActionId::Restart, IconId::Restart, "Restart"),
+        (QuickActionId::ShutDown, IconId::Power, "Shut down"),
+    ];
+    let btn = footer_h;
+    let gap = 6.0 * s;
+    let row_w = btn * power.len() as f32 + gap * (power.len() as f32 - 1.0);
+    let mut bx = inset_x + inner_w - row_w;
+    let mut armed_label: Option<&str> = None;
+    for (id, icon, label) in power {
+        let rect = RectF::new(bx, footer_y, btn, btn);
+        let hov = hover_pos.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+        let armed = power_armed == Some(id);
+        if armed {
+            armed_label = Some(label);
+        }
+        let fill = if armed {
+            palette.danger.with_alpha(0.85)
+        } else if hov {
+            palette.card_hover
+        } else {
+            palette.card
+        };
+        c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 9.0 * s, 9.0 * s, fill);
+        draw_icon(
+            c,
+            icon,
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            14.0 * s,
+            if armed {
+                Rgba::WHITE
+            } else if hov {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+            1.5,
+        );
+        regions.push(HitRegion {
+            rect,
+            action: HitAction::QuickAction(id),
+        });
+        bx += btn + gap;
+    }
+
+    // Left: Windows' own Start / All apps, or the confirmation prompt while armed.
+    let left_w = (inner_w - row_w - 10.0 * s).max(60.0 * s);
+    let win_btn = RectF::new(inset_x, footer_y, left_w, footer_h);
+    if let Some(label) = armed_label {
+        c.draw_text(
+            &format!("Click {label} again to confirm"),
+            win_btn.x + 4.0 * s,
+            win_btn.y,
+            win_btn.w - 8.0 * s,
+            win_btn.h,
+            font,
+            11.0 * s,
+            true,
+            palette.danger.lerp(Rgba::WHITE, 0.25),
+            TextAlign::Left,
+        );
+        return;
+    }
+    let win_hov = hover_pos.map(|(x, y)| win_btn.contains(x, y)).unwrap_or(false);
     c.fill_rounded_rect(
         win_btn.x,
         win_btn.y,
@@ -934,27 +1132,12 @@ fn draw_footer_bar(
         win_btn.h,
         9.0 * s,
         9.0 * s,
-        if win_hov {
-            palette.card_hover
-        } else {
-            palette.card
-        },
+        if win_hov { palette.card_hover } else { palette.card },
     );
-    draw_icon(
-        c,
-        IconId::StartGrid,
-        win_btn.x + 15.0 * s,
-        win_btn.y + win_btn.h * 0.5,
-        12.5 * s,
-        if win_hov {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        },
-        1.4,
-    );
+    let fg = if win_hov { palette.text_primary } else { palette.text_secondary };
+    draw_icon(c, IconId::StartGrid, win_btn.x + 15.0 * s, win_btn.y + win_btn.h * 0.5, 12.5 * s, fg, 1.4);
     c.draw_text(
-        "Windows Start",
+        "All apps",
         win_btn.x + 28.0 * s,
         win_btn.y,
         win_btn.w - 34.0 * s,
@@ -962,132 +1145,11 @@ fn draw_footer_bar(
         font,
         11.5 * s,
         false,
-        if win_hov {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        },
+        fg,
         TextAlign::Left,
     );
     regions.push(HitRegion {
         rect: win_btn,
         action: HitAction::OpenWindowsStart,
-    });
-
-    // Right: Lock + Settings buttons
-    let settings_btn_w = 84.0 * s;
-    let lock_btn_w = 68.0 * s;
-    let btn_gap = 6.0 * s;
-
-    let settings_btn = RectF::new(
-        inset_x + inner_w - settings_btn_w,
-        footer_y,
-        settings_btn_w,
-        footer_h,
-    );
-    let settings_hov = hover_pos
-        .map(|(x, y)| settings_btn.contains(x, y))
-        .unwrap_or(false);
-    c.fill_rounded_rect(
-        settings_btn.x,
-        settings_btn.y,
-        settings_btn.w,
-        settings_btn.h,
-        9.0 * s,
-        9.0 * s,
-        if settings_hov {
-            palette.card_hover
-        } else {
-            palette.card
-        },
-    );
-    draw_icon(
-        c,
-        IconId::Gear,
-        settings_btn.x + 15.0 * s,
-        settings_btn.y + settings_btn.h * 0.5,
-        12.5 * s,
-        if settings_hov {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        },
-        1.4,
-    );
-    c.draw_text(
-        "Settings",
-        settings_btn.x + 26.0 * s,
-        settings_btn.y,
-        settings_btn.w - 30.0 * s,
-        settings_btn.h,
-        font,
-        11.0 * s,
-        false,
-        if settings_hov {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        },
-        TextAlign::Left,
-    );
-    regions.push(HitRegion {
-        rect: settings_btn,
-        action: HitAction::QuickAction(QuickActionId::OpenSettings),
-    });
-
-    let lock_btn = RectF::new(
-        settings_btn.x - btn_gap - lock_btn_w,
-        footer_y,
-        lock_btn_w,
-        footer_h,
-    );
-    let lock_hov = hover_pos
-        .map(|(x, y)| lock_btn.contains(x, y))
-        .unwrap_or(false);
-    c.fill_rounded_rect(
-        lock_btn.x,
-        lock_btn.y,
-        lock_btn.w,
-        lock_btn.h,
-        9.0 * s,
-        9.0 * s,
-        if lock_hov {
-            palette.card_hover
-        } else {
-            palette.card
-        },
-    );
-    draw_icon(
-        c,
-        IconId::Lock,
-        lock_btn.x + 15.0 * s,
-        lock_btn.y + lock_btn.h * 0.5,
-        12.5 * s,
-        if lock_hov {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        },
-        1.4,
-    );
-    c.draw_text(
-        "Lock",
-        lock_btn.x + 26.0 * s,
-        lock_btn.y,
-        lock_btn.w - 30.0 * s,
-        lock_btn.h,
-        font,
-        11.0 * s,
-        false,
-        if lock_hov {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        },
-        TextAlign::Left,
-    );
-    regions.push(HitRegion {
-        rect: lock_btn,
-        action: HitAction::QuickAction(QuickActionId::LockPc),
     });
 }

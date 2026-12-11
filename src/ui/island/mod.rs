@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -36,18 +36,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    canonical_app_key, AnimationSpeed, AppConfig, ClipboardViewMode, IslandAlignment, IslandShape,
+    canonical_app_key, AnimationSpeed, AppConfig, IslandAlignment, IslandShape,
     MusicBackgroundStyle, MusicProgressStyle, RestingMode, SurfaceStyle, TaskbarLayout,
     TaskbarPosition,
 };
 use crate::services::{
     ai_agents, brightness, clipboard, downloads, files_shelf, notifications, pet, quick_tools,
-    scratchpad, system_monitor, wpn_activate,
+    scratchpad, system_monitor, vpn, wpn_activate,
 };
 use crate::state::{
     ActiveNotice, AgentSession, AppState, AudioCommand, AudioState, ClipboardItem, DownloadItem,
     IslandTab, MediaCommand, MediaState, NoticeKind, NotificationActivation, NotificationItem,
     PetState, ScratchpadState, SharedState, ShelfFile, SystemStats, TimerMode, TimerState,
+    VpnEntry,
 };
 use crate::theme::{Rgba, SpringVal, SurfacePalette};
 use crate::ui::icons::IconId;
@@ -213,7 +214,7 @@ pub(super) enum DragTarget {
     MediaSeek { x: f32, w: f32 },
     MasterVolume { x: f32, w: f32 },
     VerticalMasterVolume { y: f32, h: f32 },
-    VerticalBrightness { y: f32, h: f32 },
+    VerticalBrightness { monitor_idx: usize, y: f32, h: f32 },
     SessionVolume { pid: u32, x: f32, w: f32 },
 }
 
@@ -223,6 +224,8 @@ pub(super) enum HitAction {
     InteractPet,
     DismissNotice,
     SelectTab(IslandTab),
+    /// Collapsed Live Activity tapped: open the Island on that tab.
+    ExpandToTab(IslandTab),
     OpenSettings,
     CycleSurface,
     // Music
@@ -232,17 +235,20 @@ pub(super) enum HitAction {
     MediaSeekBar,
     MasterVolumeBar,
     VerticalMasterVolumeBar,
-    VerticalBrightnessBar,
+    VerticalBrightnessBar(usize),
     ToggleMasterMute,
     ToggleLyrics,
     ToggleMusicBackground,
     SetPowerPlan(u8),
     // Controls
+    #[allow(dead_code)]
     ToggleKeepAwake,
     TriggerSnip,
     PickColor,
     ToggleDarkMode,
     ToggleMicMute,
+    ToggleVpn(String),
+    OpenVpnSettings,
     EmptyRecycleBin,
     LockScreen,
     // Notifications
@@ -253,7 +259,8 @@ pub(super) enum HitAction {
     },
     DismissNotification(u64),
     ClearAllNotifications,
-    NotifPage(i32),
+    SetNotifAppFilter(Option<String>),
+    ToggleNotifViewMode,
     // Files
     OpenShelfFile(usize),
     RevealShelfFile(usize),
@@ -265,7 +272,6 @@ pub(super) enum HitAction {
     CopyClipboardItem(usize),
     TogglePinClipboard(usize),
     ClearClipboard,
-    ClipPage(i32),
     SetClipboardFilter(ClipboardFilter),
     ToggleClipboardViewMode,
     // Timer
@@ -354,14 +360,18 @@ pub(super) struct LocalUiView<'a> {
     pub(super) sys_sub_tab: SysSubTab,
     pub(super) show_qr: bool,
     pub(super) qr_matrix: Option<&'a [Vec<bool>]>,
-    pub(super) notif_offset: usize,
+    pub(super) notif_scroll_y: f32,
+    pub(super) notif_max_scroll_y: &'a Cell<f32>,
+    pub(super) notif_app_filter: Option<&'a str>,
     pub(super) files_offset: usize,
-    pub(super) clip_offset: usize,
+    pub(super) clip_scroll_y: f32,
+    pub(super) clip_max_scroll_y: &'a Cell<f32>,
     pub(super) clip_filter: ClipboardFilter,
     pub(super) sys_offset: usize,
     pub(super) agents_offset: usize,
     pub(super) mixer_offset: usize,
     pub(super) downloads_offset: usize,
+    pub(super) vpn_offset: usize,
     pub(super) pulse_phase: f32,
     pub(super) dominant_glow: Option<Rgba>,
     pub(super) album_palette: Option<[Rgba; 4]>,
@@ -370,8 +380,8 @@ pub(super) struct LocalUiView<'a> {
     pub(super) tab_t: f32,
     pub(super) tab_pill_x: f32,
     pub(super) openness: f32,
-    pub(super) orbit_tooltip_t: f32,
     pub(super) stealth_mode: bool,
+    pub(super) notif_banner_hovered: bool,
 }
 
 pub(super) struct RenderSnapshot {
@@ -392,12 +402,15 @@ pub(super) struct RenderSnapshot {
     pub(super) send_to_phone_url: Option<String>,
     pub(super) color_picker_result: Option<String>,
     pub(super) keep_awake_active: bool,
+    pub(super) vpn_entries: Vec<VpnEntry>,
+    pub(super) privacy: crate::state::PrivacyState,
     pub(super) fullscreen_detected: bool,
     pub(super) maximized_detected: bool,
 }
 
 impl RenderSnapshot {
-    pub(super) fn from_shared(s: &SharedState) -> Self {
+    pub(super) fn from_shared(s: &SharedState, monitor_key: i64) -> Self {
+        let mon_st = s.monitor_state(monitor_key);
         Self {
             config: s.config.clone(),
             active_tab: s.active_tab,
@@ -416,8 +429,10 @@ impl RenderSnapshot {
             send_to_phone_url: s.send_to_phone_url.clone(),
             color_picker_result: s.color_picker_result.clone(),
             keep_awake_active: s.keep_awake_active,
-            fullscreen_detected: s.fullscreen_detected,
-            maximized_detected: s.maximized_detected,
+            vpn_entries: s.vpn_entries.clone(),
+            privacy: s.privacy.clone(),
+            fullscreen_detected: mon_st.fullscreen,
+            maximized_detected: mon_st.maximized,
         }
     }
 }
@@ -509,11 +524,9 @@ struct IslandInner {
     local_tab: IslandTab,
     hover_open_timer: f32,
     hover_close_timer: f32,
+    notif_banner_hovered: bool,
     tracking_mouse: bool,
     hover_pos: Option<(f32, f32)>,
-    orbit_hover_key: Option<String>,
-    orbit_hover_started: Option<Instant>,
-    orbit_tooltip_t: f32,
     dragging: Option<DragTarget>,
 
     // Hit regions rebuilt on every render
@@ -524,14 +537,26 @@ struct IslandInner {
     show_qr: bool,
     show_lyrics: bool,
     qr_cache: Option<(String, Vec<Vec<bool>>)>,
-    notif_offset: usize,
+    notif_scroll_y: f32,
+    notif_max_scroll_y: Cell<f32>,
+    notif_app_filter: Option<String>,
     files_offset: usize,
-    clip_offset: usize,
+    /// Vertical pixel scroll of the Clipboard grid, its glide target (wheel input
+    /// only moves the target; `step_tick` eases toward it) and the renderer's max.
+    clip_scroll_y: f32,
+    clip_scroll_target: Option<f32>,
+    /// Wheel accumulator for index-based lists (Files, Mixer, Downloads, ...):
+    /// touchpad micro-deltas add up to one row per full notch instead of
+    /// one row per message.
+    list_wheel_accum: f32,
+    list_wheel_at: Option<Instant>,
+    clip_max_scroll_y: Cell<f32>,
     clip_filter: ClipboardFilter,
     sys_offset: usize,
     agents_offset: usize,
     mixer_offset: usize,
     downloads_offset: usize,
+    vpn_offset: usize,
     scroll_accum: i32,
     last_tab_scroll_at: Option<Instant>,
 
@@ -626,7 +651,7 @@ impl IslandWindow {
 
         let mut surface = LayeredSurface::new(&engine, 220, 54)?;
         let sc = initial_mon.scale();
-        let _ = surface.reserve((830.0 * sc).ceil() as u32, (420.0 * sc).ceil() as u32);
+        let _ = surface.reserve((900.0 * sc).ceil() as u32, (440.0 * sc).ceil() as u32);
 
         let inner = Rc::new(RefCell::new(IslandInner {
             hwnd,
@@ -657,25 +682,30 @@ impl IslandWindow {
             local_tab: initial_tab,
             hover_open_timer: 0.0,
             hover_close_timer: 0.0,
+            notif_banner_hovered: false,
             tracking_mouse: false,
             hover_pos: None,
-            orbit_hover_key: None,
-            orbit_hover_started: None,
-            orbit_tooltip_t: 0.0,
             dragging: None,
             hit_regions: Vec::with_capacity(64),
             sys_sub_tab: SysSubTab::Overview,
             show_qr: false,
             show_lyrics: false,
             qr_cache: None,
-            notif_offset: 0,
+            notif_scroll_y: 0.0,
+            notif_max_scroll_y: Cell::new(0.0),
+            notif_app_filter: None,
             files_offset: 0,
-            clip_offset: 0,
+            clip_scroll_y: 0.0,
+            clip_scroll_target: None,
+            list_wheel_accum: 0.0,
+            list_wheel_at: None,
+            clip_max_scroll_y: Cell::new(0.0),
             clip_filter: ClipboardFilter::All,
             sys_offset: 0,
             agents_offset: 0,
             mixer_offset: 0,
             downloads_offset: 0,
+            vpn_offset: 0,
             scroll_accum: 0,
             last_tab_scroll_at: None,
             local_dirty: true,
@@ -807,16 +837,24 @@ impl IslandWindow {
             .unwrap_or(0)
     }
 
+    /// Return `true` if this display's Island window is currently visible.
+    pub fn is_visible(&self) -> bool {
+        self.inner.try_borrow().map(|i| i.visible).unwrap_or(false)
+    }
+
     /// Return `true` while any Island spring, tab transition, or tooltip animation is actively running.
     pub fn is_animating(&self) -> bool {
         if let Ok(inner) = self.inner.try_borrow() {
+            if !inner.visible {
+                return false;
+            }
             return !inner.openness.is_settled()
                 || !inner.cur_w.is_settled_eps(0.25, 1.5)
                 || !inner.cur_h.is_settled_eps(0.25, 1.5)
                 || inner.tab_t < 1.0
                 || inner.tab_pill_x.vel.abs() > 0.02
                 || inner.lyric_scroll.vel.abs() > 0.01
-                || (inner.orbit_tooltip_t > 0.0 && inner.orbit_tooltip_t < 1.0);
+                || inner.clip_scroll_target.is_some();
         }
         false
     }
@@ -1022,21 +1060,125 @@ impl IslandInner {
             self.hover_close_timer = 0.0;
             self.local_dirty = true;
             self.needs_topmost_reassert = true;
-            let (is_fs, is_max) = if !expand {
-                crate::win32::dpi::detect_foreground_state()
+            let next_states = if !expand {
+                Some(crate::win32::dpi::detect_all_monitor_states())
             } else {
-                (false, false)
+                None
             };
             let key = self.monitor_key();
             if let Ok(mut s) = self.state.lock() {
                 s.set_island_expanded_for(key, expand);
-                if !expand {
-                    s.fullscreen_detected = is_fs;
-                    s.maximized_detected = is_max;
+                if let Some(states) = next_states {
+                    s.update_monitor_states(states);
                 }
                 s.dirty_island = true;
             }
         }
+    }
+
+    /// Turns a raw wheel delta into whole list notches (+-120 or 0).
+    /// A mouse notch (|delta| >= 120) still moves one row immediately; precision
+    /// touchpad deltas (< 120) count half, so a 1cm swipe moves ~1-2 rows
+    /// instead of 3-5. The remainder decays after a pause or a direction change.
+    fn list_wheel_step(&mut self, delta: i16) -> i16 {
+        let now = Instant::now();
+        let stale = self
+            .list_wheel_at
+            .is_none_or(|t| now.duration_since(t) > std::time::Duration::from_millis(350));
+        let d = delta as f32;
+        if stale || (self.list_wheel_accum != 0.0 && self.list_wheel_accum.signum() != d.signum()) {
+            self.list_wheel_accum = 0.0;
+        }
+        self.list_wheel_at = Some(now);
+        let weight = if d.abs() >= 120.0 { 1.0 } else { 0.5 };
+        self.list_wheel_accum += (d * weight).clamp(-120.0, 120.0);
+        if self.list_wheel_accum.abs() >= 120.0 {
+            let sign = self.list_wheel_accum.signum();
+            self.list_wheel_accum -= sign * 120.0;
+            (sign * 120.0) as i16
+        } else {
+            0
+        }
+    }
+
+    /// Clipboard card context menu: copy, pin, OCR (images), reveal (files), delete.
+    fn show_clipboard_item_menu(&mut self, idx: usize) {
+        let Some(item) = self.state.lock().ok().and_then(|s| s.clipboard.get(idx).cloned()) else {
+            return;
+        };
+        let is_image = item.image_png.is_some();
+        let is_file = item.is_file_list;
+        let Some(action) = crate::win32::tray::show_clipboard_item_menu(
+            self.hwnd,
+            item.pinned,
+            is_image,
+            is_file,
+        ) else {
+            return;
+        };
+        use crate::win32::tray::ClipboardItemAction as A;
+        // Indices can shift while the modal menu was open (new copies arrive at the
+        // front), so re-resolve the item by its stable id before mutating.
+        let find = |s: &crate::state::SharedState| s.clipboard.iter().position(|c| c.id == item.id);
+        match action {
+            A::Copy => {
+                if let Some(i) = self.state.lock().ok().and_then(|s| find(&s)) {
+                    self.execute_action(HitAction::CopyClipboardItem(i));
+                }
+            }
+            A::TogglePin => {
+                if let Some(i) = self.state.lock().ok().and_then(|s| find(&s)) {
+                    self.execute_action(HitAction::TogglePinClipboard(i));
+                }
+            }
+            A::Delete => {
+                if let Ok(mut s) = self.state.lock() {
+                    if let Some(i) = find(&s) {
+                        s.clipboard.remove(i);
+                        s.dirty_island = true;
+                    }
+                }
+                self.local_dirty = true;
+            }
+            A::OpenFileLocation => {
+                if let Some(first) = item.text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    crate::win32::taskbar_ctrl::open_file_location(first);
+                }
+            }
+            A::ExtractText => {
+                let Some(png) = item.image_png.clone() else {
+                    return;
+                };
+                let st = self.state.clone();
+                let _ = std::thread::Builder::new()
+                    .name("nm-ocr".into())
+                    .spawn(move || match crate::services::ocr::ocr_png(&png) {
+                        Ok(text) => {
+                            let chars = text.chars().count();
+                            let ok = crate::services::clipboard::set_clipboard_text(&text).is_ok();
+                            notifications::push_toast(
+                                &st,
+                                "Text extracted",
+                                if ok {
+                                    format!("{chars} characters copied to clipboard")
+                                } else {
+                                    format!("{chars} characters recognized (copy failed)")
+                                },
+                                None,
+                                NoticeKind::Clipboard,
+                            );
+                        }
+                        Err(e) => {
+                            notifications::push_toast(&st, "OCR", e, None, NoticeKind::Warning);
+                        }
+                    });
+            }
+        }
+    }
+
+    fn reset_clip_scroll(&mut self) {
+        self.clip_scroll_y = 0.0;
+        self.clip_scroll_target = None;
     }
 
     fn step_tick(&mut self, dt: f32) {
@@ -1044,10 +1186,10 @@ impl IslandInner {
         // Snapshot minimal decision flags from SharedState without holding lock during Win32 calls
         let (
             cfg,
-            fullscreen,
-            maximized,
+            mon_st,
             has_notice,
             has_app_notif,
+            app_notif_text,
             timer_running,
             active_agent_recent,
             active_agent_urgent,
@@ -1060,8 +1202,9 @@ impl IslandInner {
             pending_expand,
         ) = match self.state.lock() {
             Ok(mut s) => {
-                // Keep notice expiry tight on the UI thread as well
+                // Keep notice expiry & stale agent decay tight on the UI thread as well
                 s.expire_notice_if_needed();
+                s.expire_stale_agents();
                 let mut agent_recent = false;
                 let mut agent_urgent = false;
                 if s.config.ai_agents_enabled {
@@ -1074,10 +1217,12 @@ impl IslandInner {
                         }
                     }
                 }
-                let is_app_notif = s
+                let app_notif_text = s
                     .active_notice
                     .as_ref()
-                    .is_some_and(|n| n.kind == NoticeKind::Notification);
+                    .filter(|n| n.kind == NoticeKind::Notification)
+                    .map(|n| (n.title.clone(), n.subtitle.clone()));
+                let is_app_notif = app_notif_text.is_some();
                 let lyr_sync = if s.config.lyrics_enabled && !s.media.lyrics.lines.is_empty() {
                     let target_t = s.media.position_sec + crate::services::lyrics::LYRIC_LEAD_SEC;
                     let mut non_empty_idx = 0usize;
@@ -1106,10 +1251,10 @@ impl IslandInner {
                 }
                 (
                     s.config.clone(),
-                    s.fullscreen_detected,
-                    s.maximized_detected,
+                    s.monitor_state(my_key),
                     s.active_notice.is_some(),
                     is_app_notif,
+                    app_notif_text,
                     s.timer.running,
                     agent_recent,
                     agent_urgent,
@@ -1156,21 +1301,29 @@ impl IslandInner {
             return;
         }
 
-        // Optional gaming blackout: fully hide the Island while a fullscreen game
-        // runs. Returning here also skips rendering, so the render loop and its
-        // high-frequency timer stay out of the game's way.
-        if cfg.disable_island_while_gaming && fullscreen {
+        // Strictly per-monitor blackout: hide ONLY THIS monitor's Island when THIS monitor
+        // runs a fullscreen 3D game (with "Disable Notch while gaming" ON) or a true fullscreen
+        // video/app. Other monitors' Islands remain completely untouched and visible.
+        if (cfg.disable_island_while_gaming && mon_st.gaming_fullscreen) || mon_st.fullscreen {
             if self.expanded {
                 self.expanded = false;
                 self.openness.snap(0.0);
                 self.local_dirty = true;
+                if let Ok(mut s) = self.state.lock() {
+                    s.set_island_expanded_for(my_key, false);
+                    s.set_island_hovered_for(my_key, false);
+                }
             }
             if self.visible {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.visible = false;
-                diag_log("SW_HIDE disable_island_while_gaming");
+                diag_log(if mon_st.gaming_fullscreen {
+                    "SW_HIDE disable_island_while_gaming (per-monitor)"
+                } else {
+                    "SW_HIDE fullscreen_video_on_monitor"
+                });
             }
             self.snap_cache = None;
             return;
@@ -1226,7 +1379,7 @@ impl IslandInner {
 
         let mon = self.monitor();
         let dpi_scale = mon.scale();
-        let force_stealth = is_force_stealth(&cfg, fullscreen, maximized);
+        let force_stealth = is_force_stealth(&cfg, mon_st.fullscreen, mon_st.maximized);
         let eff_has_notice = if force_stealth && !self.expanded {
             false
         } else {
@@ -1259,7 +1412,7 @@ impl IslandInner {
         };
         let has_live_pill = eff_has_notice || eff_timer_running || eff_agent_recent || eff_media_playing;
         let stealth_mode =
-            should_stealth_collapse(&cfg, fullscreen, maximized, self.expanded, has_live_pill);
+            should_stealth_collapse(&cfg, mon_st.fullscreen, mon_st.maximized, self.expanded, has_live_pill);
         let stealth_hidden = stealth_mode && self.openness.value < STEALTH_SWITCH_OPENNESS;
 
         // Cursor hover detection in screen coordinates (reliable even with transparent shadow margins)
@@ -1272,9 +1425,9 @@ impl IslandInner {
         } else {
             let (mx, my_top, my_bot) = if self.expanded && cfg.orbit_buttons {
                 (
-                    (72.0 * dpi_scale).round() as i32,
+                    (164.0 * dpi_scale).round() as i32,
                     (12.0 * dpi_scale).round() as i32,
-                    (68.0 * dpi_scale).round() as i32,
+                    (98.0 * dpi_scale).round() as i32,
                 )
             } else if self.expanded {
                 let m = (12.0 * dpi_scale).round() as i32;
@@ -1291,20 +1444,36 @@ impl IslandInner {
         };
 
         if let Ok(mut s) = self.state.lock() {
-            s.island_hovered = in_trigger;
+            s.set_island_hovered_for(my_key, in_trigger);
+        }
+
+        let notif_banner_hovered = eff_has_app_notif && !self.expanded && in_trigger;
+        if self.notif_banner_hovered && !notif_banner_hovered {
+            // Cursor just left the notification banner: grant >=2s grace before auto-dismiss
+            if let Ok(mut s) = self.state.lock() {
+                if let Some(ref mut n) = s.active_notice {
+                    if n.kind == NoticeKind::Notification {
+                        let min_exp = Instant::now() + Duration::from_secs(2);
+                        if n.expires_at < min_exp {
+                            n.expires_at = min_exp;
+                        }
+                    }
+                }
+            }
+        }
+        if self.notif_banner_hovered != notif_banner_hovered {
+            self.notif_banner_hovered = notif_banner_hovered;
+            self.local_dirty = true;
         }
 
         if !self.expanded {
-            if in_trigger {
+            if eff_has_app_notif {
+                // Hovering an active notification banner keeps it open & expands to full text
+                // instead of auto-expanding into the Notifications tab.
+                self.hover_open_timer = 0.0;
+            } else if in_trigger {
                 self.hover_open_timer += dt;
-                // Give users plenty of time (~650ms) to click Open / X on an active app notification
-                // card before hovering auto-expands into the Notifications tab.
-                let eff_delay_ms = if eff_has_app_notif {
-                    cfg.open_delay_ms.max(650)
-                } else {
-                    cfg.open_delay_ms
-                };
-                if self.hover_open_timer * 1000.0 >= eff_delay_ms as f32 {
+                if self.hover_open_timer * 1000.0 >= cfg.open_delay_ms as f32 {
                     self.select_tab_for_collapsed_event(force_stealth);
                     self.set_expanded(true, false);
                 }
@@ -1328,8 +1497,10 @@ impl IslandInner {
         // Compute target logical dimensions
         let (target_w_log, target_h_log) = self.compute_target_logical_size(
             &cfg,
+            dpi_scale,
             eff_has_notice,
             eff_has_app_notif,
+            app_notif_text.as_ref().map(|(t, s)| (t.as_str(), s.as_str())),
             eff_timer_running,
             eff_agent_recent,
             eff_agent_urgent,
@@ -1337,7 +1508,12 @@ impl IslandInner {
             active_tab,
             stealth_mode,
         );
-        let max_w_px = (mon.width() as f32 - 80.0 * dpi_scale).max(480.0 * dpi_scale);
+        let orbit_margin = if cfg.orbit_buttons {
+            348.0 * dpi_scale
+        } else {
+            80.0 * dpi_scale
+        };
+        let max_w_px = (mon.width() as f32 - orbit_margin).max(480.0 * dpi_scale);
         let max_h_px = (mon.height() as f32 - 140.0 * dpi_scale).max(240.0 * dpi_scale);
         let target_w = (target_w_log * dpi_scale).min(max_w_px);
         let mut target_h = (target_h_log * dpi_scale).min(max_h_px);
@@ -1452,6 +1628,19 @@ impl IslandInner {
             self.lyric_scroll = Spring1::new(0.0);
         }
 
+        // Clipboard vertical scroll: exponential glide toward the wheel target.
+        if let Some(target_raw) = self.clip_scroll_target {
+            let target = target_raw.clamp(0.0, self.clip_max_scroll_y.get().max(0.0));
+            if cfg.reduce_motion || (target - self.clip_scroll_y).abs() < 0.5 {
+                self.clip_scroll_y = target;
+                self.clip_scroll_target = None;
+            } else {
+                let alpha = 1.0 - (-dt.clamp(0.001, 0.05) * 16.0).exp();
+                self.clip_scroll_y += (target - self.clip_scroll_y) * alpha;
+            }
+            self.local_dirty = true;
+        }
+
         // Resting Pet low-CPU animation (~16 Hz only when pet is actually visible)
         let pet_visible =
             self.openness.value < 0.08 && !has_live_pill && !stealth_mode && cfg.resting_mode == RestingMode::Pet;
@@ -1502,52 +1691,6 @@ impl IslandInner {
             }
         }
 
-        // 40ms-debounced soft hover tooltip for orbiting Quick Access buttons
-        let hovered_orbit_key = if self.openness.value > 0.35 && cfg.orbit_buttons {
-            self.hover_pos.and_then(|(px, py)| {
-                self.hit_regions
-                    .iter()
-                    .rev()
-                    .find(|r| {
-                        r.contains(px, py)
-                            && (r.x + r.w <= self.body_local_x
-                                || r.x >= self.body_local_x + self.body_local_w
-                                || r.y >= self.body_local_y + self.body_local_h)
-                    })
-                    .map(|r| format!("{:?}", r.action))
-            })
-        } else {
-            None
-        };
-
-        if let Some(key) = hovered_orbit_key {
-            if self.orbit_hover_key.as_deref() != Some(key.as_str()) {
-                self.orbit_hover_key = Some(key);
-                self.orbit_hover_started = Some(Instant::now());
-                self.orbit_tooltip_t = 0.0;
-                self.local_dirty = true;
-            } else if let Some(started) = self.orbit_hover_started {
-                if started.elapsed() >= std::time::Duration::from_millis(40)
-                    && self.orbit_tooltip_t < 1.0
-                {
-                    self.orbit_tooltip_t = if cfg.reduce_motion {
-                        1.0
-                    } else {
-                        (self.orbit_tooltip_t + dt / 0.09).min(1.0)
-                    };
-                    self.local_dirty = true;
-                }
-            }
-        } else if self.orbit_hover_key.is_some()
-            || self.orbit_hover_started.is_some()
-            || self.orbit_tooltip_t > 0.0
-        {
-            self.orbit_hover_key = None;
-            self.orbit_hover_started = None;
-            self.orbit_tooltip_t = 0.0;
-            self.local_dirty = true;
-        }
-
         if springs_moving || dirty_island || self.local_dirty || !self.visible {
             self.render_now();
         }
@@ -1571,8 +1714,10 @@ impl IslandInner {
     fn compute_target_logical_size(
         &self,
         cfg: &AppConfig,
+        dpi_scale: f32,
         has_notice: bool,
         has_app_notif: bool,
+        app_notif_text: Option<(&str, &str)>,
         timer_running: bool,
         active_agent_recent: bool,
         active_agent_urgent: bool,
@@ -1602,7 +1747,29 @@ impl IslandInner {
             let top_docked = cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top;
             let size_scale = (cfg.size_percent as f32 / 100.0).clamp(0.75, 1.40);
             let (bw, bh) = if has_app_notif {
-                (368.0, 96.0)
+                if self.notif_banner_hovered {
+                    let hovered_w = 424.0;
+                    let target_w_px = (hovered_w + notch_extra_w) * size_scale * dpi_scale;
+                    let side_inset_px = match cfg.shape {
+                        IslandShape::Notch => (13.0 + 8.0) * dpi_scale,
+                        IslandShape::Island => 10.0 * dpi_scale,
+                    };
+                    let inner_w_px = (target_w_px - side_inset_px * 2.0 - 8.0 * dpi_scale).max(120.0);
+                    let font = crate::theme::resolve_font_family(cfg.font_family);
+                    let (title, subtitle) = app_notif_text.unwrap_or(("", ""));
+                    let bh = measure_hovered_notif_banner_height(
+                        &self.engine,
+                        font,
+                        title,
+                        subtitle,
+                        inner_w_px,
+                        dpi_scale,
+                        size_scale,
+                    );
+                    (hovered_w, bh)
+                } else {
+                    (368.0, 80.0)
+                }
             } else if has_notice {
                 if top_docked {
                     (336.0, 40.0)
@@ -1648,9 +1815,9 @@ impl IslandInner {
         let animating = !self.openness.is_settled()
             || !self.cur_w.is_settled_eps(0.25, 1.5)
             || !self.cur_h.is_settled_eps(0.25, 1.5);
-        let is_animating_perf =
-            animating || self.tab_t < 1.0 || (self.orbit_tooltip_t > 0.0 && self.orbit_tooltip_t < 1.0);
+        let is_animating_perf = animating || self.tab_t < 1.0;
 
+        let my_key = self.monitor_key();
         let snap: Rc<RenderSnapshot> = {
             let Ok(state_guard) = self.state.lock() else {
                 return;
@@ -1673,7 +1840,7 @@ impl IslandInner {
             match (&self.snap_cache, was_dirty, animating) {
                 (Some(c), false, true) => Rc::clone(c),
                 _ => {
-                    let mut fresh = RenderSnapshot::from_shared(&state_guard);
+                    let mut fresh = RenderSnapshot::from_shared(&state_guard, my_key);
                     // This display's notch keeps its own active tab.
                     fresh.active_tab = self.local_tab;
                     let fresh = Rc::new(fresh);
@@ -1725,7 +1892,7 @@ impl IslandInner {
         } else {
             0.0
         };
-        let pad_x = (14.0 + 56.0 * orbit_t + 44.0 * orbit_t) * dpi_scale;
+        let pad_x = (14.0 + 56.0 * orbit_t + 104.0 * orbit_t) * dpi_scale;
         let pad_top = if stealth_hidden {
             0.0
         } else {
@@ -1734,7 +1901,7 @@ impl IslandInner {
                 IslandShape::Island => 8.0 * dpi_scale,
             }
         };
-        let pad_bottom = (16.0 + 52.0 * orbit_t + 28.0 * orbit_t) * dpi_scale;
+        let pad_bottom = (16.0 + 52.0 * orbit_t + 36.0 * orbit_t) * dpi_scale;
 
         let body_w = self.cur_w.value.max(40.0);
         let body_h = self.cur_h.value.max(6.0);
@@ -1781,14 +1948,18 @@ impl IslandInner {
             sys_sub_tab: self.sys_sub_tab,
             show_qr: self.show_qr,
             qr_matrix: self.qr_cache.as_ref().map(|(_, m)| m.as_slice()),
-            notif_offset: self.notif_offset,
+            notif_scroll_y: self.notif_scroll_y,
+            notif_max_scroll_y: &self.notif_max_scroll_y,
+            notif_app_filter: self.notif_app_filter.as_deref(),
             files_offset: self.files_offset,
-            clip_offset: self.clip_offset,
+            clip_scroll_y: self.clip_scroll_y,
+            clip_max_scroll_y: &self.clip_max_scroll_y,
             clip_filter: self.clip_filter,
             sys_offset: self.sys_offset,
             agents_offset: self.agents_offset,
             mixer_offset: self.mixer_offset,
             downloads_offset: self.downloads_offset,
+            vpn_offset: self.vpn_offset,
             pulse_phase: self.pulse_phase,
             dominant_glow,
             album_palette,
@@ -1797,8 +1968,8 @@ impl IslandInner {
             tab_t: self.tab_t,
             tab_pill_x: self.tab_pill_x.pos,
             openness,
-            orbit_tooltip_t: self.orbit_tooltip_t,
             stealth_mode,
+            notif_banner_hovered: self.notif_banner_hovered,
         };
 
         let frame_now = if is_animating_perf {
@@ -1842,6 +2013,12 @@ impl IslandInner {
 
         let draw_ms = t_draw.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
         self.hit_regions = hits;
+        let max_notif_scroll = self.notif_max_scroll_y.get().max(0.0);
+        self.notif_scroll_y = if self.notif_scroll_y.is_finite() {
+            self.notif_scroll_y.clamp(0.0, max_notif_scroll)
+        } else {
+            0.0
+        };
 
         let t_pres = if is_animating_perf {
             Some(Instant::now())
@@ -1996,8 +2173,9 @@ impl IslandInner {
                 self.apply_drag(drag, x, y);
                 self.local_dirty = true;
             }
-            HitAction::VerticalBrightnessBar => {
+            HitAction::VerticalBrightnessBar(monitor_idx) => {
                 let drag = DragTarget::VerticalBrightness {
+                    monitor_idx,
                     y: region.y,
                     h: region.h,
                 };
@@ -2056,6 +2234,10 @@ impl IslandInner {
                     self.execute_action(HitAction::RevealShelfFile(idx));
                     return;
                 }
+                HitAction::CopyClipboardItem(idx) | HitAction::TogglePinClipboard(idx) => {
+                    self.show_clipboard_item_menu(idx);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2081,33 +2263,26 @@ impl IslandInner {
             tab_scroll_delay_ms,
             open_size_percent,
             active_tab,
-            notif_len,
             files_len,
-            clip_filtered_len,
-            clip_view_mode,
             proc_len,
             port_len,
             agents_len,
             sessions_len,
             downloads_len,
+            vpn_len,
         ) = match self.state.lock() {
             Ok(s) => (
                 s.config.reverse_scroll,
                 s.config.tab_scroll_delay_ms,
                 s.config.open_size_percent,
                 s.active_tab,
-                s.notifications.len(),
                 s.shelf_files.len(),
-                s.clipboard
-                    .iter()
-                    .filter(|c| self.clip_filter.matches(c))
-                    .count(),
-                s.config.clipboard_view_mode,
                 s.stats.top_processes.len(),
                 s.stats.open_ports.len(),
                 s.agents.len(),
                 s.audio.sessions.len(),
                 s.downloads.len(),
+                s.vpn_entries.len(),
             ),
             Err(_) => return,
         };
@@ -2143,8 +2318,8 @@ impl IslandInner {
                     self.adjust_master_volume(vol_dir as f32 * 0.05);
                     return;
                 }
-                if let Some(HitAction::VerticalBrightnessBar) = hovered_hit {
-                    self.adjust_brightness(vol_dir * 5);
+                if let Some(HitAction::VerticalBrightnessBar(monitor_idx)) = hovered_hit {
+                    self.adjust_brightness(monitor_idx, vol_dir * 5);
                     return;
                 }
                 if let Some(HitAction::SessionVolumeBar(pid)) = hovered_hit {
@@ -2155,18 +2330,34 @@ impl IslandInner {
                     // When App Sessions exceeds 4 rows, vertical scrolling scrolls the list smoothly.
                 }
 
+                let list_delta = self.list_wheel_step(delta);
                 match active_tab {
+                    IslandTab::Controls => {
+                        if vpn_len > 2 {
+                            if let Some(next) = scroll_list_offset(
+                                self.vpn_offset,
+                                vpn_len,
+                                2,
+                                list_delta,
+                                reverse_scroll,
+                                1,
+                            ) {
+                                self.vpn_offset = next;
+                                self.local_dirty = true;
+                            }
+                        }
+                    }
                     IslandTab::Notifications => {
-                        if let Some(next) = scroll_list_offset(
-                            self.notif_offset,
-                            notif_len,
-                            4,
-                            delta,
-                            reverse_scroll,
-                            1,
-                        ) {
-                            self.notif_offset = next;
-                            self.local_dirty = true;
+                        let max_s = self.notif_max_scroll_y.get();
+                        if max_s > 0.5 && delta != 0 {
+                            let notches = (delta as f32) / 120.0;
+                            let step = 44.0 * dpi_scale;
+                            let dir = if reverse_scroll { 1.0 } else { -1.0 };
+                            let next = (self.notif_scroll_y + notches * dir * step).clamp(0.0, max_s);
+                            if (next - self.notif_scroll_y).abs() > 0.1 {
+                                self.notif_scroll_y = next;
+                                self.local_dirty = true;
+                            }
                         }
                     }
                     IslandTab::Files if !self.show_qr => {
@@ -2174,7 +2365,7 @@ impl IslandInner {
                             self.files_offset,
                             files_len,
                             4,
-                            delta,
+                            list_delta,
                             reverse_scroll,
                             1,
                         ) {
@@ -2183,20 +2374,25 @@ impl IslandInner {
                         }
                     }
                     IslandTab::Clipboard => {
-                        let (per_page, step_size) = match clip_view_mode {
-                            ClipboardViewMode::Cards => (3usize, 1usize),
-                            ClipboardViewMode::Compact => (6usize, 2usize),
-                        };
-                        if let Some(next) = scroll_list_offset(
-                            self.clip_offset,
-                            clip_filtered_len,
-                            per_page,
-                            delta,
-                            reverse_scroll,
-                            step_size,
-                        ) {
-                            self.clip_offset = next;
-                            self.local_dirty = true;
+                        // Vertical pixel scroll. Precision touchpads emit dozens of small
+                        // deltas per swipe, so the step is proportional to the delta (not
+                        // one fixed page per message), each message is capped at one notch,
+                        // and the glide target may only lead the visible position by a
+                        // bounded distance: a short 1cm swipe moves about one row.
+                        let max_s = self.clip_max_scroll_y.get();
+                        if max_s > 0.5 && delta != 0 {
+                            let notches = (delta as f32 / 120.0).clamp(-1.0, 1.0);
+                            let step = CLIP_WHEEL_STEP_PX * dpi_scale;
+                            let lead_cap = CLIP_WHEEL_MAX_LEAD_PX * dpi_scale;
+                            let dir = if reverse_scroll { 1.0 } else { -1.0 };
+                            let base = self.clip_scroll_target.unwrap_or(self.clip_scroll_y);
+                            let next = (base + notches * dir * step)
+                                .clamp(self.clip_scroll_y - lead_cap, self.clip_scroll_y + lead_cap)
+                                .clamp(0.0, max_s);
+                            if (next - base).abs() > 0.05 {
+                                self.clip_scroll_target = Some(next);
+                                self.local_dirty = true;
+                            }
                         }
                     }
                     IslandTab::System => {
@@ -2206,7 +2402,7 @@ impl IslandInner {
                             SysSubTab::Ports => port_len,
                         };
                         if let Some(next) =
-                            scroll_list_offset(self.sys_offset, total, 5, delta, reverse_scroll, 1)
+                            scroll_list_offset(self.sys_offset, total, 5, list_delta, reverse_scroll, 1)
                         {
                             self.sys_offset = next;
                             self.local_dirty = true;
@@ -2217,7 +2413,7 @@ impl IslandInner {
                             self.agents_offset,
                             agents_len.saturating_sub(1),
                             2,
-                            delta,
+                            list_delta,
                             reverse_scroll,
                             1,
                         ) {
@@ -2230,7 +2426,7 @@ impl IslandInner {
                             self.mixer_offset,
                             sessions_len,
                             4,
-                            delta,
+                            list_delta,
                             reverse_scroll,
                             1,
                         ) {
@@ -2243,7 +2439,7 @@ impl IslandInner {
                             self.downloads_offset,
                             downloads_len,
                             4,
-                            delta,
+                            list_delta,
                             reverse_scroll,
                             1,
                         ) {
@@ -2311,18 +2507,33 @@ impl IslandInner {
         self.local_dirty = true;
     }
 
-    fn adjust_brightness(&mut self, delta_pct: i32) {
-        let next_pct = if let Ok(mut s) = self.state.lock() {
-            let cur = s.stats.brightness_percent.unwrap_or(100) as i32;
-            let next = (cur + delta_pct).clamp(0, 100) as u32;
-            s.stats.brightness_percent = Some(next);
-            s.dirty_island = true;
-            Some(next)
+    fn adjust_brightness(&mut self, monitor_idx: usize, delta_pct: i32) {
+        let req = if let Ok(mut s) = self.state.lock() {
+            if let Some(mon) = s.stats.monitor_brightness.get_mut(monitor_idx) {
+                let next = (mon.percent as i32 + delta_pct).clamp(0, 100) as u32;
+                mon.percent = next;
+                let dev = mon.device_name.clone();
+                if mon.is_primary || monitor_idx == 0 {
+                    s.stats.brightness_percent = Some(next);
+                }
+                s.dirty_island = true;
+                Some((Some(dev), next))
+            } else {
+                let cur = s.stats.brightness_percent.unwrap_or(100) as i32;
+                let next = (cur + delta_pct).clamp(0, 100) as u32;
+                s.stats.brightness_percent = Some(next);
+                s.dirty_island = true;
+                Some((None, next))
+            }
         } else {
             None
         };
-        if let Some(pct) = next_pct {
-            brightness::request_set(pct);
+        if let Some((dev_opt, pct)) = req {
+            if let Some(dev) = dev_opt {
+                brightness::request_set_for(&dev, pct);
+            } else {
+                brightness::request_set(pct);
+            }
             self.local_dirty = true;
         }
     }
@@ -2370,7 +2581,7 @@ impl IslandInner {
                 ((mouse_x - x) / w.max(1.0)).clamp(0.0, 1.0)
             }
             DragTarget::VerticalMasterVolume { y, h }
-            | DragTarget::VerticalBrightness { y, h } => {
+            | DragTarget::VerticalBrightness { y, h, .. } => {
                 (1.0 - (mouse_y - y) / h.max(1.0)).clamp(0.0, 1.0)
             }
         };
@@ -2391,11 +2602,21 @@ impl IslandInner {
                     s.dirty_island = true;
                     s.dirty_taskbar = true;
                 }
-                DragTarget::VerticalBrightness { .. } => {
+                DragTarget::VerticalBrightness { monitor_idx, .. } => {
                     let pct = (ratio * 100.0).round().clamp(0.0, 100.0) as u32;
-                    s.stats.brightness_percent = Some(pct);
-                    s.dirty_island = true;
-                    brightness::request_set(pct);
+                    if let Some(mon) = s.stats.monitor_brightness.get_mut(monitor_idx) {
+                        mon.percent = pct;
+                        let dev = mon.device_name.clone();
+                        if mon.is_primary || monitor_idx == 0 {
+                            s.stats.brightness_percent = Some(pct);
+                        }
+                        s.dirty_island = true;
+                        brightness::request_set_for(&dev, pct);
+                    } else {
+                        s.stats.brightness_percent = Some(pct);
+                        s.dirty_island = true;
+                        brightness::request_set(pct);
+                    }
                 }
                 DragTarget::SessionVolume { pid, .. } => {
                     if let Some(sess) = s.audio.sessions.iter_mut().find(|a| a.pid == pid) {
@@ -2414,13 +2635,11 @@ impl IslandInner {
     fn execute_action(&mut self, action: HitAction) {
         match action {
             HitAction::ExpandIsland => {
-                let force_stealth = self
-                    .state
-                    .lock()
-                    .ok()
-                    .is_some_and(|s| {
-                        is_force_stealth(&s.config, s.fullscreen_detected, s.maximized_detected)
-                    });
+                let my_key = self.monitor_key();
+                let force_stealth = self.state.lock().ok().is_some_and(|s| {
+                    let st = s.monitor_state(my_key);
+                    is_force_stealth(&s.config, st.fullscreen, st.maximized)
+                });
                 self.select_tab_for_collapsed_event(force_stealth);
                 self.set_expanded(true, false);
             }
@@ -2429,6 +2648,15 @@ impl IslandInner {
             }
             HitAction::DismissNotice => {
                 notifications::dismiss_active_notice(&self.state);
+            }
+            HitAction::ExpandToTab(tab) => {
+                if let Ok(mut s) = self.state.lock() {
+                    s.active_tab = tab;
+                    s.dirty_island = true;
+                }
+                self.local_tab = tab;
+                self.snap_cache = None;
+                self.set_expanded(true, true);
             }
             HitAction::SelectTab(tab) => {
                 if let Ok(mut s) = self.state.lock() {
@@ -2531,10 +2759,11 @@ impl IslandInner {
                 quick_tools::trigger_screenshot_snip();
             }
             HitAction::PickColor => {
+                let my_key = self.monitor_key();
                 self.set_expanded(false, false);
                 if let Ok(mut s) = self.state.lock() {
                     s.request_color_picker = true;
-                    s.island_expanded = false;
+                    s.set_island_expanded_for(my_key, false);
                     s.dirty_island = true;
                 }
             }
@@ -2556,6 +2785,12 @@ impl IslandInner {
                     }
                     s.mark_all_dirty();
                 }
+            }
+            HitAction::ToggleVpn(name) => {
+                vpn::toggle_vpn_async(self.state.clone(), name);
+            }
+            HitAction::OpenVpnSettings => {
+                vpn::open_vpn_settings();
             }
             HitAction::ToggleMicMute => {
                 if let Ok(mut s) = self.state.lock() {
@@ -2603,13 +2838,25 @@ impl IslandInner {
                 notifications::dismiss_by_id(&self.state, id);
             }
             HitAction::ClearAllNotifications => {
-                self.notif_offset = 0;
+                self.notif_scroll_y = 0.0;
+                self.notif_app_filter = None;
                 notifications::clear_all(&self.state);
             }
-            HitAction::NotifPage(delta) => {
-                let total = self.state.lock().map(|s| s.notifications.len()).unwrap_or(0);
-                let max_off = total.saturating_sub(4);
-                self.notif_offset = (self.notif_offset as i32 + delta).clamp(0, max_off as i32) as usize;
+            HitAction::SetNotifAppFilter(app) => {
+                if self.notif_app_filter != app {
+                    self.notif_app_filter = app;
+                    self.notif_scroll_y = 0.0;
+                    self.local_dirty = true;
+                }
+            }
+            HitAction::ToggleNotifViewMode => {
+                self.notif_scroll_y = 0.0;
+                if let Ok(mut s) = self.state.lock() {
+                    s.config.notification_view_mode = s.config.notification_view_mode.toggle();
+                    let _ = s.config.save();
+                    s.dirty_island = true;
+                }
+                self.local_dirty = true;
             }
             HitAction::OpenShelfFile(idx) => {
                 let path = self
@@ -2683,7 +2930,7 @@ impl IslandInner {
                     .and_then(|mut s| s.promote_clipboard_item(idx));
                 if let Some(it) = item {
                     let _ = crate::services::clipboard::copy_clipboard_item(&it);
-                    self.clip_offset = 0;
+                    self.reset_clip_scroll();
                     self.local_dirty = true;
                     notifications::push_toast(
                         &self.state,
@@ -2703,7 +2950,7 @@ impl IslandInner {
                 }
             }
             HitAction::ClearClipboard => {
-                self.clip_offset = 0;
+                self.reset_clip_scroll();
                 if let Ok(mut s) = self.state.lock() {
                     let filter = self.clip_filter;
                     match filter {
@@ -2714,36 +2961,15 @@ impl IslandInner {
                 }
                 self.local_dirty = true;
             }
-            HitAction::ClipPage(delta) => {
-                let (total, view_mode) = self
-                    .state
-                    .lock()
-                    .map(|s| {
-                        let n = s
-                            .clipboard
-                            .iter()
-                            .filter(|c| self.clip_filter.matches(c))
-                            .count();
-                        (n, s.config.clipboard_view_mode)
-                    })
-                    .unwrap_or((0, ClipboardViewMode::Cards));
-                let per_page = match view_mode {
-                    ClipboardViewMode::Cards => 3usize,
-                    ClipboardViewMode::Compact => 6usize,
-                };
-                let max_off = total.saturating_sub(per_page);
-                self.clip_offset = (self.clip_offset as i32 + delta).clamp(0, max_off as i32) as usize;
-                self.local_dirty = true;
-            }
             HitAction::SetClipboardFilter(f) => {
                 if self.clip_filter != f {
                     self.clip_filter = f;
-                    self.clip_offset = 0;
+                    self.reset_clip_scroll();
                     self.local_dirty = true;
                 }
             }
             HitAction::ToggleClipboardViewMode => {
-                self.clip_offset = 0;
+                self.reset_clip_scroll();
                 if let Ok(mut s) = self.state.lock() {
                     s.config.clipboard_view_mode = s.config.clipboard_view_mode.toggle();
                     let _ = s.config.save();
@@ -2999,7 +3225,7 @@ impl IslandInner {
             HitAction::MediaSeekBar
             | HitAction::MasterVolumeBar
             | HitAction::VerticalMasterVolumeBar
-            | HitAction::VerticalBrightnessBar
+            | HitAction::VerticalBrightnessBar(_)
             | HitAction::SessionVolumeBar(_) => {}
         }
     }
@@ -3024,17 +3250,11 @@ unsafe extern "system" fn island_wnd_proc(
             match msg {
                 WM_NCHITTEST => {
                     if !inner.expanded && inner.openness.value < STEALTH_SWITCH_OPENNESS {
-                        let force_stealth = inner
-                            .state
-                            .lock()
-                            .ok()
-                            .is_some_and(|s| {
-                                is_force_stealth(
-                                    &s.config,
-                                    s.fullscreen_detected,
-                                    s.maximized_detected,
-                                )
-                            });
+                        let my_key = inner.monitor_key();
+                        let force_stealth = inner.state.lock().ok().is_some_and(|s| {
+                            let st = s.monitor_state(my_key);
+                            is_force_stealth(&s.config, st.fullscreen, st.maximized)
+                        });
                         if force_stealth {
                             return LRESULT(HTTRANSPARENT as isize);
                         }
@@ -3100,18 +3320,12 @@ unsafe extern "system" fn island_wnd_proc(
                     return LRESULT(0);
                 }
                 WM_APP_FG_SWITCH => {
-                    let (is_fs, is_max) = crate::win32::dpi::detect_foreground_state();
-                    let mut fg_changed = false;
-                    if let Ok(mut s) = inner.state.lock() {
-                        if s.fullscreen_detected != is_fs || s.maximized_detected != is_max {
-                            s.fullscreen_detected = is_fs;
-                            s.maximized_detected = is_max;
-                            s.dirty_island = true;
-                            s.dirty_taskbar = true;
-                            s.dirty_overlay = true;
-                            fg_changed = true;
-                        }
-                    }
+                    let states = crate::win32::dpi::detect_all_monitor_states();
+                    let fg_changed = inner
+                        .state
+                        .lock()
+                        .map(|mut s| s.update_monitor_states(states))
+                        .unwrap_or(false);
                     if fg_changed {
                         inner.local_dirty = true;
                     }
@@ -3430,6 +3644,11 @@ fn classify_wheel_zone(
     }
 }
 
+/// Clipboard wheel tuning (logical px): distance per full wheel notch and the
+/// furthest the glide target may run ahead of the visible scroll position.
+const CLIP_WHEEL_STEP_PX: f32 = 40.0;
+const CLIP_WHEEL_MAX_LEAD_PX: f32 = 96.0;
+
 fn scroll_list_offset(
     current: usize,
     total: usize,
@@ -3562,6 +3781,47 @@ fn target_tab_for_collapsed_state(s: &SharedState) -> Option<IslandTab> {
     }
 }
 
+/// Measure the exact logical height needed for a hovered app notification banner using
+/// DirectWrite text layout at the real rendered pixel width. Divides by `dpi_scale * size_scale`
+/// so `final_h = bh * size_scale` never shrinks below the measured pixel height even when
+/// `size_percent < 100`, and clamps to `108.0..=300.0` so hover always expands visibly.
+pub(super) fn measure_hovered_notif_banner_height(
+    engine: &D2dEngine,
+    font: &str,
+    title: &str,
+    subtitle: &str,
+    inner_w_px: f32,
+    dpi_scale: f32,
+    size_scale: f32,
+) -> f32 {
+    let dpi = dpi_scale.max(0.5);
+    let sz_sc = size_scale.max(0.5);
+    let has_group = !title.is_empty() && !subtitle.is_empty();
+    let title_px = if has_group {
+        engine
+            .measure_text_wrapped(title, font, 10.5 * dpi, false, inner_w_px)
+            .1
+            .max(14.0 * dpi)
+            + 4.0 * dpi
+    } else {
+        0.0
+    };
+    let body_text = if !subtitle.is_empty() { subtitle } else { title };
+    let body_px = if !body_text.is_empty() {
+        engine
+            .measure_text_wrapped(body_text, font, 12.5 * dpi, false, inner_w_px)
+            .1
+            .max(18.0 * dpi)
+    } else {
+        18.0 * dpi
+    };
+    let header_px = 24.0 * dpi;
+    let footer_hint_px = 16.0 * dpi;
+    let padding_px = 14.0 * dpi;
+    let req_h_px = header_px + title_px + body_px + footer_hint_px + padding_px;
+    (req_h_px / (dpi * sz_sc)).clamp(108.0, 300.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3684,6 +3944,55 @@ mod tests {
         assert_eq!(
             target_tab_for_collapsed_state(&s),
             Some(IslandTab::Notifications)
+        );
+    }
+
+    #[test]
+    fn notification_banner_height_expands_for_long_multiline_text() {
+        let engine = D2dEngine::new().expect("Direct2D/DirectWrite engine should initialize");
+        let font = "Segoe UI";
+        let unhovered_h = 80.0;
+
+        let short_h =
+            measure_hovered_notif_banner_height(&engine, font, "Telegram", "Hey!", 396.0, 1.0, 1.0);
+        assert!(
+            short_h >= 108.0 && short_h > unhovered_h + 25.0,
+            "hovered short notification should expand visibly above {unhovered_h}, got {short_h}"
+        );
+
+        let long_msg = "This is a much longer notification message with multiple sentences that should wrap across several lines so the user can read the entire notification without clicking away or opening the tab.\nSecond paragraph with more details about the build and deployment status.";
+        let long_h = measure_hovered_notif_banner_height(
+            &engine,
+            font,
+            "DevOps Group",
+            long_msg,
+            396.0,
+            1.0,
+            1.0,
+        );
+        assert!(
+            long_h > short_h && long_h <= 300.0,
+            "long multiline notification should expand above short_h={short_h}, got {long_h}"
+        );
+
+        // Even when size_percent < 100 (e.g. 0.8), final_h = bh * size_scale stays >= measured px
+        let scaled_h = measure_hovered_notif_banner_height(
+            &engine,
+            font,
+            "DevOps Group",
+            long_msg,
+            310.0,
+            1.0,
+            0.8,
+        );
+        assert!(scaled_h * 0.8 >= 108.0 * 0.8);
+
+        let huge_msg = "line\n".repeat(30);
+        let huge_h =
+            measure_hovered_notif_banner_height(&engine, font, "Group", &huge_msg, 396.0, 1.0, 1.0);
+        assert!(
+            (huge_h - 300.0).abs() < 0.01,
+            "huge notification should clamp to 300.0, got {huge_h}"
         );
     }
 }

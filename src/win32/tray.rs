@@ -137,6 +137,126 @@ fn build_nid(hwnd: HWND, callback_msg: u32, hicon: HICON, tip: &str) -> NOTIFYIC
     nid
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundAppAction {
+    Open,
+    OpenFolder,
+    Quit,
+}
+
+unsafe fn track_popup_menu_at_cursor(hwnd: HWND, menu: windows::Win32::UI::WindowsAndMessaging::HMENU) -> u32 {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    // Win32 requirement so clicking outside properly dismisses the popup menu.
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    cmd
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardItemAction {
+    Copy,
+    TogglePin,
+    ExtractText,
+    OpenFileLocation,
+    Delete,
+}
+
+/// Right-click menu for a clipboard history card.
+pub fn show_clipboard_item_menu(
+    hwnd: HWND,
+    pinned: bool,
+    is_image: bool,
+    is_file: bool,
+) -> Option<ClipboardItemAction> {
+    const CMD_COPY: u32 = 3001;
+    const CMD_PIN: u32 = 3002;
+    const CMD_OCR: u32 = 3003;
+    const CMD_FOLDER: u32 = 3004;
+    const CMD_DELETE: u32 = 3005;
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, CMD_COPY as usize, w!("Copy"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_PIN as usize,
+            if pinned { w!("Unpin") } else { w!("Pin (keep on Clear)") },
+        );
+        if is_image {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OCR as usize, w!("Extract text (OCR)"));
+        }
+        if is_file {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_FOLDER as usize, w!("Open file location"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_DELETE as usize, w!("Delete from history"));
+        let cmd = track_popup_menu_at_cursor(hwnd, menu);
+        let _ = DestroyMenu(menu);
+        match cmd {
+            CMD_COPY => Some(ClipboardItemAction::Copy),
+            CMD_PIN => Some(ClipboardItemAction::TogglePin),
+            CMD_OCR => Some(ClipboardItemAction::ExtractText),
+            CMD_FOLDER => Some(ClipboardItemAction::OpenFileLocation),
+            CMD_DELETE => Some(ClipboardItemAction::Delete),
+            _ => None,
+        }
+    }
+}
+
+/// Display a native Win32 context menu for a third-party Background App at the cursor.
+pub fn show_background_app_menu(
+    hwnd: HWND,
+    app_name: &str,
+    has_exe: bool,
+) -> Option<BackgroundAppAction> {
+    const CMD_BG_OPEN: u32 = 2001;
+    const CMD_BG_FOLDER: u32 = 2002;
+    const CMD_BG_QUIT: u32 = 2003;
+
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let label = if app_name.trim().is_empty() {
+            "App"
+        } else {
+            app_name.trim()
+        };
+        let open_w = to_wide(&format!("Open {label}"));
+        let quit_w = to_wide(&format!("Quit {label}"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_BG_OPEN as usize, PCWSTR(open_w.as_ptr()));
+        if has_exe {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_BG_FOLDER as usize,
+                w!("Open File Location"),
+            );
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_BG_QUIT as usize, PCWSTR(quit_w.as_ptr()));
+
+        let cmd = track_popup_menu_at_cursor(hwnd, menu);
+        let _ = DestroyMenu(menu);
+
+        match cmd {
+            CMD_BG_OPEN => Some(BackgroundAppAction::Open),
+            CMD_BG_FOLDER => Some(BackgroundAppAction::OpenFolder),
+            CMD_BG_QUIT => Some(BackgroundAppAction::Quit),
+            _ => None,
+        }
+    }
+}
+
 /// Display the NotchMonard context menu at the current cursor position and return the selected `TrayAction`.
 pub fn show_tray_menu(hwnd: HWND, config: &AppConfig) -> Option<TrayAction> {
     unsafe {
@@ -228,22 +348,7 @@ pub fn show_tray_menu(hwnd: HWND, config: &AppConfig) -> Option<TrayAction> {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit NotchMonard"));
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-
-        // Win32 requirement so clicking outside properly dismisses the tray popup menu.
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        )
-        .0 as u32;
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let cmd = track_popup_menu_at_cursor(hwnd, menu);
 
         // Destroying the parent menu also destroys its attached submenu (`pos_sub`).
         let _ = DestroyMenu(menu);

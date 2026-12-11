@@ -1,4 +1,6 @@
+pub mod files;
 pub mod indexer;
+pub mod recent;
 pub mod render;
 
 use std::cell::RefCell;
@@ -7,7 +9,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -30,7 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{FontChoice, PinnedApp, SurfaceStyle};
-use crate::services::{notifications, quick_tools};
+use crate::services::quick_tools::{self, PowerCommand};
+use crate::services::notifications;
 use crate::state::{AppState, NoticeKind};
 use crate::ui::icons::IconId;
 use crate::win32::d2d::{D2dEngine, LayeredSurface};
@@ -78,6 +82,10 @@ pub(super) enum QuickActionId {
     FileExplorer,
     WindowsTerminal,
     QuitApp,
+    Sleep,
+    Restart,
+    ShutDown,
+    SignOut,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,24 +179,60 @@ pub(super) const ALL_QUICK_ACTIONS: &[QuickActionSpec] = &[
         id: QuickActionId::QuitApp,
         title: "Quit NotchMonard",
         short_hint: "Exit",
-        keywords: "exit close shutdown quit app",
+        keywords: "exit close quit app notchmonard",
         icon: IconId::Close,
+    },
+    QuickActionSpec {
+        id: QuickActionId::Sleep,
+        title: "Sleep",
+        short_hint: "Sleep",
+        keywords: "suspend standby power sleep",
+        icon: IconId::Moon,
+    },
+    QuickActionSpec {
+        id: QuickActionId::Restart,
+        title: "Restart",
+        short_hint: "Reboot",
+        keywords: "reboot restart power",
+        icon: IconId::Restart,
+    },
+    QuickActionSpec {
+        id: QuickActionId::ShutDown,
+        title: "Shut down",
+        short_hint: "Power",
+        keywords: "shutdown power off turn off",
+        icon: IconId::Power,
+    },
+    QuickActionSpec {
+        id: QuickActionId::SignOut,
+        title: "Sign out",
+        short_hint: "Log off",
+        keywords: "logoff logout sign out user session",
+        icon: IconId::Lock,
     },
 ];
 
-pub(super) const FEATURED_QUICK_ACTIONS: &[QuickActionId] = &[
-    QuickActionId::OpenSettings,
-    QuickActionId::KeepAwake,
-    QuickActionId::ScreenSnip,
-    QuickActionId::ColorPicker,
-    QuickActionId::ToggleDarkMode,
-    QuickActionId::LockPc,
-];
+/// Power actions that end the session: they need a second click within
+/// `POWER_CONFIRM_WINDOW` (from the footer buttons or from search + Enter).
+pub(super) fn power_command_for(id: QuickActionId) -> Option<PowerCommand> {
+    match id {
+        QuickActionId::Sleep => Some(PowerCommand::Sleep),
+        QuickActionId::Restart => Some(PowerCommand::Restart),
+        QuickActionId::ShutDown => Some(PowerCommand::ShutDown),
+        QuickActionId::SignOut => Some(PowerCommand::SignOut),
+        _ => None,
+    }
+}
+
+pub(super) const POWER_CONFIRM_WINDOW: Duration = Duration::from_millis(3500);
+const RECENT_MAX: usize = 6;
 
 #[derive(Debug, Clone)]
 pub(super) enum SearchTarget {
     QuickAction(QuickActionId),
     LaunchPath { path: String },
+    /// Copy a text result (calculator) to the clipboard.
+    CopyText(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +240,11 @@ pub(super) enum SearchCategory {
     Action,
     Pinned,
     App,
+    Calc,
+    Setting,
+    File,
+    Folder,
+    Web,
 }
 
 impl SearchCategory {
@@ -204,6 +253,11 @@ impl SearchCategory {
             SearchCategory::Action => "Action",
             SearchCategory::Pinned => "Pinned",
             SearchCategory::App => "App",
+            SearchCategory::Calc => "Calc",
+            SearchCategory::Setting => "Setting",
+            SearchCategory::File => "File",
+            SearchCategory::Folder => "Folder",
+            SearchCategory::Web => "Web",
         }
     }
 }
@@ -224,6 +278,8 @@ pub(super) enum HitAction {
     QuickAction(QuickActionId),
     OpenWindowsStart,
     SelectSearchRow(usize),
+    /// Open a recent file (its `.lnk` in the shell Recent folder).
+    OpenRecent(String),
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +295,7 @@ pub(super) struct RenderConfigSig {
     pub(super) higher_contrast: bool,
     pub(super) keep_awake: bool,
     pub(super) pinned_len: usize,
+    pub(super) stats_sig: (u8, u8, u8),
 }
 
 struct StartMenuInner {
@@ -278,6 +335,19 @@ struct StartMenuInner {
     pub(super) shared_index: Arc<Mutex<Vec<IndexedApp>>>,
     pub(super) index_ready: Arc<AtomicBool>,
     pub(super) indexer_stop: Arc<AtomicBool>,
+
+    /// Names of files/folders in the user's folders, for Start search.
+    pub(super) file_index: Arc<Vec<files::FileEntry>>,
+    pub(super) shared_files: files::SharedFileIndex,
+    pub(super) files_building: Arc<AtomicBool>,
+    pub(super) files_built_at: Option<Instant>,
+
+    /// Recent files shown on the home screen (refreshed every time the menu opens).
+    pub(super) recent_items: Vec<recent::RecentItem>,
+    /// Shell icons for pinned apps / recent files, keyed by lowercase path.
+    pub(super) icon_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>>,
+    /// A session-ending power action waiting for its confirmation click.
+    pub(super) power_armed: Option<(QuickActionId, Instant)>,
 }
 
 /// Sleek, minimal NotchMonard Mini Start & Quick Search Launcher rendered via Direct2D `LayeredSurface`.
@@ -328,6 +398,13 @@ impl StartMenuWindow {
             Arc::clone(&index_ready),
             Arc::clone(&indexer_stop),
         );
+        let shared_files: files::SharedFileIndex = Arc::new(Mutex::new(None));
+        let files_building = Arc::new(AtomicBool::new(false));
+        files::spawn_file_indexer(
+            Arc::clone(&shared_files),
+            Arc::clone(&files_building),
+            Arc::clone(&indexer_stop),
+        );
 
         let now = Instant::now();
         let inner = Rc::new(RefCell::new(StartMenuInner {
@@ -362,6 +439,13 @@ impl StartMenuWindow {
             shared_index,
             index_ready,
             indexer_stop,
+            file_index: Arc::new(Vec::new()),
+            shared_files,
+            files_building,
+            files_built_at: None,
+            recent_items: Vec::new(),
+            icon_cache: HashMap::new(),
+            power_armed: None,
         }));
 
         unsafe {
@@ -416,6 +500,9 @@ impl StartMenuWindow {
         let hwnd = {
             let mut inner = self.inner.borrow_mut();
             inner.sync_indexed_apps();
+            inner.refresh_file_index_if_stale();
+            inner.recent_items = recent::load_recent_items(RECENT_MAX);
+            inner.power_armed = None;
             inner.query.clear();
             inner.selected_idx = 0;
             inner.scroll_offset = 0;
@@ -488,6 +575,15 @@ impl StartMenuWindow {
             return;
         }
 
+        if inner
+            .power_armed
+            .map(|(_, at)| at.elapsed() >= POWER_CONFIRM_WINDOW)
+            .unwrap_or(false)
+        {
+            inner.power_armed = None;
+            inner.local_dirty = true;
+        }
+
         if inner.last_blink_at.elapsed().as_millis() >= CURSOR_BLINK_MS {
             inner.cursor_on = !inner.cursor_on;
             inner.last_blink_at = Instant::now();
@@ -525,7 +621,33 @@ impl Drop for StartMenuWindow {
 }
 
 impl StartMenuInner {
+    /// Rebuild the file index in the background when it is older than
+    /// `files::REFRESH_AFTER` (the menu keeps using the old one meanwhile).
+    fn refresh_file_index_if_stale(&mut self) {
+        let stale = self
+            .files_built_at
+            .map(|t| t.elapsed() >= files::REFRESH_AFTER)
+            .unwrap_or(false);
+        if stale {
+            self.files_built_at = Some(Instant::now());
+            files::spawn_file_indexer(
+                Arc::clone(&self.shared_files),
+                Arc::clone(&self.files_building),
+                Arc::clone(&self.indexer_stop),
+            );
+        }
+    }
+
     fn sync_indexed_apps(&mut self) {
+        let fresh_files = self.shared_files.lock().ok().and_then(|mut g| g.take());
+        if let Some(files) = fresh_files {
+            self.file_index = files;
+            self.files_built_at = Some(Instant::now());
+            self.results_dirty = true;
+            if self.visible && !self.query.trim().is_empty() {
+                self.local_dirty = true;
+            }
+        }
         if self.index_ready.swap(false, Ordering::AcqRel) {
             if let Ok(guard) = self.shared_index.lock() {
                 self.indexed_apps = guard.clone();
@@ -544,6 +666,7 @@ impl StartMenuInner {
             higher_contrast: s.config.higher_contrast_text,
             keep_awake: s.keep_awake_active,
             pinned_len: s.config.taskbar_pinned_apps.len(),
+            stats_sig: stats_signature(&s.stats),
         })
     }
 
@@ -571,7 +694,8 @@ impl StartMenuInner {
             return;
         }
         self.results_dirty = false;
-        self.cached_results = build_search_results(&self.query, pinned_apps, &self.indexed_apps);
+        self.cached_results =
+            build_search_results(&self.query, pinned_apps, &self.indexed_apps, &self.file_index);
         if self.cached_results.is_empty() {
             self.selected_idx = 0;
             self.scroll_offset = 0;
@@ -682,14 +806,11 @@ impl StartMenuInner {
             }
             x if x == VK_RETURN.0 => {
                 if !self.query.trim().is_empty() {
-                    self.cached_results.get(self.selected_idx).map(|entry| {
-                        match &entry.target {
-                            SearchTarget::QuickAction(id) => HitAction::QuickAction(*id),
-                            SearchTarget::LaunchPath { path } => {
-                                HitAction::LaunchPath(path.clone())
-                            }
-                        }
-                    })
+                    // Same path as clicking the row (handles power confirmation,
+                    // calculator copy, settings / web links).
+                    self.cached_results
+                        .get(self.selected_idx)
+                        .map(|_| HitAction::SelectSearchRow(self.selected_idx))
                 } else {
                     None
                 }
@@ -803,14 +924,70 @@ impl StartMenuInner {
             HitAction::SelectSearchRow(idx) => {
                 let entry = self.cached_results.get(idx)?;
                 match &entry.target {
-                    SearchTarget::QuickAction(id) => Some(ResolvedExec::QuickAction(*id)),
+                    SearchTarget::QuickAction(id) => {
+                        let id = *id;
+                        self.confirm_quick_action(id)
+                    }
                     SearchTarget::LaunchPath { path } => Some(ResolvedExec::LaunchPath(path.clone())),
+                    SearchTarget::CopyText(text) => Some(ResolvedExec::CopyText(text.clone())),
                 }
             }
             HitAction::LaunchPath(path) => Some(ResolvedExec::LaunchPath(path)),
-            HitAction::QuickAction(id) => Some(ResolvedExec::QuickAction(id)),
+            HitAction::OpenRecent(path) => Some(ResolvedExec::LaunchPath(path)),
+            HitAction::QuickAction(id) => self.confirm_quick_action(id),
             HitAction::OpenWindowsStart => Some(ResolvedExec::OpenWindowsStart),
         }
+    }
+
+    /// Session-ending power actions run only on a second activation within
+    /// `POWER_CONFIRM_WINDOW`; the first one arms the button and keeps the menu open.
+    fn confirm_quick_action(&mut self, id: QuickActionId) -> Option<ResolvedExec> {
+        if power_command_for(id).is_none() || id == QuickActionId::Sleep {
+            return Some(ResolvedExec::QuickAction(id));
+        }
+        let armed = matches!(self.power_armed, Some((a, at)) if a == id && at.elapsed() < POWER_CONFIRM_WINDOW);
+        if armed {
+            self.power_armed = None;
+            Some(ResolvedExec::QuickAction(id))
+        } else {
+            self.power_armed = Some((id, Instant::now()));
+            self.local_dirty = true;
+            None
+        }
+    }
+
+    /// File-type icon for a recent file name (cached per extension).
+    pub(super) fn cached_type_icon(&mut self, file_name: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let ext = std::path::Path::new(file_name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let key = format!("type:.{ext}");
+        if let Some(hit) = self.icon_cache.get(&key) {
+            return hit.clone();
+        }
+        let icon = crate::win32::taskbar_ctrl::extract_file_type_icon_rgba(&format!("file.{ext}"));
+        if self.icon_cache.len() > 96 {
+            self.icon_cache.clear();
+        }
+        self.icon_cache.insert(key, icon.clone());
+        icon
+    }
+    /// Shell icon for `path`, extracted once and cached (bounded).
+    pub(super) fn cached_icon(&mut self, path: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let key = path.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.icon_cache.get(&key) {
+            return hit.clone();
+        }
+        let icon = crate::win32::taskbar_ctrl::extract_path_icon_rgba(path);
+        if self.icon_cache.len() > 256 {
+            self.icon_cache.clear();
+        }
+        self.icon_cache.insert(key, icon.clone());
+        icon
     }
 }
 
@@ -820,6 +997,7 @@ pub(super) fn quick_action_spec(id: QuickActionId) -> Option<&'static QuickActio
 
 enum ResolvedExec {
     LaunchPath(String),
+    CopyText(String),
     QuickAction(QuickActionId),
     OpenWindowsStart,
 }
@@ -849,6 +1027,11 @@ fn execute_resolved(cell: &RefCell<StartMenuInner>, exec: ResolvedExec) {
         }
         ResolvedExec::OpenWindowsStart => {
             open_windows_start_menu();
+        }
+        ResolvedExec::CopyText(text) => {
+            if crate::services::clipboard::set_clipboard_text(&text).is_ok() {
+                notifications::push_toast(&state, "Copied", text, None, NoticeKind::Clipboard);
+            }
         }
         ResolvedExec::QuickAction(id) => execute_quick_action(id, &state),
     }
@@ -959,7 +1142,25 @@ fn execute_quick_action(id: QuickActionId, state: &AppState) {
                 PostQuitMessage(0);
             }
         }
+        QuickActionId::Sleep
+        | QuickActionId::Restart
+        | QuickActionId::ShutDown
+        | QuickActionId::SignOut => {
+            if let Some(cmd) = power_command_for(id) {
+                quick_tools::run_power_command(cmd);
+            }
+        }
     }
+}
+
+/// Coarse system-glance signature so the Start home redraws when the shown
+/// CPU / RAM / disk percentages change (whole percents, not every sample).
+pub(super) fn stats_signature(st: &crate::state::SystemStats) -> (u8, u8, u8) {
+    (
+        st.cpu_percent.clamp(0.0, 100.0) as u8,
+        st.ram_percent.clamp(0.0, 100.0) as u8,
+        st.disk_percent.clamp(0.0, 100.0) as u8,
+    )
 }
 
 fn pop_last_word(s: &mut String) {

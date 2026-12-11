@@ -139,6 +139,115 @@ impl D2dEngine {
         &self.wic
     }
 
+    fn build_text_format(
+        &self,
+        font_family: &str,
+        size: f32,
+        bold: bool,
+        align: TextAlign,
+        wrapped: bool,
+    ) -> Option<IDWriteTextFormat> {
+        let clamped_size = size.max(6.0);
+        let align_id = match align {
+            TextAlign::Left => 0,
+            TextAlign::Center => 1,
+            TextAlign::Right => 2,
+        };
+        let key = TextFormatKey {
+            family: font_family.to_string(),
+            size_bits: clamped_size.to_bits(),
+            bold,
+            align: align_id,
+            wrapped,
+        };
+        if let Some(cached) = self.text_formats.borrow().get(&key) {
+            return Some(cached.clone());
+        }
+
+        let family_w = HSTRING::from(font_family);
+        let locale_w = HSTRING::from("en-us");
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        unsafe {
+            let font_collection = self.custom_fonts.as_ref().filter(|coll| {
+                let mut idx = 0u32;
+                let mut exists = windows::Win32::Foundation::BOOL(0);
+                coll.FindFamilyName(&family_w, &mut idx, &mut exists).is_ok() && exists.as_bool()
+            });
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
+                    &family_w,
+                    font_collection,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    clamped_size,
+                    &locale_w,
+                )
+                .ok()?;
+
+            let h_align = match align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            };
+            let _ = fmt.SetTextAlignment(h_align);
+
+            if wrapped {
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            } else {
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+
+            let mut map = self.text_formats.borrow_mut();
+            if map.len() >= 128 {
+                map.clear();
+            }
+            map.insert(key, fmt.clone());
+            Some(fmt)
+        }
+    }
+
+    /// Measure the word-wrapped `(width, height)` of `text` at a given `max_w` using DirectWrite
+    /// without needing an active render target (used for exact notification banner sizing).
+    pub fn measure_text_wrapped(
+        &self,
+        text: &str,
+        font_family: &str,
+        size: f32,
+        bold: bool,
+        max_w: f32,
+    ) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, 0.0);
+        }
+        let Some(fmt) = self.build_text_format(font_family, size, bold, TextAlign::Left, true)
+        else {
+            return (0.0, 0.0);
+        };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) =
+                self.dwrite
+                    .CreateTextLayout(&utf16, &fmt, max_w.max(1.0), 10_000.0)
+            else {
+                return (0.0, 0.0);
+            };
+            let mut metrics = Default::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                (metrics.width, metrics.height)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+    }
+
     /// Decode an encoded image buffer (PNG, JPEG, BMP, ICO, etc.) into straight-alpha RGBA8 pixels via WIC.
     pub fn decode_image_rgba(&self, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         if bytes.is_empty() {

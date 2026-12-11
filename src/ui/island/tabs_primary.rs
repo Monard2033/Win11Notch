@@ -1,7 +1,9 @@
+use std::cell::Cell;
+
 use crate::config::{
     AppConfig, ClipboardViewMode, MusicBackgroundStyle, MusicProgressStyle, VisualizerStyle,
 };
-use crate::state::{ClipboardItem, IslandTab, TimerMode};
+use crate::state::{ClipboardItem, IslandTab, NotificationItem, TimerMode};
 use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{self, IconId};
 use crate::win32::d2d::{Canvas, TextAlign};
@@ -1179,82 +1181,135 @@ pub(super) fn render_tab_controls(
     state: &RenderSnapshot,
     palette: &SurfacePalette,
     font: &str,
+    vpn_offset: usize,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let gap = 8.0 * scale;
+    let gap = 6.0 * scale;
+    let section_gap = 8.0 * scale;
     let footer_h = 30.0 * scale;
-    let body_h = (h - footer_h - gap).max(90.0 * scale);
+    let body_h = (h - footer_h - section_gap).max(90.0 * scale);
 
-    // Left: Two tall One UI 7 vertical pill controls (interactive Brightness pill + interactive Volume pill)
-    let pill_w = (w * 0.135).clamp(46.0 * scale, 66.0 * scale);
-    let pill_r = (pill_w * 0.44).min(24.0 * scale);
-    let pills_total_w = pill_w * 2.0 + gap;
+    // Rebalanced split:
+    // - Right 2x3 quick-toggle tiles trimmed tightly to icon + label + compact padding
+    // - Left slider zone reserved for up to 3 monitor brightness sliders + 1 master volume slider
+    //   (active sliders expand dynamically in width to fill the reserved zone)
+    let grid_w = (w * 0.535).clamp(216.0 * scale, 252.0 * scale);
+    let sliders_total_w = (w - grid_w - section_gap).max(160.0 * scale);
 
-    // Pill 1: Interactive Vertical Monitor Brightness pill
-    let bright_pct = state.stats.brightness_percent.unwrap_or(100).min(100);
-    let bright_ratio = (bright_pct as f32 / 100.0).clamp(0.0, 1.0);
-    let bright_x = x;
-    let bright_hov = is_hovered(hover_pos, bright_x, y, pill_w, body_h);
-    let pill_bg = Rgba::WHITE.with_alpha(if bright_hov { 0.11 } else { 0.065 });
+    let monitors = &state.stats.monitor_brightness;
+    let n_mon = monitors.len().clamp(1, 3);
+    let total_sliders = n_mon + 1; // 1..=3 monitor brightness sliders + 1 volume slider
+    let pill_w = (sliders_total_w - gap * (total_sliders as f32 - 1.0)) / total_sliders as f32;
+    let pill_r = (pill_w * 0.34).clamp(13.0 * scale, 22.0 * scale);
     let pill_border = Rgba::WHITE.with_alpha(0.11);
-    canvas.fill_rounded_rect(bright_x, y, pill_w, body_h, pill_r, pill_r, pill_bg);
-    if bright_ratio > 0.02 {
-        let fill_h = (body_h * bright_ratio).max(pill_r * 1.4).min(body_h);
-        canvas.fill_rounded_rect(
-            bright_x,
-            y + body_h - fill_h,
+    let pct_font = if total_sliders >= 4 {
+        9.6 * scale
+    } else {
+        10.2 * scale
+    };
+    let icon_size = if total_sliders >= 4 {
+        13.5 * scale
+    } else {
+        14.8 * scale
+    };
+
+    // Brightness slider(s): 1..=3 per-monitor vertical pills
+    for m_idx in 0..n_mon {
+        let mon_entry = monitors.get(m_idx);
+        let bright_pct = mon_entry
+            .map(|m| m.percent)
+            .or(state.stats.brightness_percent)
+            .unwrap_or(100)
+            .min(100);
+        let bright_ratio = (bright_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let px = x + m_idx as f32 * (pill_w + gap);
+        let hov = is_hovered(hover_pos, px, y, pill_w, body_h);
+        let pill_bg = Rgba::WHITE.with_alpha(if hov { 0.11 } else { 0.065 });
+
+        canvas.fill_rounded_rect(px, y, pill_w, body_h, pill_r, pill_r, pill_bg);
+        if bright_ratio > 0.02 {
+            let fill_h = (body_h * bright_ratio).max(pill_r * 1.4).min(body_h);
+            canvas.fill_rounded_rect(
+                px,
+                y + body_h - fill_h,
+                pill_w,
+                fill_h,
+                pill_r,
+                pill_r,
+                Rgba::WHITE.with_alpha(0.88),
+            );
+        }
+        canvas.stroke_rounded_rect(px, y, pill_w, body_h, pill_r, pill_r, hairline, pill_border);
+        canvas.draw_text(
+            &format!("{bright_pct}%"),
+            px,
+            y + 8.0 * scale,
             pill_w,
-            fill_h,
-            pill_r,
-            pill_r,
-            Rgba::WHITE.with_alpha(0.88),
+            15.0 * scale,
+            font,
+            pct_font,
+            true,
+            if bright_ratio > 0.85 {
+                Rgba::from_hex(0x111827)
+            } else {
+                palette.text_primary
+            },
+            TextAlign::Center,
+        );
+
+        let mon_icon = match mon_entry {
+            Some(m) if n_mon >= 2 && m.is_internal => IconId::Laptop,
+            Some(_) if n_mon >= 2 => IconId::Monitor,
+            _ => IconId::Brightness,
+        };
+        if n_mon >= 2 {
+            let disp_num = mon_entry
+                .map(|m| m.display_index)
+                .unwrap_or((m_idx + 1) as u8);
+            canvas.draw_text(
+                &disp_num.to_string(),
+                px,
+                y + body_h - 33.0 * scale,
+                pill_w,
+                11.0 * scale,
+                font,
+                8.5 * scale,
+                true,
+                if bright_ratio > 0.28 {
+                    Rgba::from_hex(0x111827).with_alpha(0.75)
+                } else {
+                    palette.text_secondary
+                },
+                TextAlign::Center,
+            );
+        }
+        icons::draw_icon(
+            canvas,
+            mon_icon,
+            px + pill_w * 0.5,
+            y + body_h - 15.5 * scale,
+            icon_size,
+            if bright_ratio > 0.18 {
+                Rgba::from_hex(0x111827)
+            } else {
+                palette.text_primary
+            },
+            1.5 * scale,
+        );
+        push_hit(
+            hits,
+            px,
+            y,
+            pill_w,
+            body_h,
+            HitAction::VerticalBrightnessBar(m_idx),
         );
     }
-    canvas.stroke_rounded_rect(
-        bright_x,
-        y,
-        pill_w,
-        body_h,
-        pill_r,
-        pill_r,
-        hairline,
-        pill_border,
-    );
-    canvas.draw_text(
-        &format!("{bright_pct}%"),
-        bright_x,
-        y + 9.0 * scale,
-        pill_w,
-        16.0 * scale,
-        font,
-        10.5 * scale,
-        true,
-        if bright_ratio > 0.85 {
-            Rgba::from_hex(0x111827)
-        } else {
-            palette.text_primary
-        },
-        TextAlign::Center,
-    );
-    icons::draw_icon(
-        canvas,
-        IconId::Brightness,
-        bright_x + pill_w * 0.5,
-        y + body_h - 17.0 * scale,
-        15.0 * scale,
-        if bright_ratio > 0.18 {
-            Rgba::from_hex(0x111827)
-        } else {
-            palette.text_primary
-        },
-        1.6 * scale,
-    );
-    push_hit(hits, bright_x, y, pill_w, body_h, HitAction::VerticalBrightnessBar);
 
-    // Pill 2: Interactive Vertical Master Volume pill
-    let vol_x = x + pill_w + gap;
+    // Last slider in the reserved zone: Interactive Vertical Master Volume pill
+    let vol_x = x + n_mon as f32 * (pill_w + gap);
     let vol_ratio = if state.audio.master_muted {
         0.0
     } else {
@@ -1286,11 +1341,11 @@ pub(super) fn render_tab_controls(
     canvas.draw_text(
         &format!("{}%", (vol_ratio * 100.0).round() as u32),
         vol_x,
-        y + 9.0 * scale,
+        y + 8.0 * scale,
         pill_w,
-        16.0 * scale,
+        15.0 * scale,
         font,
-        10.5 * scale,
+        pct_font,
         true,
         if vol_ratio > 0.85 {
             Rgba::from_hex(0x111827)
@@ -1307,25 +1362,307 @@ pub(super) fn render_tab_controls(
             IconId::VolumeHigh
         },
         vol_x + pill_w * 0.5,
-        y + body_h - 17.0 * scale,
-        15.0 * scale,
+        y + body_h - 15.5 * scale,
+        icon_size,
         if vol_ratio > 0.18 {
             Rgba::from_hex(0x111827)
         } else {
             palette.text_primary
         },
-        1.6 * scale,
+        1.5 * scale,
     );
     push_hit(hits, vol_x, y, pill_w, body_h, HitAction::VerticalMasterVolumeBar);
 
-    // Right: 2x3 One UI 7 rounded tile grid with circular colored icon badges + title + status
-    let grid_x = x + pills_total_w + gap;
-    let grid_w = (w - pills_total_w - gap).max(160.0 * scale);
+    // Right: Row 0 Cols 0-1 = Windows-analog VPN card; Row 0 Col 2 = Dark mode; Row 1 = Mic, Sound, Battery
+    let grid_x = x + sliders_total_w + section_gap;
     let cols = 3usize;
     let rows = 2usize;
     let tile_w = (grid_w - gap * (cols as f32 - 1.0)) / cols as f32;
     let tile_h = (body_h - gap * (rows as f32 - 1.0)) / rows as f32;
-    let tile_r = 14.0 * scale;
+    let tile_r = 13.0 * scale;
+
+    // 2-column-wide Windows-analog VPN card (Row 0, Cols 0-1)
+    {
+        let vpn_x = grid_x;
+        let vpn_y = y;
+        let vpn_w = tile_w * 2.0 + gap;
+        let vpn_h = tile_h;
+        let any_connected = state.vpn_entries.iter().any(|v| v.connected);
+        let any_busy = state.vpn_entries.iter().any(|v| v.busy);
+        let green = Rgba::from_hex(0x22C55E);
+        let amber = Rgba::from_hex(0xF59E0B);
+
+        let card_bg = if any_connected {
+            green.with_alpha(0.16)
+        } else {
+            Rgba::WHITE.with_alpha(0.065)
+        };
+        let card_border = if any_connected {
+            green.with_alpha(0.42)
+        } else {
+            Rgba::WHITE.with_alpha(0.10)
+        };
+        canvas.fill_rounded_rect(vpn_x, vpn_y, vpn_w, vpn_h, tile_r, tile_r, card_bg);
+        canvas.stroke_rounded_rect(vpn_x, vpn_y, vpn_w, vpn_h, tile_r, tile_r, hairline, card_border);
+
+        let pad_x = 7.0 * scale;
+        let pad_y = 5.5 * scale;
+        let hdr_h = 16.0 * scale;
+        let hdr_cy = vpn_y + pad_y + hdr_h * 0.5;
+
+        let shield_col = if any_connected {
+            green
+        } else if any_busy {
+            amber
+        } else {
+            palette.text_primary
+        };
+        icons::draw_icon(
+            canvas,
+            IconId::Shield,
+            vpn_x + pad_x + 6.0 * scale,
+            hdr_cy,
+            12.0 * scale,
+            shield_col,
+            1.4 * scale,
+        );
+
+        let title_x = vpn_x + pad_x + 15.0 * scale;
+        canvas.draw_text(
+            "VPN",
+            title_x,
+            vpn_y + pad_y,
+            30.0 * scale,
+            hdr_h,
+            font,
+            9.6 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+
+        let gear_sz = 16.0 * scale;
+        let gear_x = vpn_x + vpn_w - pad_x - gear_sz;
+        let gear_y = vpn_y + pad_y;
+        let gear_hov = is_hovered(hover_pos, gear_x, gear_y, gear_sz, gear_sz);
+        if gear_hov {
+            canvas.fill_circle(
+                gear_x + gear_sz * 0.5,
+                gear_y + gear_sz * 0.5,
+                gear_sz * 0.5,
+                Rgba::WHITE.with_alpha(0.14),
+            );
+        }
+        icons::draw_icon(
+            canvas,
+            IconId::Gear,
+            gear_x + gear_sz * 0.5,
+            gear_y + gear_sz * 0.5,
+            10.0 * scale,
+            if gear_hov {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+            1.25 * scale,
+        );
+        push_hit(hits, gear_x, gear_y, gear_sz, gear_sz, HitAction::OpenVpnSettings);
+
+        let status_x = title_x + 26.0 * scale;
+        let status_w = (gear_x - status_x - 3.0 * scale).max(16.0 * scale);
+        let (status_txt, status_col) = if any_connected {
+            let n_conn = state.vpn_entries.iter().filter(|v| v.connected).count();
+            if n_conn > 1 {
+                (format!("{n_conn} on"), Rgba::from_hex(0x4ADE80))
+            } else {
+                ("Connected".to_string(), Rgba::from_hex(0x4ADE80))
+            }
+        } else if any_busy {
+            ("Working...".to_string(), Rgba::from_hex(0xFBBF24))
+        } else if state.vpn_entries.is_empty() {
+            ("Off".to_string(), palette.text_muted)
+        } else if state.vpn_entries.len() > 2 {
+            let max_off = state.vpn_entries.len().saturating_sub(2);
+            let off = vpn_offset.min(max_off);
+            (
+                format!("{}-{}/{}", off + 1, (off + 2).min(state.vpn_entries.len()), state.vpn_entries.len()),
+                palette.text_secondary,
+            )
+        } else {
+            ("Off".to_string(), palette.text_secondary)
+        };
+        canvas.draw_text(
+            &status_txt,
+            status_x,
+            vpn_y + pad_y,
+            status_w,
+            hdr_h,
+            font,
+            8.4 * scale,
+            any_connected,
+            status_col,
+            TextAlign::Right,
+        );
+
+        let list_y = vpn_y + pad_y + hdr_h + 3.0 * scale;
+        let list_h = (vpn_y + vpn_h - pad_y - list_y).max(16.0 * scale);
+        let inner_x = vpn_x + pad_x;
+        let inner_w = (vpn_w - pad_x * 2.0).max(40.0 * scale);
+
+        if state.vpn_entries.is_empty() {
+            let btn_w = 54.0 * scale;
+            let btn_h = (19.0 * scale).min(list_h);
+            let row_y = list_y + (list_h - btn_h) * 0.5;
+            canvas.draw_text(
+                "No VPNs",
+                inner_x,
+                row_y,
+                (inner_w - btn_w - 4.0 * scale).max(24.0 * scale),
+                btn_h,
+                font,
+                9.0 * scale,
+                false,
+                palette.text_secondary,
+                TextAlign::Left,
+            );
+            let bx = inner_x + inner_w - btn_w;
+            let bhov = is_hovered(hover_pos, bx, row_y, btn_w, btn_h);
+            canvas.fill_rounded_rect(
+                bx,
+                row_y,
+                btn_w,
+                btn_h,
+                btn_h * 0.5,
+                btn_h * 0.5,
+                Rgba::WHITE.with_alpha(if bhov { 0.20 } else { 0.12 }),
+            );
+            canvas.stroke_rounded_rect(
+                bx,
+                row_y,
+                btn_w,
+                btn_h,
+                btn_h * 0.5,
+                btn_h * 0.5,
+                hairline,
+                Rgba::WHITE.with_alpha(0.18),
+            );
+            canvas.draw_text(
+                "Add VPN",
+                bx,
+                row_y,
+                btn_w,
+                btn_h,
+                font,
+                8.4 * scale,
+                true,
+                palette.text_primary,
+                TextAlign::Center,
+            );
+            push_hit(hits, bx, row_y, btn_w, btn_h, HitAction::OpenVpnSettings);
+        } else {
+            let max_vis = 2usize;
+            let total = state.vpn_entries.len();
+            let start = vpn_offset.min(total.saturating_sub(max_vis));
+            let row_gap = 3.0 * scale;
+            let row_h = ((list_h - row_gap) / 2.0).clamp(15.0 * scale, 22.0 * scale);
+
+            for (slot, entry) in state.vpn_entries.iter().skip(start).take(max_vis).enumerate() {
+                let ry = list_y + slot as f32 * (row_h + row_gap);
+                let rhov = is_hovered(hover_pos, inner_x, ry, inner_w, row_h);
+                let row_bg = if rhov {
+                    Rgba::WHITE.with_alpha(0.12)
+                } else if entry.connected {
+                    green.with_alpha(0.12)
+                } else {
+                    Rgba::WHITE.with_alpha(0.045)
+                };
+                let row_r = 6.5 * scale;
+                canvas.fill_rounded_rect(inner_x, ry, inner_w, row_h, row_r, row_r, row_bg);
+
+                let dot_r = 3.0 * scale;
+                let dot_x = inner_x + 6.5 * scale;
+                let dot_cy = ry + row_h * 0.5;
+                let dot_col = if entry.busy {
+                    amber
+                } else if entry.connected {
+                    green
+                } else {
+                    Rgba::WHITE.with_alpha(0.32)
+                };
+                canvas.fill_circle(dot_x, dot_cy, dot_r, dot_col);
+
+                let pill_label = if entry.busy {
+                    "..."
+                } else if entry.connected {
+                    "Disconnect"
+                } else {
+                    "Connect"
+                };
+                let pill_w = if entry.busy {
+                    24.0 * scale
+                } else if entry.connected {
+                    54.0 * scale
+                } else {
+                    44.0 * scale
+                };
+                let pill_h = (row_h - 3.5 * scale).max(12.0 * scale);
+                let pill_x = inner_x + inner_w - pill_w - 2.0 * scale;
+                let pill_y = ry + (row_h - pill_h) * 0.5;
+                let pill_bg = if entry.busy {
+                    amber.with_alpha(0.24)
+                } else if entry.connected {
+                    green.with_alpha(if rhov { 0.34 } else { 0.24 })
+                } else {
+                    Rgba::WHITE.with_alpha(if rhov { 0.22 } else { 0.12 })
+                };
+                canvas.fill_rounded_rect(
+                    pill_x,
+                    pill_y,
+                    pill_w,
+                    pill_h,
+                    pill_h * 0.5,
+                    pill_h * 0.5,
+                    pill_bg,
+                );
+                canvas.draw_text(
+                    pill_label,
+                    pill_x,
+                    pill_y,
+                    pill_w,
+                    pill_h,
+                    font,
+                    7.8 * scale,
+                    true,
+                    palette.text_primary,
+                    TextAlign::Center,
+                );
+
+                let name_x = dot_x + dot_r + 5.0 * scale;
+                let name_w = (pill_x - name_x - 4.0 * scale).max(18.0 * scale);
+                canvas.draw_text(
+                    &entry.name,
+                    name_x,
+                    ry,
+                    name_w,
+                    row_h,
+                    font,
+                    8.8 * scale,
+                    entry.connected,
+                    palette.text_primary,
+                    TextAlign::Left,
+                );
+
+                push_hit(
+                    hits,
+                    inner_x,
+                    ry,
+                    inner_w,
+                    row_h,
+                    HitAction::ToggleVpn(entry.name.clone()),
+                );
+            }
+        }
+    }
 
     let bat_sub = if !state.stats.has_battery || state.stats.battery_charging {
         "Plugged in".to_string()
@@ -1338,16 +1675,11 @@ pub(super) fn render_tab_controls(
         "AC Power".to_string()
     };
 
-    let tiles: [(IconId, &str, String, bool, Rgba, HitAction); 6] = [
+    // Remaining 4 compact tiles: (col, row, icon, title, sub, active, badge_col, action)
+    let tiles: [(usize, usize, IconId, &str, String, bool, Rgba, HitAction); 4] = [
         (
-            IconId::Coffee,
-            "Keep awake",
-            if state.keep_awake_active { "On".into() } else { "Off".into() },
-            state.keep_awake_active,
-            Rgba::from_hex(0x3B82F6),
-            HitAction::ToggleKeepAwake,
-        ),
-        (
+            2,
+            0,
             IconId::Moon,
             "Dark mode",
             "Theme".into(),
@@ -1356,6 +1688,8 @@ pub(super) fn render_tab_controls(
             HitAction::ToggleDarkMode,
         ),
         (
+            0,
+            1,
             if state.audio.mic_muted { IconId::MicMute } else { IconId::Mic },
             "Mic",
             if state.audio.mic_muted { "Muted".into() } else { "Live".into() },
@@ -1364,6 +1698,8 @@ pub(super) fn render_tab_controls(
             HitAction::ToggleMicMute,
         ),
         (
+            1,
+            1,
             if state.audio.master_muted { IconId::VolumeMute } else { IconId::VolumeHigh },
             "Sound",
             if state.audio.master_muted { "Muted".into() } else { "On".into() },
@@ -1372,14 +1708,8 @@ pub(super) fn render_tab_controls(
             HitAction::ToggleMasterMute,
         ),
         (
-            IconId::Scissors,
-            "Snip",
-            "Capture".into(),
-            false,
-            Rgba::from_hex(0xF59E0B),
-            HitAction::TriggerSnip,
-        ),
-        (
+            2,
+            1,
             IconId::Battery,
             &bat_title,
             bat_sub,
@@ -1389,9 +1719,7 @@ pub(super) fn render_tab_controls(
         ),
     ];
 
-    for (idx, (icon_id, title, sub, active, badge_col, action)) in tiles.into_iter().enumerate() {
-        let col_i = idx % cols;
-        let row_i = idx / cols;
+    for (col_i, row_i, icon_id, title, sub, active, badge_col, action) in tiles {
         let tx = grid_x + col_i as f32 * (tile_w + gap);
         let ty = y + row_i as f32 * (tile_h + gap);
         let hov = is_hovered(hover_pos, tx, ty, tile_w, tile_h);
@@ -1412,9 +1740,10 @@ pub(super) fn render_tab_controls(
         canvas.fill_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, t_bg);
         canvas.stroke_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, hairline, t_border);
 
-        let badge_d = (tile_h * 0.42).clamp(20.0 * scale, 28.0 * scale);
-        let bx = tx + 9.0 * scale;
-        let by = ty + 7.0 * scale;
+        let badge_d = (tile_h * 0.39).clamp(19.0 * scale, 25.0 * scale);
+        let pad_x = 7.0 * scale;
+        let bx = tx + pad_x;
+        let by = ty + 6.5 * scale;
         canvas.fill_circle(
             bx + badge_d * 0.5,
             by + badge_d * 0.5,
@@ -1435,17 +1764,17 @@ pub(super) fn render_tab_controls(
             1.4 * scale,
         );
 
-        let text_x = tx + 9.0 * scale;
-        let text_w = (tile_w - 16.0 * scale).max(20.0);
-        let title_y = by + badge_d + 2.0 * scale;
+        let text_x = tx + pad_x;
+        let text_w = (tile_w - pad_x - 3.5 * scale).max(20.0);
+        let title_y = by + badge_d + 2.5 * scale;
         canvas.draw_text(
             title,
             text_x,
             title_y,
             text_w,
-            14.0 * scale,
+            13.5 * scale,
             font,
-            10.4 * scale,
+            9.8 * scale,
             true,
             palette.text_primary,
             TextAlign::Left,
@@ -1453,11 +1782,11 @@ pub(super) fn render_tab_controls(
         canvas.draw_text(
             &sub,
             text_x,
-            title_y + 12.0 * scale,
+            title_y + 11.5 * scale,
             text_w,
-            13.0 * scale,
+            12.5 * scale,
             font,
-            9.2 * scale,
+            8.8 * scale,
             false,
             palette.text_secondary,
             TextAlign::Left,
@@ -1467,7 +1796,7 @@ pub(super) fn render_tab_controls(
     }
 
     // Bottom: Full-width One UI 7 Power Profile segmented pill (Battery | Balanced | Performance)
-    let bar_y = y + body_h + gap;
+    let bar_y = y + body_h + section_gap;
     let bar_r = footer_h * 0.5;
     canvas.fill_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, Rgba::WHITE.with_alpha(0.065));
     canvas.stroke_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, hairline, Rgba::WHITE.with_alpha(0.10));
@@ -1529,6 +1858,24 @@ pub(super) fn render_tab_controls(
 // --- Tab 3: Notifications ---
 
 #[allow(clippy::too_many_arguments)]
+fn push_clipped_hit(
+    hits: &mut Option<&mut Vec<HitRegion>>,
+    hx: f32,
+    hy: f32,
+    hw: f32,
+    hh: f32,
+    clip_top: f32,
+    clip_bottom: f32,
+    action: HitAction,
+) {
+    let top = hy.max(clip_top);
+    let bot = (hy + hh).min(clip_bottom);
+    if bot > top + 1.0 && hw > 1.0 {
+        push_hit(hits, hx, top, hw, bot - top, action);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_notifications(
     canvas: &Canvas<'_>,
     x: f32,
@@ -1536,68 +1883,72 @@ pub(super) fn render_tab_notifications(
     w: f32,
     h: f32,
     scale: f32,
+    cfg: &AppConfig,
     state: &RenderSnapshot,
     palette: &SurfacePalette,
     font: &str,
-    offset: usize,
+    scroll_y: f32,
+    max_scroll_out: &Cell<f32>,
+    app_filter: Option<&str>,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
-    let card_bg = Rgba::WHITE.with_alpha(0.045);
-    let card_border = Rgba::WHITE.with_alpha(0.08);
     let hdr_h = 22.0 * scale;
-    let count = state.notifications.len();
-    canvas.draw_text(
-        &format!("Notifications ({count})"),
-        x,
+    let total_count = state.notifications.len();
+
+    // Right controls: Cards/Compact view toggle + optional Clear All pill
+    let toggle_w = 26.0 * scale;
+    let toggle_x = x + w - toggle_w;
+    let toggle_hov = is_hovered(hover_pos, toggle_x, y, toggle_w, hdr_h);
+    canvas.fill_rounded_rect(
+        toggle_x,
         y,
-        w * 0.5,
+        toggle_w,
         hdr_h,
-        font,
-        11.5 * scale,
-        true,
-        palette.text_primary,
-        TextAlign::Left,
+        7.0 * scale,
+        7.0 * scale,
+        Rgba::WHITE.with_alpha(if toggle_hov { 0.15 } else { 0.08 }),
     );
-
-    if count > 4 {
-        draw_icon_pill(
-            canvas,
-            x + w - 122.0 * scale,
-            y,
-            24.0 * scale,
-            hdr_h,
-            IconId::ChevronLeft,
-            false,
-            scale,
-            palette,
-            hover_pos,
-            hits,
-            HitAction::NotifPage(-1),
-        );
-        draw_icon_pill(
-            canvas,
-            x + w - 94.0 * scale,
-            y,
-            24.0 * scale,
-            hdr_h,
-            IconId::ChevronRight,
-            false,
-            scale,
-            palette,
-            hover_pos,
-            hits,
-            HitAction::NotifPage(1),
-        );
+    canvas.stroke_rounded_rect(
+        toggle_x,
+        y,
+        toggle_w,
+        hdr_h,
+        7.0 * scale,
+        7.0 * scale,
+        hairline,
+        Rgba::WHITE.with_alpha(0.14),
+    );
+    let tcx = toggle_x + toggle_w * 0.5;
+    let tcy = y + hdr_h * 0.5;
+    match cfg.notification_view_mode {
+        ClipboardViewMode::Cards => {
+            icons::draw_icon(
+                canvas,
+                IconId::Grid,
+                tcx,
+                tcy,
+                11.5 * scale,
+                palette.text_primary,
+                1.4 * scale,
+            );
+        }
+        ClipboardViewMode::Compact => {
+            draw_cards_view_icon(canvas, tcx, tcy, 12.0 * scale, palette.text_primary);
+        }
     }
+    push_hit(hits, toggle_x, y, toggle_w, hdr_h, HitAction::ToggleNotifViewMode);
 
-    if count > 0 {
+    let mut right_cursor = toggle_x - 6.0 * scale;
+    if total_count > 0 {
+        let clear_w = 56.0 * scale;
+        let clear_x = right_cursor - clear_w;
         draw_small_pill(
             canvas,
-            x + w - 64.0 * scale,
+            clear_x,
             y,
-            64.0 * scale,
+            clear_w,
             hdr_h,
             "Clear All",
             false,
@@ -1608,18 +1959,127 @@ pub(super) fn render_tab_notifications(
             hits,
             HitAction::ClearAllNotifications,
         );
+        right_cursor = clear_x - 6.0 * scale;
     }
 
-    let list_y = y + hdr_h + 6.0 * scale;
-    let list_h = (h - hdr_h - 6.0 * scale).max(20.0);
+    // Left controls: Filter pills ("All (N)" + up to 4 dynamic unique apps)
+    let mut unique_apps: Vec<String> = Vec::new();
+    for item in &state.notifications {
+        let app = item.app.trim();
+        if !app.is_empty() && !unique_apps.iter().any(|u| u.eq_ignore_ascii_case(app)) {
+            unique_apps.push(app.to_string());
+            if unique_apps.len() >= 4 {
+                break;
+            }
+        }
+    }
 
-    if state.notifications.is_empty() {
+    let mut fx = x;
+    let pill_gap = 4.5 * scale;
+    let all_label = if total_count > 0 {
+        format!("All ({total_count})")
+    } else {
+        "All".to_string()
+    };
+    let (all_tw, _) = canvas.measure_text(&all_label, font, 10.0 * scale, true, 120.0 * scale, hdr_h);
+    let all_w = (all_tw + 16.0 * scale).clamp(36.0 * scale, 72.0 * scale);
+    let all_active = app_filter.is_none();
+    let all_hov = is_hovered(hover_pos, fx, y, all_w, hdr_h);
+    let all_bg = if all_active {
+        palette.accent.lerp(Rgba::WHITE, 0.12)
+    } else if all_hov {
+        Rgba::WHITE.with_alpha(0.13)
+    } else {
+        Rgba::WHITE.with_alpha(0.065)
+    };
+    canvas.fill_rounded_rect(fx, y, all_w, hdr_h, hdr_h * 0.5, hdr_h * 0.5, all_bg);
+    canvas.draw_text(
+        &all_label,
+        fx,
+        y,
+        all_w,
+        hdr_h,
+        font,
+        10.0 * scale,
+        all_active,
+        if all_active {
+            Rgba::WHITE
+        } else {
+            palette.text_secondary
+        },
+        TextAlign::Center,
+    );
+    push_hit(hits, fx, y, all_w, hdr_h, HitAction::SetNotifAppFilter(None));
+    fx += all_w + pill_gap;
+
+    for app in &unique_apps {
+        let (tw, _) = canvas.measure_text(app, font, 9.8 * scale, true, 96.0 * scale, hdr_h);
+        let pill_w = (tw + 14.0 * scale).clamp(38.0 * scale, 84.0 * scale);
+        if fx + pill_w > right_cursor {
+            break;
+        }
+        let active = app_filter.is_some_and(|f| f.eq_ignore_ascii_case(app));
+        let hov = is_hovered(hover_pos, fx, y, pill_w, hdr_h);
+        let bg = if active {
+            palette.accent.lerp(Rgba::WHITE, 0.12)
+        } else if hov {
+            Rgba::WHITE.with_alpha(0.13)
+        } else {
+            Rgba::WHITE.with_alpha(0.065)
+        };
+        canvas.fill_rounded_rect(fx, y, pill_w, hdr_h, hdr_h * 0.5, hdr_h * 0.5, bg);
         canvas.draw_text(
-            "All caught up — no notifications",
+            app,
+            fx + 5.0 * scale,
+            y,
+            (pill_w - 10.0 * scale).max(16.0),
+            hdr_h,
+            font,
+            9.8 * scale,
+            active,
+            if active {
+                Rgba::WHITE
+            } else {
+                palette.text_secondary
+            },
+            TextAlign::Center,
+        );
+        push_hit(
+            hits,
+            fx,
+            y,
+            pill_w,
+            hdr_h,
+            HitAction::SetNotifAppFilter(Some(app.clone())),
+        );
+        fx += pill_w + pill_gap;
+    }
+
+    let body_y = y + hdr_h + 7.0 * scale;
+    let body_h = (h - hdr_h - 7.0 * scale).max(24.0 * scale);
+    let body_bottom = body_y + body_h;
+
+    let filtered: Vec<&NotificationItem> = state
+        .notifications
+        .iter()
+        .filter(|item| {
+            app_filter.is_none_or(|f| item.app.eq_ignore_ascii_case(f))
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        max_scroll_out.set(0.0);
+        let empty_msg = if let Some(f) = app_filter {
+            format!("No notifications from {f}")
+        } else {
+            "All caught up — no notifications".to_string()
+        };
+        canvas.draw_text(
+            &empty_msg,
             x,
-            list_y,
+            body_y,
             w,
-            list_h,
+            body_h,
             font,
             11.5 * scale,
             false,
@@ -1629,129 +2089,551 @@ pub(super) fn render_tab_notifications(
         return;
     }
 
-    let row_gap = 5.0 * scale;
-    let row_h = ((list_h - row_gap * 3.0) / 4.0).max(26.0 * scale);
-    let start = offset.min(count.saturating_sub(4));
+    // Only allow hover feedback on scrolled items when cursor is inside the body viewport
+    let body_hover = hover_pos.filter(|&(_, hy)| hy >= body_y && hy <= body_bottom);
 
-    for (slot, item) in state.notifications.iter().skip(start).take(4).enumerate() {
-        let ry = list_y + slot as f32 * (row_h + row_gap);
-        let row_click_w = (w - 26.0 * scale).max(20.0);
-        let row_hov = is_hovered(hover_pos, x, ry, row_click_w, row_h);
-        canvas.fill_rounded_rect(
+    canvas.push_clip(x, body_y, w, body_h);
+    let (content_h, clamped_scroll) = match cfg.notification_view_mode {
+        ClipboardViewMode::Cards => render_notifications_masonry(
+            canvas,
             x,
-            ry,
+            body_y,
             w,
-            row_h,
-            9.0 * scale,
-            9.0 * scale,
-            if row_hov {
-                Rgba::WHITE.with_alpha(0.085)
-            } else {
-                card_bg
-            },
-        );
-        canvas.stroke_rounded_rect(x, ry, w, row_h, 9.0 * scale, 9.0 * scale, hairline, card_border);
-        push_hit(
+            body_h,
+            scale,
+            &filtered,
+            scroll_y,
+            max_scroll_out,
+            palette,
+            font,
+            body_hover,
             hits,
+        ),
+        ClipboardViewMode::Compact => render_notifications_compact(
+            canvas,
             x,
-            ry,
-            row_click_w,
-            row_h,
-            HitAction::OpenNotification {
-                app: item.app.clone(),
-                title: item.title.clone(),
-                activation: item.activation.clone(),
-            },
-        );
+            body_y,
+            w,
+            body_h,
+            scale,
+            &filtered,
+            scroll_y,
+            max_scroll_out,
+            palette,
+            font,
+            body_hover,
+            hits,
+        ),
+    };
+    canvas.pop_clip();
 
+    // Crisp vertical scrollbar on right edge whenever content overflows vertically
+    if content_h > body_h + 0.5 && body_h > 1.0 {
+        let max_s = (content_h - body_h).max(1.0);
+        let track_w = 2.6 * scale;
+        let track_x = x + w + 0.5 * scale;
+        let min_thumb = (16.0 * scale).min(body_h);
+        let thumb_h = ((body_h / content_h) * body_h).clamp(min_thumb, body_h);
+        let frac = (clamped_scroll / max_s).clamp(0.0, 1.0);
+        let thumb_y = body_y + (body_h - thumb_h) * frac;
+        canvas.fill_rounded_rect(
+            track_x,
+            body_y,
+            track_w,
+            body_h,
+            track_w * 0.5,
+            track_w * 0.5,
+            Rgba::WHITE.with_alpha(0.08),
+        );
+        canvas.fill_rounded_rect(
+            track_x,
+            thumb_y,
+            track_w,
+            thumb_h,
+            track_w * 0.5,
+            track_w * 0.5,
+            Rgba::WHITE.with_alpha(0.38),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_notifications_masonry(
+    canvas: &Canvas<'_>,
+    x: f32,
+    body_y: f32,
+    w: f32,
+    body_h: f32,
+    scale: f32,
+    filtered: &[&NotificationItem],
+    scroll_y: f32,
+    max_scroll_out: &Cell<f32>,
+    palette: &SurfacePalette,
+    font: &str,
+    hover_pos: Option<(f32, f32)>,
+    hits: &mut Option<&mut Vec<HitRegion>>,
+) -> (f32, f32) {
+    let hairline = (0.75 * scale).max(0.5);
+    let col_gap = 8.0 * scale;
+    let row_gap = 7.0 * scale;
+    let card_w = (w - col_gap) * 0.5;
+    let card_r = 10.0 * scale;
+    let card_hdr_h = 21.0 * scale;
+    let inner_w = (card_w - 16.0 * scale).max(24.0);
+    let body_bottom = body_y + body_h;
+
+    struct CardLayout<'a> {
+        item: &'a NotificationItem,
+        col: usize,
+        rel_y: f32,
+        card_h: f32,
+        show_group: bool,
+        group_h: f32,
+        msg_h: f32,
+    }
+
+    let mut col_y = [0.0f32, 0.0f32];
+    let mut layouts = Vec::with_capacity(filtered.len());
+    for &item in filtered {
+        let col = if col_y[0] <= col_y[1] { 0 } else { 1 };
+        let show_group = !item.title.is_empty()
+            && !item.body.is_empty()
+            && !item.title.eq_ignore_ascii_case(&item.app);
+        let group_h = if show_group { 13.5 * scale } else { 0.0 };
+        let msg_text = if item.body.is_empty() {
+            item.title.as_str()
+        } else {
+            item.body.as_str()
+        };
+        let (_, measured_h) = if !msg_text.is_empty() {
+            canvas.measure_text_wrapped(msg_text, font, 10.6 * scale, false, inner_w)
+        } else {
+            (0.0, 16.0 * scale)
+        };
+        let msg_h = if measured_h.is_finite() {
+            measured_h.clamp(16.0 * scale, 96.0 * scale)
+        } else {
+            16.0 * scale
+        };
+        let card_h = card_hdr_h + group_h + msg_h + 12.0 * scale;
+        let rel_y = col_y[col];
+        col_y[col] += card_h + row_gap;
+        layouts.push(CardLayout {
+            item,
+            col,
+            rel_y,
+            card_h,
+            show_group,
+            group_h,
+            msg_h,
+        });
+    }
+
+    let content_h = (col_y[0].max(col_y[1]) - row_gap).max(0.0);
+    let max_scroll = (content_h - body_h).max(0.0);
+    max_scroll_out.set(max_scroll);
+    let scroll = if scroll_y.is_finite() {
+        scroll_y.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+
+    for lay in layouts {
+        let cx = x + lay.col as f32 * (card_w + col_gap);
+        let cy = body_y + lay.rel_y - scroll;
+        let ch = lay.card_h;
+        if cy + ch < body_y || cy > body_bottom {
+            continue;
+        }
+
+        let item = lay.item;
+        let hov = is_hovered(hover_pos, cx, cy, card_w, ch);
         let kind_col = item
             .accent_color
             .unwrap_or_else(|| notice_kind_color(item.kind, palette));
-        canvas.fill_circle(x + 11.0 * scale, ry + row_h * 0.5, 3.2 * scale, kind_col);
 
-        let badge_w = 64.0 * scale;
-        canvas.draw_text(
-            &item.app,
-            x + 20.0 * scale,
-            ry,
-            badge_w,
-            row_h,
-            font,
-            9.8 * scale,
-            true,
-            kind_col,
-            TextAlign::Left,
+        let bg = Rgba::WHITE.with_alpha(if hov { 0.095 } else { 0.052 });
+        canvas.fill_rounded_rect(cx, cy, card_w, ch, card_r, card_r, bg);
+
+        // Tinted top header bar with rounded top clip + hairline divider
+        canvas.push_clip(cx, cy, card_w, card_hdr_h);
+        canvas.fill_rounded_rect(
+            cx,
+            cy,
+            card_w,
+            card_hdr_h + card_r,
+            card_r,
+            card_r,
+            kind_col.with_alpha(0.18),
+        );
+        canvas.pop_clip();
+        canvas.draw_line(
+            cx + 1.0,
+            cy + card_hdr_h,
+            cx + card_w - 1.0,
+            cy + card_hdr_h,
+            hairline,
+            Rgba::WHITE.with_alpha(0.08),
         );
 
-        let body_x = x + 88.0 * scale;
-        let body_w = (w - 156.0 * scale).max(40.0);
-        let summary = if item.body.is_empty() {
-            item.title.clone()
-        } else {
-            format!("{} — {}", item.title, item.body)
-        };
-        canvas.draw_text(
-            &summary,
-            body_x,
-            ry,
-            body_w,
-            row_h,
-            font,
-            10.8 * scale,
-            false,
-            palette.text_primary,
-            TextAlign::Left,
+        // Header right: close button + timestamp
+        let close_sz = 15.0 * scale;
+        let close_x = cx + card_w - close_sz - 4.0 * scale;
+        let close_y = cy + (card_hdr_h - close_sz) * 0.5;
+        let close_hov = is_hovered(
+            hover_pos,
+            close_x - 2.0 * scale,
+            cy,
+            close_sz + 6.0 * scale,
+            card_hdr_h,
         );
-
-        canvas.draw_text(
-            &item.timestamp,
-            x + w - 66.0 * scale,
-            ry,
-            38.0 * scale,
-            row_h,
-            font,
-            9.5 * scale,
-            false,
-            palette.text_muted,
-            TextAlign::Right,
-        );
-
-        let close_x = x + w - 24.0 * scale;
-        let close_hov = is_hovered(hover_pos, close_x, ry + 3.0 * scale, 20.0 * scale, row_h - 6.0 * scale);
         if close_hov {
             canvas.fill_rounded_rect(
                 close_x,
-                ry + 3.0 * scale,
-                20.0 * scale,
-                row_h - 6.0 * scale,
-                6.0 * scale,
-                6.0 * scale,
+                close_y,
+                close_sz,
+                close_sz,
+                5.0 * scale,
+                5.0 * scale,
                 palette.danger.with_alpha(0.28),
             );
         }
         icons::draw_icon(
             canvas,
             IconId::Close,
-            close_x + 10.0 * scale,
-            ry + row_h * 0.5,
-            10.0 * scale,
+            close_x + close_sz * 0.5,
+            cy + card_hdr_h * 0.5,
+            8.2 * scale,
             if close_hov {
                 palette.danger
             } else {
                 palette.text_muted
             },
-            1.5 * scale,
+            1.4 * scale,
         );
-        push_hit(
+
+        let time_w = 28.0 * scale;
+        let time_x = close_x - time_w - 2.0 * scale;
+        canvas.draw_text(
+            &item.timestamp,
+            time_x,
+            cy,
+            time_w,
+            card_hdr_h,
+            font,
+            8.8 * scale,
+            false,
+            palette.text_muted,
+            TextAlign::Right,
+        );
+
+        // Header left: colored dot + bold app name
+        canvas.fill_circle(
+            cx + 8.5 * scale,
+            cy + card_hdr_h * 0.5,
+            2.8 * scale,
+            kind_col,
+        );
+        let app_x = cx + 15.0 * scale;
+        let app_w = (time_x - app_x - 3.0 * scale).max(20.0);
+        canvas.draw_text(
+            &item.app,
+            app_x,
+            cy,
+            app_w,
+            card_hdr_h,
+            font,
+            9.5 * scale,
+            true,
+            kind_col.lerp(palette.text_primary, 0.35),
+            TextAlign::Left,
+        );
+
+        // Body: optional subtle group/title line + wrapped fit-content message body
+        let inner_x = cx + 8.0 * scale;
+        let body_top = cy + card_hdr_h + 5.5 * scale;
+        let msg_y = if lay.show_group {
+            let group_col = kind_col.lerp(palette.text_secondary, 0.55).with_alpha(0.90);
+            canvas.draw_text(
+                &item.title,
+                inner_x,
+                body_top,
+                inner_w,
+                lay.group_h,
+                font,
+                9.2 * scale,
+                false,
+                group_col,
+                TextAlign::Left,
+            );
+            body_top + lay.group_h + 1.0 * scale
+        } else {
+            body_top
+        };
+
+        let msg_text = if item.body.is_empty() {
+            item.title.as_str()
+        } else {
+            item.body.as_str()
+        };
+        if !msg_text.is_empty() {
+            canvas.draw_text_wrapped(
+                msg_text,
+                inner_x,
+                msg_y,
+                inner_w,
+                lay.msg_h + 2.0 * scale,
+                font,
+                10.6 * scale,
+                false,
+                palette.text_primary,
+            );
+        }
+
+        // Crisp hairline border on top with subtle accent highlight on hover
+        canvas.stroke_rounded_rect(
+            cx,
+            cy,
+            card_w,
+            ch,
+            card_r,
+            card_r,
+            hairline,
+            if hov {
+                kind_col.with_alpha(0.38)
+            } else {
+                Rgba::WHITE.with_alpha(0.09)
+            },
+        );
+
+        // Clipped hit rects so scrolled-out cards never steal clicks
+        push_clipped_hit(
             hits,
-            close_x,
-            ry,
-            22.0 * scale,
-            row_h,
+            cx,
+            cy,
+            card_w,
+            ch,
+            body_y,
+            body_bottom,
+            HitAction::OpenNotification {
+                app: item.app.clone(),
+                title: item.title.clone(),
+                activation: item.activation.clone(),
+            },
+        );
+        push_clipped_hit(
+            hits,
+            close_x - 2.0 * scale,
+            cy,
+            close_sz + 6.0 * scale,
+            card_hdr_h,
+            body_y,
+            body_bottom,
             HitAction::DismissNotification(item.id),
         );
     }
-    draw_list_scrollbar(canvas, x + w + 0.5 * scale, list_y, list_h, start, 4, count, scale);
+
+    (content_h, scroll)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_notifications_compact(
+    canvas: &Canvas<'_>,
+    x: f32,
+    body_y: f32,
+    w: f32,
+    body_h: f32,
+    scale: f32,
+    filtered: &[&NotificationItem],
+    scroll_y: f32,
+    max_scroll_out: &Cell<f32>,
+    palette: &SurfacePalette,
+    font: &str,
+    hover_pos: Option<(f32, f32)>,
+    hits: &mut Option<&mut Vec<HitRegion>>,
+) -> (f32, f32) {
+    let hairline = (0.75 * scale).max(0.5);
+    let col_gap = 8.0 * scale;
+    let row_gap = 6.0 * scale;
+    let tile_w = (w - col_gap) * 0.5;
+    let tile_h = 46.0 * scale;
+    let tile_r = 9.0 * scale;
+    let body_bottom = body_y + body_h;
+
+    let rows = filtered.len().div_ceil(2);
+    let content_h = if rows > 0 {
+        rows as f32 * tile_h + (rows - 1) as f32 * row_gap
+    } else {
+        0.0
+    };
+    let max_scroll = (content_h - body_h).max(0.0);
+    max_scroll_out.set(max_scroll);
+    let scroll = if scroll_y.is_finite() {
+        scroll_y.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+
+    for (slot, &item) in filtered.iter().enumerate() {
+        let col = slot % 2;
+        let row = slot / 2;
+        let tx = x + col as f32 * (tile_w + col_gap);
+        let ty = body_y + row as f32 * (tile_h + row_gap) - scroll;
+        if ty + tile_h < body_y || ty > body_bottom {
+            continue;
+        }
+
+        let hov = is_hovered(hover_pos, tx, ty, tile_w, tile_h);
+        let kind_col = item
+            .accent_color
+            .unwrap_or_else(|| notice_kind_color(item.kind, palette));
+
+        let bg = Rgba::WHITE.with_alpha(if hov { 0.095 } else { 0.05 });
+        canvas.fill_rounded_rect(tx, ty, tile_w, tile_h, tile_r, tile_r, bg);
+
+        // Left colored app badge + dot
+        let badge_sz = 22.0 * scale;
+        let badge_x = tx + 7.0 * scale;
+        let badge_y = ty + (tile_h - badge_sz) * 0.5;
+        canvas.fill_rounded_rect(
+            badge_x,
+            badge_y,
+            badge_sz,
+            badge_sz,
+            6.5 * scale,
+            6.5 * scale,
+            kind_col.with_alpha(0.20),
+        );
+        canvas.fill_circle(
+            badge_x + badge_sz * 0.5,
+            badge_y + badge_sz * 0.5,
+            3.6 * scale,
+            kind_col,
+        );
+
+        // Right dismiss button
+        let close_w = 20.0 * scale;
+        let close_x = tx + tile_w - close_w - 4.0 * scale;
+        let close_y = ty + (tile_h - close_w) * 0.5;
+        let close_hov = is_hovered(hover_pos, close_x, ty, close_w + 4.0 * scale, tile_h);
+        if close_hov {
+            canvas.fill_rounded_rect(
+                close_x,
+                close_y,
+                close_w,
+                close_w,
+                5.5 * scale,
+                5.5 * scale,
+                palette.danger.with_alpha(0.26),
+            );
+        }
+        icons::draw_icon(
+            canvas,
+            IconId::Close,
+            close_x + close_w * 0.5,
+            ty + tile_h * 0.5,
+            8.5 * scale,
+            if close_hov {
+                palette.danger
+            } else {
+                palette.text_muted
+            },
+            1.4 * scale,
+        );
+
+        // Center text: line 1 = bold prominent message preview, line 2 = subtle app · title · timestamp
+        let text_x = badge_x + badge_sz + 7.0 * scale;
+        let text_w = (close_x - text_x - 4.0 * scale).max(24.0);
+        let top_h = tile_h * 0.52;
+        let sub_h = tile_h * 0.42;
+
+        let primary_line = if item.body.is_empty() {
+            item.title.as_str()
+        } else {
+            item.body.as_str()
+        };
+        canvas.draw_text(
+            primary_line,
+            text_x,
+            ty + 3.0 * scale,
+            text_w,
+            top_h,
+            font,
+            10.2 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+
+        let mut meta_parts: Vec<&str> = Vec::with_capacity(3);
+        if !item.app.is_empty() {
+            meta_parts.push(item.app.as_str());
+        }
+        if !item.title.is_empty()
+            && !item.body.is_empty()
+            && !item.title.eq_ignore_ascii_case(&item.app)
+        {
+            meta_parts.push(item.title.as_str());
+        }
+        if !item.timestamp.is_empty() {
+            meta_parts.push(item.timestamp.as_str());
+        }
+        let sub_label = meta_parts.join(" · ");
+        canvas.draw_text(
+            &sub_label,
+            text_x,
+            ty + top_h - 1.0 * scale,
+            text_w,
+            sub_h,
+            font,
+            8.8 * scale,
+            false,
+            palette.text_muted,
+            TextAlign::Left,
+        );
+
+        canvas.stroke_rounded_rect(
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            tile_r,
+            tile_r,
+            hairline,
+            if hov {
+                kind_col.with_alpha(0.38)
+            } else {
+                Rgba::WHITE.with_alpha(0.085)
+            },
+        );
+
+        push_clipped_hit(
+            hits,
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            body_y,
+            body_bottom,
+            HitAction::OpenNotification {
+                app: item.app.clone(),
+                title: item.title.clone(),
+                activation: item.activation.clone(),
+            },
+        );
+        push_clipped_hit(
+            hits,
+            close_x,
+            ty,
+            close_w + 4.0 * scale,
+            tile_h,
+            body_y,
+            body_bottom,
+            HitAction::DismissNotification(item.id),
+        );
+    }
+
+    (content_h, scroll)
 }
 
 // --- Tab 4: Files Shelf + Send to Phone QR ---
@@ -2181,7 +3063,8 @@ pub(super) fn render_tab_clipboard(
     state: &RenderSnapshot,
     palette: &SurfacePalette,
     font: &str,
-    offset: usize,
+    scroll_y: f32,
+    max_scroll_out: &Cell<f32>,
     filter: ClipboardFilter,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
@@ -2298,39 +3181,7 @@ pub(super) fn render_tab_clipboard(
         right_cursor = clear_x - 6.0 * scale;
     }
 
-    if cfg.clipboard_view_mode == ClipboardViewMode::Compact && total_filtered > 6 {
-        let btn_w = 22.0 * scale;
-        let next_x = right_cursor - btn_w;
-        let prev_x = next_x - btn_w - 4.0 * scale;
-        draw_icon_pill(
-            canvas,
-            prev_x,
-            y,
-            btn_w,
-            hdr_h,
-            IconId::ChevronLeft,
-            false,
-            scale,
-            palette,
-            hover_pos,
-            hits,
-            HitAction::ClipPage(-2),
-        );
-        draw_icon_pill(
-            canvas,
-            next_x,
-            y,
-            btn_w,
-            hdr_h,
-            IconId::ChevronRight,
-            false,
-            scale,
-            palette,
-            hover_pos,
-            hits,
-            HitAction::ClipPage(2),
-        );
-    }
+    let _ = right_cursor;
 
     let body_y = y + hdr_h + 7.0 * scale;
     let body_h = (h - hdr_h - 7.0 * scale).max(24.0);
@@ -2354,43 +3205,94 @@ pub(super) fn render_tab_clipboard(
             palette.text_muted,
             TextAlign::Center,
         );
+        max_scroll_out.set(0.0);
         return;
     }
 
+    // Vertical, pixel-based scrolling (rows of cards / tiles) instead of the old
+    // horizontal index carousel. Content is clipped to the body and culled.
+    let (cols, row_h, row_gap) = clipboard_grid_metrics(cfg.clipboard_view_mode, body_h, scale);
+    let rows = total_filtered.div_ceil(cols);
+    let content_h = rows as f32 * row_h + rows.saturating_sub(1) as f32 * row_gap;
+    let max_scroll = (content_h - body_h).max(0.0);
+    max_scroll_out.set(max_scroll);
+    let scroll = scroll_y.clamp(0.0, max_scroll);
+    // Leave room for the scrollbar so it never covers the pin stars.
+    let grid_w = if max_scroll > 0.5 { w - 6.0 * scale } else { w };
+    let body_hover = hover_pos.filter(|&(_, hy)| hy >= body_y && hy <= body_y + body_h);
+
     let now_epoch = chrono::Utc::now().timestamp();
+    canvas.push_clip(x, body_y, w, body_h);
     match cfg.clipboard_view_mode {
         ClipboardViewMode::Cards => render_clipboard_cards(
             canvas,
             x,
             body_y,
-            w,
+            grid_w,
             body_h,
             scale,
             state,
             &filtered,
-            offset,
+            scroll,
+            (cols, row_h, row_gap),
             now_epoch,
             palette,
             font,
-            hover_pos,
+            body_hover,
             hits,
         ),
         ClipboardViewMode::Compact => render_clipboard_compact(
             canvas,
             x,
             body_y,
-            w,
+            grid_w,
             body_h,
             scale,
             state,
             &filtered,
-            offset,
+            scroll,
+            (cols, row_h, row_gap),
             now_epoch,
             palette,
             font,
-            hover_pos,
+            body_hover,
             hits,
         ),
+    }
+    canvas.pop_clip();
+
+    if max_scroll > 0.5 && body_h > 1.0 {
+        let track_w = 2.6 * scale;
+        let track_x = x + w - track_w;
+        let min_thumb = (16.0 * scale).min(body_h);
+        let thumb_h = ((body_h / content_h) * body_h).clamp(min_thumb, body_h);
+        let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = body_y + (body_h - thumb_h) * frac;
+        let r = track_w * 0.5;
+        canvas.fill_rounded_rect(track_x, body_y, track_w, body_h, r, r, Rgba::WHITE.with_alpha(0.08));
+        canvas.fill_rounded_rect(track_x, thumb_y, track_w, thumb_h, r, r, Rgba::WHITE.with_alpha(0.38));
+    }
+}
+
+/// Grid metrics shared by the renderer and the wheel handler:
+/// (columns, row height, row gap). Card rows are a bit shorter than the body
+/// so the next row peeks in, hinting that the list scrolls vertically.
+pub(super) fn clipboard_grid_metrics(
+    mode: ClipboardViewMode,
+    body_h: f32,
+    scale: f32,
+) -> (usize, f32, f32) {
+    let body_h = body_h.max(24.0);
+    match mode {
+        ClipboardViewMode::Cards => (
+            3,
+            (body_h * 0.86).max(84.0 * scale).min(body_h),
+            8.0 * scale,
+        ),
+        ClipboardViewMode::Compact => {
+            let gap = 6.0 * scale;
+            (2, ((body_h - gap * 2.0) / 3.0).max(28.0 * scale), gap)
+        }
     }
 }
 
@@ -2404,7 +3306,8 @@ fn render_clipboard_cards(
     scale: f32,
     state: &RenderSnapshot,
     filtered: &[usize],
-    offset: usize,
+    scroll: f32,
+    grid: (usize, f32, f32),
     now_epoch: i64,
     palette: &SurfacePalette,
     font: &str,
@@ -2412,14 +3315,19 @@ fn render_clipboard_cards(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
+    let (cols, card_h, row_gap) = grid;
     let gap = 8.0 * scale;
-    let card_w = (w - gap * 2.0) / 3.0;
+    let card_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
     let card_r = 10.0 * scale;
-    let total = filtered.len();
-    let max_start = total.saturating_sub(3);
-    let start = offset.min(max_start);
+    let (clip_top, clip_bottom) = (y, y + h);
 
-    for (slot, &abs_idx) in filtered.iter().skip(start).take(3).enumerate() {
+    for (i, &abs_idx) in filtered.iter().enumerate() {
+        let (row, slot) = (i / cols, i % cols);
+        let y = clip_top + row as f32 * (card_h + row_gap) - scroll;
+        let h = card_h;
+        if y + h < clip_top || y > clip_bottom {
+            continue;
+        }
         let item = &state.clipboard[abs_idx];
         let cx = x + slot as f32 * (card_w + gap);
         let is_active = abs_idx == 0;
@@ -2745,88 +3653,36 @@ fn render_clipboard_cards(
             },
         );
 
-        push_hit(
+        push_clipped_hit(
             hits,
             cx,
             y,
             card_w,
             h - footer_h,
+            clip_top,
+            clip_bottom,
             HitAction::CopyClipboardItem(abs_idx),
         );
-        push_hit(
+        push_clipped_hit(
             hits,
             cx,
             footer_y,
             card_w - pin_w - 2.0 * scale,
             footer_h,
+            clip_top,
+            clip_bottom,
             HitAction::CopyClipboardItem(abs_idx),
         );
-        push_hit(
+        push_clipped_hit(
             hits,
             pin_x,
             footer_y,
             pin_w + 2.0 * scale,
             footer_h,
+            clip_top,
+            clip_bottom,
             HitAction::TogglePinClipboard(abs_idx),
         );
-    }
-
-    // Floating carousel arrows on left/right when scrolled or overflowing
-    let nav_sz = 22.0 * scale;
-    let nav_y = y + (h - nav_sz) * 0.5;
-    if start > 0 {
-        let nx = x + 3.0 * scale;
-        let hov = is_hovered(hover_pos, nx, nav_y, nav_sz, nav_sz);
-        canvas.fill_circle(
-            nx + nav_sz * 0.5,
-            nav_y + nav_sz * 0.5,
-            nav_sz * 0.5,
-            Rgba::BLACK.with_alpha(if hov { 0.78 } else { 0.58 }),
-        );
-        canvas.stroke_circle(
-            nx + nav_sz * 0.5,
-            nav_y + nav_sz * 0.5,
-            nav_sz * 0.5,
-            hairline,
-            Rgba::WHITE.with_alpha(0.28),
-        );
-        icons::draw_icon(
-            canvas,
-            IconId::ChevronLeft,
-            nx + nav_sz * 0.5,
-            nav_y + nav_sz * 0.5,
-            10.5 * scale,
-            Rgba::WHITE,
-            1.6 * scale,
-        );
-        push_hit(hits, nx, nav_y, nav_sz, nav_sz, HitAction::ClipPage(-1));
-    }
-    if start + 3 < total {
-        let nx = x + w - nav_sz - 3.0 * scale;
-        let hov = is_hovered(hover_pos, nx, nav_y, nav_sz, nav_sz);
-        canvas.fill_circle(
-            nx + nav_sz * 0.5,
-            nav_y + nav_sz * 0.5,
-            nav_sz * 0.5,
-            Rgba::BLACK.with_alpha(if hov { 0.78 } else { 0.58 }),
-        );
-        canvas.stroke_circle(
-            nx + nav_sz * 0.5,
-            nav_y + nav_sz * 0.5,
-            nav_sz * 0.5,
-            hairline,
-            Rgba::WHITE.with_alpha(0.28),
-        );
-        icons::draw_icon(
-            canvas,
-            IconId::ChevronRight,
-            nx + nav_sz * 0.5,
-            nav_y + nav_sz * 0.5,
-            10.5 * scale,
-            Rgba::WHITE,
-            1.6 * scale,
-        );
-        push_hit(hits, nx, nav_y, nav_sz, nav_sz, HitAction::ClipPage(1));
     }
 }
 
@@ -2840,7 +3696,8 @@ fn render_clipboard_compact(
     scale: f32,
     state: &RenderSnapshot,
     filtered: &[usize],
-    offset: usize,
+    scroll: f32,
+    grid: (usize, f32, f32),
     now_epoch: i64,
     palette: &SurfacePalette,
     font: &str,
@@ -2848,21 +3705,20 @@ fn render_clipboard_compact(
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hairline = (0.75 * scale).max(0.5);
+    let (cols, tile_h, row_gap) = grid;
     let col_gap = 8.0 * scale;
-    let row_gap = 6.0 * scale;
-    let tile_w = (w - col_gap) * 0.5;
-    let tile_h = ((h - row_gap * 2.0) / 3.0).max(28.0 * scale);
+    let tile_w = (w - col_gap * (cols as f32 - 1.0)) / cols as f32;
     let tile_r = 9.0 * scale;
+    let (clip_top, clip_bottom) = (y, y + h);
 
-    let max_start = filtered.len().saturating_sub(6);
-    let start = offset.min(max_start);
-
-    for (slot, &abs_idx) in filtered.iter().skip(start).take(6).enumerate() {
-        let item = &state.clipboard[abs_idx];
-        let col = slot % 2;
-        let row = slot / 2;
+    for (i, &abs_idx) in filtered.iter().enumerate() {
+        let (row, col) = (i / cols, i % cols);
         let tx = x + col as f32 * (tile_w + col_gap);
-        let ty = y + row as f32 * (tile_h + row_gap);
+        let ty = clip_top + row as f32 * (tile_h + row_gap) - scroll;
+        if ty + tile_h < clip_top || ty > clip_bottom {
+            continue;
+        }
+        let item = &state.clipboard[abs_idx];
         let is_active = abs_idx == 0;
         let hov = is_hovered(hover_pos, tx, ty, tile_w, tile_h);
         let kind = classify_clip_item(item);
@@ -3060,20 +3916,24 @@ fn render_clipboard_compact(
             },
         );
 
-        push_hit(
+        push_clipped_hit(
             hits,
             tx,
             ty,
             tile_w - pin_w - 3.0 * scale,
             tile_h,
+            clip_top,
+            clip_bottom,
             HitAction::CopyClipboardItem(abs_idx),
         );
-        push_hit(
+        push_clipped_hit(
             hits,
             pin_x,
             ty,
             pin_w + 3.0 * scale,
             tile_h,
+            clip_top,
+            clip_bottom,
             HitAction::TogglePinClipboard(abs_idx),
         );
     }
@@ -3444,5 +4304,210 @@ mod tests {
         assert_eq!(format_clip_relative_age(1000, 1020), "Now");
         assert_eq!(format_clip_relative_age(1000, 1000 + 22 * 60), "22m");
         assert_eq!(format_clip_relative_age(1000, 1000 + 7200), "2h");
+    }
+
+    #[test]
+    fn notifications_tab_and_collapsed_notice_render_without_panicking() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        use super::super::surface::render_island_surface;
+        use super::super::{HitRegion, LocalUiView, RenderSnapshot, SysSubTab};
+        use super::render_tab_notifications;
+        use crate::config::ClipboardViewMode;
+        use crate::state::{ActiveNotice, IslandTab, NoticeKind, NotificationItem};
+        use crate::theme::{Rgba, SurfacePalette};
+        use crate::win32::d2d::{D2dEngine, LayeredSurface};
+
+        let engine = D2dEngine::new().expect("D2dEngine should initialize");
+        let surface = LayeredSurface::new(&engine, 960, 480).expect("LayeredSurface should initialize");
+
+        let mut cfg = AppConfig::default();
+        cfg.open_size_percent = 140; // Reproduces content_scale > 1.5 at >=125% DPI
+
+        let mut shared = SharedState::new(cfg.clone());
+        shared.active_tab = IslandTab::Notifications;
+
+        let samples: [(&str, &str, &str); 9] = [
+            ("Telegram", "Работа / Чат", "Добрый день! Проверьте пожалуйста новый релиз и логи 🚀"),
+            ("Outlook", "Ședință săptămânală", "Bună ziua! Întâlnirea începe la 14:30 cu echipa de producție — link în calendar."),
+            ("Discord", "", "Body with empty title — testing fallback path"),
+            ("Microsoft Teams", "Title with empty body", ""),
+            ("WhatsApp", "", ""),
+            ("Slack", "Deploy Bot", "This is an intentionally very long notification message that wraps across multiple lines in the notification card masonry layout to verify height clamping, DirectWrite wrapping, and scrollbar thumb calculation without ever panicking on small or large viewports."),
+            ("Telegram", "Telegram", "Same title as app name to test show_group == false branch"),
+            ("Windows Security", "Threat protection", "No current threats found."),
+            ("Antigravity", "Build Finished", "Release v0.4.6 compiled cleanly with 0 warnings."),
+        ];
+
+        for i in 0..40usize {
+            let (app, title, body) = samples[i % samples.len()];
+            shared.notifications.push(NotificationItem {
+                id: (i + 1) as u64,
+                app: app.to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+                timestamp: format!("{:02}:{:02}", (9 + i / 10) % 24, (i * 3) % 60),
+                kind: NoticeKind::Notification,
+                accent_color: if i % 2 == 0 {
+                    Some(Rgba::from_hex(0x2AABEE))
+                } else {
+                    None
+                },
+                activation: None,
+            });
+        }
+
+        let palette = SurfacePalette::from_style(cfg.surface, cfg.higher_contrast_text);
+        let max_scroll = Cell::new(0.0f32);
+
+        // 1. Direct render_tab_notifications stress across both modes, high DPI scales,
+        //    tiny opening-animation heights (h = 20.0), full heights, scroll offsets, and hover positions.
+        for mode in [ClipboardViewMode::Cards, ClipboardViewMode::Compact] {
+            cfg.notification_view_mode = mode;
+            shared.config.notification_view_mode = mode;
+            let snap = RenderSnapshot::from_shared(&shared, 0);
+
+            for &(scale, h) in &[(1.0f32, 20.0f32), (1.675, 20.0), (2.01, 20.0), (1.5, 220.0), (2.0, 260.0)] {
+                for &scroll_y in &[0.0f32, 48.0, 9999.0, -10.0, f32::NAN] {
+                    for &hover_pos in &[None, Some((120.0, 80.0)), Some((400.0, 120.0))] {
+                        let mut hits: Vec<HitRegion> = Vec::new();
+                        let res = surface.draw(&engine, |canvas| {
+                            render_tab_notifications(
+                                canvas,
+                                16.0,
+                                16.0,
+                                460.0,
+                                h,
+                                scale,
+                                &cfg,
+                                &snap,
+                                &palette,
+                                "Segoe UI",
+                                scroll_y,
+                                &max_scroll,
+                                None,
+                                hover_pos,
+                                &mut Some(&mut hits),
+                            );
+                        });
+                        assert!(res.is_ok(), "render_tab_notifications failed for mode={mode:?}, scale={scale}, h={h}");
+                    }
+                }
+            }
+        }
+
+        // 2. Full render_island_surface opening animation sweep (exact Bell-click repro: openness 0.08..1.0 at 150% DPI + 140% open_size_percent)
+        let snap = RenderSnapshot::from_shared(&shared, 0);
+        for &openness in &[0.08f32, 0.12, 0.35, 1.0] {
+            let h = 46.0 + (280.0 - 46.0) * openness;
+            let w = 260.0 + (620.0 - 260.0) * openness;
+            let view = LocalUiView {
+                sys_sub_tab: SysSubTab::Overview,
+                show_qr: false,
+                qr_matrix: None,
+                notif_scroll_y: 0.0,
+                notif_max_scroll_y: &max_scroll,
+                notif_app_filter: None,
+                files_offset: 0,
+                clip_scroll_y: 0.0,
+                clip_max_scroll_y: &max_scroll,
+                clip_filter: ClipboardFilter::All,
+                sys_offset: 0,
+                agents_offset: 0,
+                mixer_offset: 0,
+                downloads_offset: 0,
+                vpn_offset: 0,
+                pulse_phase: 0.5,
+                dominant_glow: None,
+                album_palette: None,
+                show_lyrics: false,
+                lyric_scroll_pos: 0.0,
+                tab_t: 1.0,
+                tab_pill_x: 2.0,
+                openness,
+                stealth_mode: false,
+                notif_banner_hovered: false,
+            };
+            let mut hits: Vec<HitRegion> = Vec::new();
+            let res = surface.draw(&engine, |canvas| {
+                render_island_surface(
+                    canvas,
+                    40.0,
+                    8.0,
+                    w,
+                    h,
+                    1.5,
+                    openness,
+                    &cfg,
+                    &snap,
+                    &view,
+                    Some((160.0, 60.0)),
+                    Some(&mut hits),
+                );
+            });
+            assert!(res.is_ok(), "render_island_surface failed at openness={openness}");
+        }
+
+        // 3. Collapsed notice banner in both unhovered and hovered states (Cyrillic + long body)
+        shared.active_notice = Some(ActiveNotice {
+            title: "Telegram — Рабочий чат 🚀".to_string(),
+            subtitle: "Добрый день! Ședința începe în 5 minute. Verificați documentul atașat.".to_string(),
+            value: None,
+            kind: NoticeKind::Notification,
+            accent_color: Some(Rgba::from_hex(0x2AABEE)),
+            app_name: Some("Telegram".to_string()),
+            activation: None,
+            expires_at: Instant::now() + Duration::from_secs(10),
+        });
+        let snap_notice = RenderSnapshot::from_shared(&shared, 0);
+        for hovered in [false, true] {
+            let h = if hovered { 180.0 } else { 96.0 };
+            let view = LocalUiView {
+                sys_sub_tab: SysSubTab::Overview,
+                show_qr: false,
+                qr_matrix: None,
+                notif_scroll_y: 0.0,
+                notif_max_scroll_y: &max_scroll,
+                notif_app_filter: None,
+                files_offset: 0,
+                clip_scroll_y: 0.0,
+                clip_max_scroll_y: &max_scroll,
+                clip_filter: ClipboardFilter::All,
+                sys_offset: 0,
+                agents_offset: 0,
+                mixer_offset: 0,
+                downloads_offset: 0,
+                vpn_offset: 0,
+                pulse_phase: 0.5,
+                dominant_glow: None,
+                album_palette: None,
+                show_lyrics: false,
+                lyric_scroll_pos: 0.0,
+                tab_t: 1.0,
+                tab_pill_x: 0.0,
+                openness: 0.0,
+                stealth_mode: false,
+                notif_banner_hovered: hovered,
+            };
+            let mut hits: Vec<HitRegion> = Vec::new();
+            let res = surface.draw(&engine, |canvas| {
+                render_island_surface(
+                    canvas,
+                    40.0,
+                    8.0,
+                    420.0,
+                    h,
+                    1.5,
+                    0.0,
+                    &cfg,
+                    &snap_notice,
+                    &view,
+                    if hovered { Some((200.0, 60.0)) } else { None },
+                    Some(&mut hits),
+                );
+            });
+            assert!(res.is_ok(), "collapsed notice render failed for hovered={hovered}");
+        }
     }
 }

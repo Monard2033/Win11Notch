@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::PrintWindow;
 
 use crate::config::{AppConfig, IslandAlignment, IslandShape, TaskbarLayout, TaskbarPosition};
-use crate::state::BackgroundApp;
+use crate::state::{BackgroundApp, NetworkKind, NetworkStatus};
 use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{draw_icon, IconId};
 use crate::win32::d2d::{Canvas, NotchEdge, TextAlign};
@@ -37,6 +37,7 @@ pub(super) fn draw_top_bar(
     audio_muted: bool,
     notif_count: usize,
     agent_attention: bool,
+    net: &NetworkStatus,
     time_str: &str,
     date_str: &str,
     island_w: f32,
@@ -106,7 +107,7 @@ pub(super) fn draw_top_bar(
                 border_col,
             );
         }
-        // Invisible 5px safe-zone below Top Bar is reserved via AppBar thickness in taskbar/mod.rs
+        // Reserved strip below the Top Bar (bar + split margin + notch overhang) is computed in taskbar/mod.rs
         regions.push(HitRegion {
             rect: lw,
             target: HitTarget::Background,
@@ -143,7 +144,7 @@ pub(super) fn draw_top_bar(
     regions.push(HitRegion {
         rect: grip_rect,
         target: HitTarget::DragHandle,
-        tooltip: Some("Drag to detach Taskbar".to_string()),
+        tooltip: Some("Drag to detach Taskbar (Right-click: Cycle edge)".to_string()),
     });
     x += grip_w + 4.0;
 
@@ -169,7 +170,7 @@ pub(super) fn draw_top_bar(
     };
     let right_reserve = m.bell_w
         + clock_w
-        + m.btn_sz * 4.0
+        + m.btn_sz * 3.0
         + if cfg.taskbar_show_desktop_btn {
             m.strip_w + 8.0
         } else {
@@ -206,6 +207,7 @@ pub(super) fn draw_top_bar(
                 exe_path: app.exe_path.clone(),
                 name: app.name.clone(),
                 is_pinned: app.is_pinned,
+                group: app.group.clone(),
             },
             tooltip: Some(tip),
         });
@@ -297,26 +299,16 @@ pub(super) fn draw_top_bar(
         rx -= clock_w + 6.0;
     }
 
-    // 3. Settings Gear
-    let gear_rect = RectF::new(rx - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
-    if gear_rect.x >= min_right_x {
-        draw_gear_button(c, p, gear_rect, is_hovered(hover_pos, gear_rect));
+    // 3. Network (Wi-Fi / Ethernet) — replaces the old Settings gear (Settings stays
+    // reachable from the Island header, Start, tray and Alt+Shift+S) and the Detach
+    // button (the left grip already detaches by drag; right-click it to cycle edges).
+    let net_rect = RectF::new(rx - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
+    if net_rect.x >= min_right_x {
+        draw_network_button(c, p, net_rect, net, is_hovered(hover_pos, net_rect));
         regions.push(HitRegion {
-            rect: gear_rect,
-            target: HitTarget::SettingsGear,
-            tooltip: Some("NotchMonard Settings".to_string()),
-        });
-        rx -= btn_sz + 4.0;
-    }
-
-    // 4. Dock/Detach quick button
-    let dock_rect = RectF::new(rx - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
-    if dock_rect.x >= min_right_x {
-        draw_dock_button(c, p, dock_rect, false, is_hovered(hover_pos, dock_rect));
-        regions.push(HitRegion {
-            rect: dock_rect,
-            target: HitTarget::DockToggle,
-            tooltip: Some("Detach Taskbar (Right-click: Cycle edge)".to_string()),
+            rect: net_rect,
+            target: HitTarget::Network,
+            tooltip: Some(network_tooltip(net)),
         });
         rx -= btn_sz + 4.0;
     }
@@ -361,6 +353,7 @@ pub(super) fn draw_horizontal_dock(
     audio_muted: bool,
     notif_count: usize,
     agent_attention: bool,
+    net: &NetworkStatus,
     time_str: &str,
     date_str: &str,
     apps_panel_open: bool,
@@ -411,7 +404,7 @@ pub(super) fn draw_horizontal_dock(
         rect: grip,
         target: HitTarget::DragHandle,
         tooltip: Some(if detached {
-            "Drag freely вЂ” snap near any edge".to_string()
+            "Drag freely — snap near any edge".to_string()
         } else {
             "Drag off edge to detach".to_string()
         }),
@@ -478,6 +471,7 @@ pub(super) fn draw_horizontal_dock(
                 exe_path: app.exe_path.clone(),
                 name: app.name.clone(),
                 is_pinned: app.is_pinned,
+                group: app.group.clone(),
             },
             tooltip: Some(app.title.clone()),
         });
@@ -553,13 +547,13 @@ pub(super) fn draw_horizontal_dock(
         rx -= m.clock_w + 6.0;
     }
 
-    let gear = RectF::new(rx - m.btn_sz, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
-    if gear.x >= min_rx {
-        draw_gear_button(c, p, gear, is_hovered(hover_pos, gear));
+    let net_rect = RectF::new(rx - m.btn_sz, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
+    if net_rect.x >= min_rx {
+        draw_network_button(c, p, net_rect, net, is_hovered(hover_pos, net_rect));
         regions.push(HitRegion {
-            rect: gear,
-            target: HitTarget::SettingsGear,
-            tooltip: Some("Settings".to_string()),
+            rect: net_rect,
+            target: HitTarget::Network,
+            tooltip: Some(network_tooltip(net)),
         });
         rx -= m.btn_sz + 4.0;
     }
@@ -660,6 +654,7 @@ pub(super) fn draw_vertical_dock(
     audio_muted: bool,
     notif_count: usize,
     agent_attention: bool,
+    net: &NetworkStatus,
     time_str: &str,
     date_str: &str,
     hover_pos: Option<(f32, f32)>,
@@ -776,6 +771,7 @@ pub(super) fn draw_vertical_dock(
                 exe_path: app.exe_path.clone(),
                 name: app.name.clone(),
                 is_pinned: app.is_pinned,
+                group: app.group.clone(),
             },
             tooltip: Some(app.title.clone()),
         });
@@ -880,13 +876,13 @@ pub(super) fn draw_vertical_dock(
         by -= m.clock_h + 4.0;
     }
 
-    let gear = RectF::new(cx - m.btn_sz * 0.5, by - m.btn_sz, m.btn_sz, m.btn_sz);
-    if gear.y >= min_by {
-        draw_gear_button(c, p, gear, is_hovered(hover_pos, gear));
+    let net_rect = RectF::new(cx - m.btn_sz * 0.5, by - m.btn_sz, m.btn_sz, m.btn_sz);
+    if net_rect.y >= min_by {
+        draw_network_button(c, p, net_rect, net, is_hovered(hover_pos, net_rect));
         regions.push(HitRegion {
-            rect: gear,
-            target: HitTarget::SettingsGear,
-            tooltip: Some("Settings".to_string()),
+            rect: net_rect,
+            target: HitTarget::Network,
+            tooltip: Some(network_tooltip(net)),
         });
         by -= m.btn_sz + 4.0;
     }
@@ -952,7 +948,7 @@ pub(super) fn draw_vertical_dock(
             regions.push(HitRegion {
                 rect: met,
                 target: HitTarget::MetricsPill,
-                tooltip: Some(format!("CPU {:.0}% В· RAM {:.0}%", cpu_pct, ram_pct)),
+                tooltip: Some(format!("CPU {:.0}% · RAM {:.0}%", cpu_pct, ram_pct)),
             });
             by -= m.met_h + 4.0;
         }
@@ -1182,6 +1178,22 @@ fn draw_app_slot(
         );
     }
 
+    // Window-count badge for grouped apps (top-right corner of the icon).
+    if app.group.len() > 1 {
+        let label = if app.group.len() > 9 {
+            "9+".to_string()
+        } else {
+            app.group.len().to_string()
+        };
+        let bh = (slot_min * 0.34).clamp(11.0, 18.0);
+        let bw = if label.len() > 1 { bh * 1.45 } else { bh };
+        let bx = (ix + icon_size - bw * 0.62).min(r.x + r.w - bw);
+        let by = (iy - bh * 0.30).max(r.y);
+        c.fill_rounded_rect(bx - 1.2, by - 1.2, bw + 2.4, bh + 2.4, (bh + 2.4) * 0.5, (bh + 2.4) * 0.5, p.bg);
+        c.fill_rounded_rect(bx, by, bw, bh, bh * 0.5, bh * 0.5, p.accent);
+        c.draw_text(&label, bx, by, bw, bh, font, (bh * 0.66).clamp(8.0, 12.0), true, Rgba::WHITE, TextAlign::Center);
+    }
+
     // NotchPixel-style pill indicator: bright white for active foreground, soft dim grey for running background
     if app.is_running {
         let ind_col = if app.is_active {
@@ -1296,7 +1308,7 @@ fn draw_metrics_pill(
         p.text_secondary,
         1.4,
     );
-    let txt = format!("{:.0}% В· {:.0}%", cpu, ram);
+    let txt = format!("{:.0}% · {:.0}%", cpu, ram);
     let text_x = (r.h * 0.78).clamp(22.0, 36.0);
     let avail_w = (r.w - text_x - 6.0).max(16.0);
     let fs = (r.h * 0.34).clamp(11.5, 16.0).min(avail_w / 5.4);
@@ -1659,26 +1671,99 @@ fn draw_rotate_button(
     );
 }
 
-fn draw_gear_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, hovered: bool) {
+fn network_tooltip(net: &NetworkStatus) -> String {
+    format!(
+        "{} (Click: Networks · Right-click: Network settings)",
+        crate::services::network::describe(net)
+    )
+}
+
+/// Wi-Fi arcs filled up to the signal bars, a wired-network glyph for Ethernet,
+/// dimmed arcs with a slash when disconnected, and an amber dot when the link
+/// is up but Windows reports no Internet access.
+fn draw_network_button(
+    c: &Canvas<'_>,
+    p: &SurfacePalette,
+    r: RectF,
+    net: &NetworkStatus,
+    hovered: bool,
+) {
     let rad = (r.w.min(r.h) * 0.26).clamp(6.0, 13.0);
     if hovered {
         c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
-    let col = if hovered {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
-    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
-    draw_icon(
-        c,
-        IconId::Gear,
-        r.x + r.w * 0.5,
-        r.y + r.h * 0.5,
-        icon_sz,
-        col,
-        1.45,
-    );
+    let on = if hovered { p.text_primary } else { p.text_secondary };
+    let off = on.with_alpha(0.22);
+    let sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
+    let stroke = (sz * 0.095).clamp(1.25, 2.2);
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+
+    match net.kind {
+        NetworkKind::Ethernet | NetworkKind::Other => {
+            // Three-node wired topology: uplink box -> bus -> two endpoints.
+            let bw = sz * 0.34;
+            let bh = sz * 0.26;
+            let top_y = cy - sz * 0.46;
+            let bus_y = cy + sz * 0.02;
+            let low_y = cy + sz * 0.20;
+            let br = bh * 0.28;
+            c.stroke_rounded_rect(cx - bw * 0.5, top_y, bw, bh, br, br, stroke, on);
+            c.draw_line(cx, top_y + bh, cx, bus_y, stroke, on);
+            let dx = sz * 0.30;
+            c.draw_line(cx - dx, bus_y, cx + dx, bus_y, stroke, on);
+            for sx in [cx - dx, cx + dx] {
+                c.draw_line(sx, bus_y, sx, low_y, stroke, on);
+                c.stroke_rounded_rect(sx - bw * 0.5, low_y, bw, bh, br, br, stroke, on);
+            }
+        }
+        NetworkKind::Cellular => {
+            let bars = 4;
+            let bw = sz * 0.14;
+            let gap = sz * 0.09;
+            let total = bars as f32 * bw + (bars - 1) as f32 * gap;
+            let base = cy + sz * 0.42;
+            for i in 0..bars {
+                let h = sz * (0.25 + 0.2 * i as f32);
+                let x = cx - total * 0.5 + i as f32 * (bw + gap);
+                c.fill_rounded_rect(x, base - h, bw, h, bw * 0.3, bw * 0.3, on);
+            }
+        }
+        NetworkKind::Wifi | NetworkKind::Disconnected => {
+            let lit = if net.kind == NetworkKind::Wifi {
+                crate::services::network::wifi_bars(net.signal).max(1)
+            } else {
+                0
+            };
+            // Origin of the fan sits low so the arcs are optically centred.
+            let ox = cx;
+            let oy = cy + sz * 0.26;
+            c.fill_circle(ox, oy - stroke * 0.2, stroke * 0.95, if lit >= 1 { on } else { off });
+            for ring in 1..=3u8 {
+                let radius = sz * (0.17 + 0.155 * (ring - 1) as f32);
+                let col = if lit > ring { on } else { off };
+                let mut pts = Vec::with_capacity(13);
+                for k in 0..=12 {
+                    // 100° fan centred straight up.
+                    let ang = (-140.0 + 100.0 * k as f32 / 12.0).to_radians();
+                    pts.push((ox + radius * ang.cos(), oy + radius * ang.sin()));
+                }
+                c.stroke_polyline(&pts, stroke, col, false);
+            }
+            if net.kind == NetworkKind::Disconnected {
+                let d = sz * 0.42;
+                c.draw_line(cx - d, cy - d, cx + d, cy + d, stroke * 1.1, on);
+            }
+        }
+    }
+
+    if net.kind != NetworkKind::Disconnected && !net.internet {
+        let dot = (sz * 0.17).max(3.0);
+        let dx = cx + sz * 0.42;
+        let dy = cy - sz * 0.34;
+        c.fill_circle(dx, dy, dot + 1.2, p.bg);
+        c.fill_circle(dx, dy, dot, p.warning);
+    }
 }
 
 fn draw_clock_pill(
@@ -1725,7 +1810,7 @@ fn draw_clock_pill(
             TextAlign::Center,
         );
     } else {
-        let txt = format!("{time_str} В· {date_str}");
+        let txt = format!("{time_str} · {date_str}");
         let fs = (r.h * 0.45).clamp(12.0, 15.0).min(avail_w / 7.5);
         c.draw_text(
             &txt,
@@ -2157,7 +2242,9 @@ pub(super) fn draw_floating_badge(
     let s = taskbar_res_scale();
     let badge_fs = 13.0 * s;
     let (tw, _) = c.measure_text(text, font, badge_fs, true, 300.0 * s, 24.0 * s);
-    let pill_w = (tw + 22.0 * s).clamp(96.0 * s, win_w.max(96.0) - 8.0);
+    let max_pill_w = (win_w - 8.0).max(40.0);
+    let min_pill_w = (96.0 * s).min(max_pill_w);
+    let pill_w = (tw + 22.0 * s).clamp(min_pill_w, max_pill_w);
     let pill_h = 26.0 * s;
     let tx = (bar.x + (bar.w - pill_w) * 0.5).clamp(4.0, (win_w - pill_w - 4.0).max(4.0));
     let ty = if cfg.taskbar_position == TaskbarPosition::Bottom {

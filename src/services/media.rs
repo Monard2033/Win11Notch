@@ -60,7 +60,7 @@ fn run_loop(state: AppState) {
         // SMTC/WinRT polling to keep the game's CPU/DPC budget clean.
         if state
             .lock()
-            .map(|s| s.fullscreen_detected)
+            .map(|s| s.all_islands_hidden_by_gaming)
             .unwrap_or(false)
         {
             thread::sleep(Duration::from_millis(1000));

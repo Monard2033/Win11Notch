@@ -67,8 +67,20 @@ fn scan_dir(dir: &Path) -> Vec<DownloadItem> {
             continue;
         };
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let modified_epoch_sec = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let size_bytes = if meta.is_dir() { 0 } else { meta.len() };
         let path = entry.path().to_string_lossy().into_owned();
+        let in_progress = is_temp_download(&name);
+        // The directory listing's size lags for files still open for writing;
+        // query the file itself so the live download readout is accurate.
+        let size_bytes = if in_progress {
+            fs::metadata(entry.path()).map(|m| m.len()).unwrap_or(size_bytes)
+        } else {
+            size_bytes
+        };
 
         collected.push((
             modified,
@@ -77,6 +89,9 @@ fn scan_dir(dir: &Path) -> Vec<DownloadItem> {
                 name,
                 size_bytes,
                 modified_label: format_modified(modified),
+                modified_epoch_sec,
+                in_progress,
+                speed_bps: 0,
             },
         ));
     }
@@ -117,8 +132,21 @@ fn run_loop(state: AppState) {
         s.dirty_island = true;
     }
 
+    // Previous size samples of in-progress downloads, for the live speed readout.
+    let mut prev_sizes: std::collections::HashMap<String, (u64, std::time::Instant)> =
+        std::collections::HashMap::new();
     loop {
-        if sleep_interruptible(&state, Duration::from_secs(4)) {
+        // Poll fast while something is downloading so the notch Live Activity stays live.
+        let active = state
+            .lock()
+            .map(|s| s.downloads.iter().any(|d| d.in_progress))
+            .unwrap_or(false);
+        let wait = if active {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_secs(4)
+        };
+        if sleep_interruptible(&state, wait) {
             break;
         }
 
@@ -130,7 +158,19 @@ fn run_loop(state: AppState) {
             continue;
         }
 
-        let items = scan_dir(&dir);
+        let mut items = scan_dir(&dir);
+        let now = std::time::Instant::now();
+        let mut next_sizes = std::collections::HashMap::new();
+        for item in items.iter_mut().filter(|i| i.in_progress) {
+            if let Some((old, at)) = prev_sizes.get(&item.path) {
+                let dt = now.duration_since(*at).as_secs_f64();
+                if dt > 0.2 && item.size_bytes >= *old {
+                    item.speed_bps = ((item.size_bytes - old) as f64 / dt) as u64;
+                }
+            }
+            next_sizes.insert(item.path.clone(), (item.size_bytes, now));
+        }
+        prev_sizes = next_sizes;
         let mut newly_finished: Option<String> = None;
 
         for item in &items {

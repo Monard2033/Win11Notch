@@ -642,36 +642,40 @@ fn spawn_foreground_monitor(state: AppState) {
         .name("fg_monitor".to_string())
         .spawn(move || {
             let mut last_sig: Option<(isize, i32, i32, i32, i32)> = None;
-            let mut last_state = (false, false);
+            let mut any_fs = false;
+            let mut idle_ticks: u32 = 0;
             loop {
                 let quit = state.lock().map(|s| s.request_quit).unwrap_or(true);
                 if quit {
                     break;
                 }
                 // Expensive fullscreen analysis only when the focused window or
-                // its rect actually changed. While a game keeps focus this turns
-                // a multi-ms z-order walk into a cheap 0.1ms check.
+                // its rect actually changed, plus a lightweight periodic refresh (~600ms)
+                // so a non-focused monitor exiting fullscreen restores its bar promptly.
                 let sig = win32::dpi::foreground_signature();
                 if last_sig == Some(sig) {
-                    std::thread::sleep(Duration::from_millis(if last_state.0 { 500 } else { 200 }));
+                    idle_ticks = idle_ticks.wrapping_add(1);
+                    if idle_ticks % 3 == 0 {
+                        let states = win32::dpi::detect_all_monitor_states();
+                        any_fs = states.iter().any(|m| m.fullscreen);
+                        if let Ok(mut s) = state.lock() {
+                            s.update_monitor_states(states);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(if any_fs { 500 } else { 200 }));
                     continue;
                 }
                 last_sig = Some(sig);
-                let (is_fs, is_max) = win32::dpi::detect_foreground_state();
-                last_state = (is_fs, is_max);
+                idle_ticks = 0;
+                let states = win32::dpi::detect_all_monitor_states();
+                any_fs = states.iter().any(|m| m.fullscreen);
                 if let Ok(mut s) = state.lock() {
                     if s.request_quit {
                         break;
                     }
-                    if s.fullscreen_detected != is_fs || s.maximized_detected != is_max {
-                        s.fullscreen_detected = is_fs;
-                        s.maximized_detected = is_max;
-                        s.dirty_island = true;
-                        s.dirty_taskbar = true;
-                        s.dirty_overlay = true;
-                    }
+                    s.update_monitor_states(states);
                 }
-                std::thread::sleep(Duration::from_millis(if is_fs { 500 } else { 200 }));
+                std::thread::sleep(Duration::from_millis(if any_fs { 500 } else { 200 }));
             }
         });
 }
@@ -753,7 +757,9 @@ fn run_app() -> windows::core::Result<()> {
         // Never touch the user's real Windows taskbar during automated smoke verification.
         config.taskbar_replace_windows = false;
     } else if config.run_at_startup {
-        let _ = services::quick_tools::set_run_at_startup(true);
+        std::thread::spawn(|| {
+            let _ = services::quick_tools::set_run_at_startup(true);
+        });
     }
 
     let initial_timer_ms = config.motion_mode.frame_interval_ms();
@@ -959,7 +965,7 @@ fn run_app() -> windows::core::Result<()> {
                         color_picker_req,
                         quit_req,
                         monitor_mode,
-                        fullscreen_detected,
+                        any_gaming_fullscreen,
                     ) = match state.lock() {
                         Ok(mut s) => {
                             let open = s.request_open_settings;
@@ -978,7 +984,7 @@ fn run_app() -> windows::core::Result<()> {
                                 cp,
                                 s.request_quit,
                                 s.config.monitor_mode,
-                                s.fullscreen_detected,
+                                s.any_gaming_fullscreen(),
                             )
                         }
                         Err(_) => (
@@ -1093,9 +1099,15 @@ fn run_app() -> windows::core::Result<()> {
                         window.tick(dt);
                     }
                     // Shared dirty flag is consumed by every Island instance above,
-                    // then cleared once here so both monitors process the same update.
+                    // then cleared once here so every monitor processes the same update.
+                    // Background pollers suspend only when EVERY Island display is hidden by
+                    // a fullscreen game (so dual-monitor users keep their 2nd monitor Notch live).
+                    let all_islands_hidden_by_gaming = any_gaming_fullscreen
+                        && !islands.is_empty()
+                        && islands.iter().all(|w| !w.is_visible());
                     if let Ok(mut s) = state.lock() {
                         s.dirty_island = false;
+                        s.all_islands_hidden_by_gaming = all_islands_hidden_by_gaming;
                     }
                     for window in taskbars.iter_mut() {
                         window.tick();
@@ -1116,9 +1128,11 @@ fn run_app() -> windows::core::Result<()> {
                     let is_animating = islands.iter().any(|w| w.is_animating())
                         || taskbars.iter().any(|w| w.is_animating())
                         || color_picker.is_active();
-                    // While a fullscreen game runs, stay at a light 30Hz poll and release
-                    // the global 1ms timer: no animation work should fight the game.
-                    let gaming_mode = fullscreen_detected;
+                    // While EVERY Island is hidden by a fullscreen game, stay at a light
+                    // 30Hz poll and release the global 1ms timer. When a second monitor's
+                    // Island is visible, idle state still releases the 1ms timer automatically
+                    // while allowing smooth animation if the user interacts on the 2nd screen.
+                    let gaming_mode = all_islands_hidden_by_gaming;
                     let interval_us = if is_animating && !gaming_mode {
                         let base = motion_mode.active_interval_us(monitor_hz);
                         if color_picker.is_active() {

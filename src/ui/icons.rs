@@ -51,8 +51,14 @@ pub enum IconId {
     Detach,
     Dock,
     Monitor,
+    Laptop,
     Sparkles,
     Lyrics,
+    Shield,
+    Note,
+    Copy,
+    Power,
+    Restart,
 }
 
 /// Draw a 100% monochrome anti-aliased vector icon centered at `(cx, cy)` within `size x size`.
@@ -612,6 +618,37 @@ pub fn draw_icon(
             canvas.draw_line(cx, cy + 0.08 * size, cx, cy + 0.34 * size, sw, color);
         }
 
+        IconId::Power => {
+            // Open ring (gap at 12 o'clock) + vertical stem.
+            let r = 0.34 * size;
+            let pts: Vec<(f32, f32)> = (0..=24)
+                .map(|k| {
+                    let a = (125.0 + 290.0 * k as f32 / 24.0f32).to_radians();
+                    (cx + r * a.cos(), cy + 0.04 * size - r * a.sin())
+                })
+                .collect();
+            canvas.stroke_polyline(&pts, sw, color, false);
+            canvas.draw_line(cx, cy - 0.40 * size, cx, cy - 0.02 * size, sw, color);
+        }
+        IconId::Restart => {
+            // 300° clockwise arc with an arrow head at its end.
+            let r = 0.32 * size;
+            let pts: Vec<(f32, f32)> = (0..=24)
+                .map(|k| {
+                    let a = (60.0 - 300.0 * k as f32 / 24.0f32).to_radians();
+                    (cx + r * a.cos(), cy - r * a.sin())
+                })
+                .collect();
+            canvas.stroke_polyline(&pts, sw, color, false);
+            let (ex, ey) = (cx + r * (60.0f32).to_radians().cos(), cy - r * (60.0f32).to_radians().sin());
+            let h = 0.17 * size;
+            canvas.stroke_polyline(
+                &[(ex - h, ey - 0.02 * size), (ex + 0.01 * size, ey), (ex + 0.03 * size, ey - h)],
+                sw,
+                color,
+                false,
+            );
+        }
         IconId::Lock => {
             canvas.stroke_rounded_rect(
                 cx - 0.26 * size,
@@ -967,6 +1004,129 @@ pub fn draw_icon(
                     color,
                 );
             }
+        }
+        IconId::Laptop => {
+            // Laptop lid/screen
+            canvas.stroke_rounded_rect(
+                cx - 0.30 * size,
+                cy - 0.28 * size,
+                0.60 * size,
+                0.42 * size,
+                0.06 * size,
+                0.06 * size,
+                sw,
+                color,
+            );
+            // Wide keyboard base
+            canvas.draw_line(
+                cx - 0.42 * size,
+                cy + 0.24 * size,
+                cx + 0.42 * size,
+                cy + 0.24 * size,
+                sw * 1.15,
+                color,
+            );
+        }
+        IconId::Shield => {
+            // Clean monochrome Windows VPN shield outline + small keyhole dot inside
+            let pts = [
+                p(0.0, -0.36),
+                p(0.30, -0.24),
+                p(0.28, 0.04),
+                p(0.16, 0.24),
+                p(0.0, 0.36),
+                p(-0.16, 0.24),
+                p(-0.28, 0.04),
+                p(-0.30, -0.24),
+            ];
+            canvas.stroke_polyline(&pts, sw, color, true);
+            canvas.fill_circle(cx, cy - 0.03 * size, 0.075 * size, color);
+            canvas.draw_line(
+                cx,
+                cy + 0.02 * size,
+                cx,
+                cy + 0.14 * size,
+                sw * 0.95,
+                color,
+            );
+        }
+        IconId::Note => {
+            // Notepad page with horizontal text lines + diagonal edit pencil stroke
+            canvas.stroke_polyline(
+                &[
+                    p(0.18, -0.34),
+                    p(-0.32, -0.34),
+                    p(-0.32, 0.34),
+                    p(0.28, 0.34),
+                    p(0.28, 0.04),
+                ],
+                sw,
+                color,
+                false,
+            );
+            // Text lines on page
+            canvas.draw_line(
+                cx - 0.18 * size,
+                cy - 0.14 * size,
+                cx + 0.06 * size,
+                cy - 0.14 * size,
+                sw * 0.85,
+                color,
+            );
+            canvas.draw_line(
+                cx - 0.18 * size,
+                cy + 0.02 * size,
+                cx + 0.00 * size,
+                cy + 0.02 * size,
+                sw * 0.85,
+                color,
+            );
+            canvas.draw_line(
+                cx - 0.18 * size,
+                cy + 0.18 * size,
+                cx + 0.12 * size,
+                cy + 0.18 * size,
+                sw * 0.85,
+                color,
+            );
+            // Diagonal pencil in top-right
+            canvas.draw_line(
+                cx + 0.06 * size,
+                cy + 0.02 * size,
+                cx + 0.36 * size,
+                cy - 0.28 * size,
+                sw * 1.1,
+                color,
+            );
+        }
+        IconId::Copy => {
+            // Two overlapping rounded squares
+            let s = 0.46 * size;
+            let r = 0.08 * size;
+            // Front square (bottom-right)
+            canvas.stroke_rounded_rect(
+                cx - 0.10 * size,
+                cy - 0.10 * size,
+                s,
+                s,
+                r,
+                r,
+                sw,
+                color,
+            );
+            // Back square upper-left L-frame
+            canvas.stroke_polyline(
+                &[
+                    p(-0.18, 0.10),
+                    p(-0.34, 0.10),
+                    p(-0.34, -0.34),
+                    p(0.10, -0.34),
+                    p(0.10, -0.18),
+                ],
+                sw,
+                color,
+                false,
+            );
         }
     }
 }
