@@ -1,4 +1,4 @@
-## Win11Notch v0.4.6
+## Win11Notch v0.5.3
 
 Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,21 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ---
 
-### What's New in v0.4.6
+### What's New in v0.5.3
+
+- **Right-Click Jump Lists & Uniform Native Tray Icons (`src/ui/taskbar/`):**
+  - Right-clicking taskbar apps now opens native Windows Jump Lists (recent files, app tasks, and pinned items).
+  - System tray glyphs are rendered natively with uniform icon sizing across DPI scales.
+- **Unified Light / Dark Theme & Per-Surface Variants:**
+  - Added single **Taskbar & Notch theme** (`System` / `Dark` / `Light`) applying across Taskbar, Notch/Island, and Start, with dedicated dark and light variants for every surface (`Glass`, `Graphite`, `Rose`, `Sakura`, `Frost`, `Pure White`, etc.).
+  - Smooth water-drop opening animation for Settings.
+- **Taskbar Status, Network & Flyout Toggles:**
+  - Added right-zone network status (Wi-Fi/Ethernet), laptop battery & charging indicator, and clickable active keyboard layout indicator (`ENG`/`RON`/`RUS`) with layout switcher menu.
+  - Added taskbar flyout toggles, Live Activities, smarter Start indexing, and vertical Clipboard mode.
+- **Background Apps & Shell Toast Activation:**
+  - Fixed Background Apps clicks to focus/open the app's real window instead of internal helper/cloaked windows, smoothed notification transitions, and switched toast activation to shell-only handling.
+
+### Previous Highlights (v0.4.6)
 
 - **Game-Safe Performance & Dynamic 1ms Timer (`src/main.rs`, `src/win32/dpi.rs`):**
   - `timeBeginPeriod(1)` is now acquired only while UI animations are actively running and released (`timeEndPeriod`) when idle or hidden.
