@@ -1377,19 +1377,14 @@ fn draw_volume_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, muted: bool,
     } else {
         p.text_secondary
     };
-    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
-    draw_icon(
+    // Native Windows glyphs: Volume3 / Mute.
+    draw_glyph(
         c,
-        if muted {
-            IconId::VolumeMute
-        } else {
-            IconId::VolumeHigh
-        },
+        if muted { '\u{E74F}' } else { '\u{E995}' },
         r.x + r.w * 0.5,
         r.y + r.h * 0.5,
-        icon_sz,
+        tray_icon_px(r) * GLYPH_VOLUME_SCALE,
         col,
-        1.45,
     );
 }
 
@@ -1408,7 +1403,7 @@ fn draw_dock_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, detached: bool
     } else {
         p.text_secondary
     };
-    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
+    let icon_sz = tray_icon_px(r) * LINE_ICON_SCALE;
     draw_icon(
         c,
         if detached {
@@ -1454,7 +1449,7 @@ fn draw_apps_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, open: bool, ho
     } else {
         p.text_secondary
     };
-    let icon_sz = (r.w.min(r.h) * 0.56).clamp(13.0, 32.0);
+    let icon_sz = tray_icon_px(r) * APPS_ICON_SCALE;
     draw_icon(
         c,
         IconId::Apps,
@@ -1732,29 +1727,16 @@ fn draw_network_button(
         c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
     let on = if hovered { p.text_primary } else { p.text_secondary };
-    let off = on.with_alpha(0.22);
-    let sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
+    let off = on.with_alpha(0.25);
+    let sz = tray_icon_px(r);
     let stroke = (sz * 0.095).clamp(1.25, 2.2);
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
 
+    // Native Windows glyphs (Segoe Fluent Icons), as in the system tray.
     match net.kind {
         NetworkKind::Ethernet | NetworkKind::Other => {
-            // Three-node wired topology: uplink box -> bus -> two endpoints.
-            let bw = sz * 0.34;
-            let bh = sz * 0.26;
-            let top_y = cy - sz * 0.46;
-            let bus_y = cy + sz * 0.02;
-            let low_y = cy + sz * 0.20;
-            let br = bh * 0.28;
-            c.stroke_rounded_rect(cx - bw * 0.5, top_y, bw, bh, br, br, stroke, on);
-            c.draw_line(cx, top_y + bh, cx, bus_y, stroke, on);
-            let dx = sz * 0.30;
-            c.draw_line(cx - dx, bus_y, cx + dx, bus_y, stroke, on);
-            for sx in [cx - dx, cx + dx] {
-                c.draw_line(sx, bus_y, sx, low_y, stroke, on);
-                c.stroke_rounded_rect(sx - bw * 0.5, low_y, bw, bh, br, br, stroke, on);
-            }
+            draw_glyph(c, '\u{E839}', cx, cy, sz, on);
         }
         NetworkKind::Cellular => {
             let bars = 4;
@@ -1768,33 +1750,27 @@ fn draw_network_button(
                 c.fill_rounded_rect(x, base - h, bw, h, bw * 0.3, bw * 0.3, on);
             }
         }
-        NetworkKind::Wifi | NetworkKind::Disconnected => {
-            let lit = if net.kind == NetworkKind::Wifi {
-                crate::services::network::wifi_bars(net.signal).max(1)
-            } else {
-                0
+        NetworkKind::Wifi => {
+            // Full fan dimmed, the lit level on top (how the shell draws it).
+            let lit = crate::services::network::wifi_bars(net.signal).max(1);
+            let level = match lit {
+                1 => '\u{E872}',
+                2 => '\u{E873}',
+                3 => '\u{E874}',
+                _ => '\u{E701}',
             };
-            // Origin of the fan sits low so the arcs are optically centred.
-            let ox = cx;
-            let oy = cy + sz * 0.26;
-            c.fill_circle(ox, oy - stroke * 0.2, stroke * 0.95, if lit >= 1 { on } else { off });
-            for ring in 1..=3u8 {
-                let radius = sz * (0.17 + 0.155 * (ring - 1) as f32);
-                let col = if lit > ring { on } else { off };
-                let mut pts = Vec::with_capacity(13);
-                for k in 0..=12 {
-                    // 100° fan centred straight up.
-                    let ang = (-140.0 + 100.0 * k as f32 / 12.0).to_radians();
-                    pts.push((ox + radius * ang.cos(), oy + radius * ang.sin()));
-                }
-                c.stroke_polyline(&pts, stroke, col, false);
+            let wsz = sz * GLYPH_WIFI_SCALE;
+            if lit < 4 {
+                draw_glyph(c, '\u{E701}', cx, cy, wsz, off);
             }
-            if net.kind == NetworkKind::Disconnected {
-                let d = sz * 0.42;
-                c.draw_line(cx - d, cy - d, cx + d, cy + d, stroke * 1.1, on);
-            }
+            draw_glyph(c, level, cx, cy, wsz, on);
+        }
+        NetworkKind::Disconnected => {
+            // "No internet" globe.
+            draw_glyph(c, '\u{F384}', cx, cy, sz, on);
         }
     }
+    let _ = stroke;
 
     if net.kind != NetworkKind::Disconnected && !net.internet {
         let dot = (sz * 0.17).max(3.0);
@@ -1886,8 +1862,8 @@ fn draw_bell_button(
     } else {
         p.text_secondary
     };
-    let icon_sz = (r.w.min(r.h) * 0.58).clamp(13.0, 32.0);
-    draw_icon(c, IconId::Bell, cx, cy, icon_sz, col, 1.45);
+    let icon_sz = tray_icon_px(r) * LINE_ICON_SCALE;
+    draw_icon(c, IconId::Bell, cx, cy, icon_sz, col, 1.6);
 
     if notif_count > 0 || agent_attention {
         let badge_off = icon_sz * 0.40;
@@ -2325,7 +2301,7 @@ pub(super) struct TrayExtras {
 }
 
 fn lang_font_size(m: &HorizDockMetrics) -> f32 {
-    (m.btn_sz * 0.36).clamp(10.0, 13.0)
+    ((m.btn_sz + 7.0) * TRAY_ICON_FRACTION * 0.70).clamp(10.0, 17.0)
 }
 
 fn lang_width(c: &Canvas<'_>, font: &str, m: &HorizDockMetrics, lang: &InputLang) -> f32 {
@@ -2335,7 +2311,8 @@ fn lang_width(c: &Canvas<'_>, font: &str, m: &HorizDockMetrics, lang: &InputLang
 
 fn battery_width(c: &Canvas<'_>, font: &str, m: &HorizDockMetrics) -> f32 {
     let (tw, _) = c.measure_text("100%", font, lang_font_size(m), false, 200.0, m.btn_sz);
-    m.btn_sz * 0.62 + tw + 12.0
+    let icon = (m.btn_sz + 7.0) * TRAY_ICON_FRACTION;
+    icon * 1.12 + tw + 18.0
 }
 
 fn extras_width(c: &Canvas<'_>, font: &str, m: &HorizDockMetrics, extras: &TrayExtras) -> f32 {
@@ -2361,7 +2338,7 @@ fn draw_lang_button(
     if hovered {
         c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, r, p.ink(0.10));
     }
-    let size = (rect.h * 0.36).clamp(10.0, 13.0);
+    let size = (tray_icon_px(rect) * 0.70).clamp(10.0, 17.0);
     c.draw_text(
         &lang.code,
         rect.x,
@@ -2398,8 +2375,9 @@ fn draw_battery_button(
     } else {
         p.text_primary
     };
-    let body_w = rect.h * 0.50;
-    let body_h = rect.h * 0.27;
+    let icon = tray_icon_px(rect);
+    let body_w = icon * 1.05;
+    let body_h = icon * 0.56;
     let bx = rect.x + 7.0;
     let by = rect.y + (rect.h - body_h) * 0.5;
     let stroke = (rect.h * 0.045).clamp(1.0, 1.6);
@@ -2427,7 +2405,7 @@ fn draw_battery_button(
         c.draw_line(cx + s * 0.35, cy - s * 0.1, cx - s * 0.25, cy + s, 1.4, bolt_col);
     }
     let text_x = bx + body_w + 5.0;
-    let size = (rect.h * 0.36).clamp(10.0, 13.0);
+    let size = (icon * 0.70).clamp(10.0, 17.0);
     c.draw_text(
         &format!("{:.0}%", pct.clamp(0.0, 100.0)),
         text_x,
@@ -2439,5 +2417,53 @@ fn draw_battery_button(
         false,
         if hovered { p.text_primary } else { p.text_secondary },
         TextAlign::Left,
+    );
+}
+
+/// Icons differ in how much of their box they fill; these bring each one to
+/// the same visible height, measured on screen.
+const GLYPH_VOLUME_SCALE: f32 = 1.30;
+const GLYPH_WIFI_SCALE: f32 = 1.12;
+const LINE_ICON_SCALE: f32 = 1.30;
+const APPS_ICON_SCALE: f32 = 1.55;
+
+/// Share of the bar height the tray icons fill, leaving ~25 % padding above
+/// and below, like the native taskbar's tray.
+const TRAY_ICON_FRACTION: f32 = 0.45;
+
+/// Right-zone tray icons share one size derived from the bar height (the
+/// button is `bar_h - 7`).
+fn tray_icon_px(r: RectF) -> f32 {
+    ((r.h + 7.0) * TRAY_ICON_FRACTION).clamp(11.0, 30.0)
+}
+
+/// Windows' own icon font: Segoe Fluent Icons (Windows 11), MDL2 as fallback.
+fn icon_font() -> &'static str {
+    static FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        if std::path::Path::new(&windir).join("Fonts").join("SegoeIcons.ttf").exists() {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe MDL2 Assets"
+        }
+    })
+}
+
+/// Draw one icon-font glyph centred on `(cx, cy)` at `size` px.
+fn draw_glyph(c: &Canvas<'_>, glyph: char, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let mut buf = [0u8; 4];
+    let box_sz = size * 2.0;
+    c.draw_text(
+        glyph.encode_utf8(&mut buf),
+        cx - box_sz * 0.5,
+        cy - box_sz * 0.5,
+        box_sz,
+        box_sz,
+        icon_font(),
+        size,
+        false,
+        color,
+        TextAlign::Center,
     );
 }
