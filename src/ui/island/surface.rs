@@ -1191,39 +1191,54 @@ fn render_collapsed_activity(
             let now = Local::now();
             let time_s = now.format("%H:%M").to_string();
             let date_s = now.format("%a, %b %d").to_string();
-            let half = w * 0.44;
+            // Grows with the docked bar: +50% at the smallest bar (35px), then
+            // proportional to its height; never taller than the pill allows.
+            let bar_h = if cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top {
+                cfg.taskbar_horizontal_height.clamp(35, 60) as f32
+            } else {
+                35.0
+            };
+            let text_k = (1.5 * bar_h / 35.0).min(h * 0.46 / (12.5 * scale)).max(1.0);
+            let time_px = 12.5 * scale * text_k;
+            let dot_px = 12.0 * scale * text_k;
+            let date_px = 11.0 * scale * text_k;
+            let gap = 12.0 * scale * text_k;
+            let time_w = canvas.measure_text(&time_s, font, time_px, true, 1000.0, h).0;
+            let date_w = canvas.measure_text(&date_s, font, date_px, false, 1000.0, h).0;
+            let total = time_w + gap + date_w;
+            let start = x + ((w - total) * 0.5).max(0.0);
             canvas.draw_text(
                 &time_s,
-                x,
+                start,
                 y,
-                half,
+                time_w + 2.0,
                 h,
                 font,
-                12.5 * scale,
+                time_px,
                 true,
                 palette.text_primary,
-                TextAlign::Right,
+                TextAlign::Left,
             );
             canvas.draw_text(
                 "·",
-                x + half,
+                start + time_w,
                 y,
-                12.0 * scale,
+                gap,
                 h,
                 font,
-                12.0 * scale,
+                dot_px,
                 false,
                 palette.text_muted,
                 TextAlign::Center,
             );
             canvas.draw_text(
                 &date_s,
-                x + half + 12.0 * scale,
+                start + time_w + gap,
                 y,
-                (w - half - 12.0 * scale).max(10.0),
+                (x + w - (start + time_w + gap)).max(10.0),
                 h,
                 font,
-                11.0 * scale,
+                date_px,
                 false,
                 palette.text_secondary,
                 TextAlign::Left,
