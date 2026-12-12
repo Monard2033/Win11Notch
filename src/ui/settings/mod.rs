@@ -77,13 +77,15 @@ fn active_section_for_scroll(
     current
 }
 
+/// UI scale at 100% (96 DPI): the size that reads right on a 1080p display.
+const BASE_UI_SCALE: f32 = 0.924;
+
 fn compute_res_scale(mon: &dpi::MonitorRect) -> f32 {
-    // Resolution-aware base scale, softened by the monitor's effective DPI so a
-    // 2K display at 150% no longer renders the Settings text visibly smaller than
-    // the same window on a 1080p display. The extra 10% boosts legibility.
-    let res_factor = (mon.height() as f32 / 900.0) * 0.70;
-    let dpi_factor = (mon.dpi as f32 / 96.0).clamp(0.85, 1.75).sqrt();
-    (res_factor * dpi_factor * 1.10).clamp(0.85, 1.95)
+    // Follow the display's Windows scaling only, like native apps: the
+    // resolution itself must not enlarge the UI (a 1600p panel at 125% used to
+    // get 1.66x the 1080p size instead of 1.25x).
+    let dpi_factor = (mon.dpi as f32 / 96.0).clamp(0.75, 3.0);
+    (BASE_UI_SCALE * dpi_factor).clamp(0.70, 2.80)
 }
 
 #[derive(Debug, Clone, Copy)]

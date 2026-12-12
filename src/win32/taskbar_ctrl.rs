@@ -687,7 +687,7 @@ const CLAMP_BUDGET_RESET: std::time::Duration = std::time::Duration::from_secs(3
 /// Re-clamp maximized windows on `monitor` to the live work area. Cheap enough
 /// for a ~500ms watchdog: windows already in place are skipped before any call.
 pub fn clamp_maximized_to_current_work(monitor: &MonitorRect, fit_exact: bool) {
-    if let Some(work) = get_work_area() {
+    if let Some(work) = crate::win32::dpi::monitor_work_area(monitor) {
         clamp_maximized_windows_to_work(work, monitor, fit_exact);
     }
 }
@@ -831,7 +831,9 @@ pub fn enforce_work_area_and_clamp_maximized(
     monitor: &MonitorRect,
     windows_tray_hidden: bool,
 ) {
-    let Some(mut rc_work) = get_work_area() else {
+    // Per-monitor: SPI_SETWORKAREA sets the work area of whichever display
+    // contains the rect, so the same exact path serves secondary displays.
+    let Some(mut rc_work) = crate::win32::dpi::monitor_work_area(monitor) else {
         return;
     };
     let thickness = thickness.max(0);
@@ -902,7 +904,7 @@ pub fn enforce_work_area_and_clamp_maximized(
         return;
     }
 
-    let final_work = get_work_area().unwrap_or(rc_work);
+    let final_work = crate::win32::dpi::monitor_work_area(monitor).unwrap_or(rc_work);
     clamp_maximized_windows_to_work(final_work, monitor, windows_tray_hidden);
 }
 

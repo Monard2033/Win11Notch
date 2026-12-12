@@ -680,6 +680,10 @@ impl TaskbarWindow {
             // Only the instance on the primary display may own the native
             // work-area / replaced-taskbar paths.
             let primary_like = inner.is_primary && mon.is_primary;
+            // Replace mode sets every display's work area exactly (SPI is per
+            // monitor). Explorer ignores a taller third-party AppBar on
+            // secondary displays, which left maximized apps under the bar.
+            let exact_work = primary_like || cfg.taskbar_replace_windows;
             let reserve_active = cfg.taskbar_reserve_space
                 && cfg.taskbar_position != TaskbarPosition::Detached
                 && !is_dragging;
@@ -739,7 +743,7 @@ impl TaskbarWindow {
                     let bar_w = inner.bar_w_px;
                     let bar_h = inner.bar_h_px;
                     drifted = !cooling
-                        && if primary_like {
+                        && if exact_work {
                             work_area_drifted(
                                 cfg.taskbar_position,
                                 thickness,
@@ -765,7 +769,7 @@ impl TaskbarWindow {
                 if need_reserve {
                     // Secondary displays still use a normal Explorer AppBar (so their
                     // work area is reduced), but never the primary SPI work-area path.
-                    let appbar_replace = cfg.taskbar_replace_windows && primary_like;
+                    let appbar_replace = cfg.taskbar_replace_windows && exact_work;
                     let _ = inner.appbar.reserve(
                         cfg.taskbar_position,
                         thickness,
@@ -777,7 +781,7 @@ impl TaskbarWindow {
                     inner.last_appbar_spec = Some(spec);
                     // Re-clamp maximized windows as soon as the bar geometry changes.
                     inner.last_bar_clamp = Instant::now() - Duration::from_secs(5);
-                    if primary_like {
+                    if exact_work {
                         enforce_work_area_and_clamp_maximized(
                             cfg.taskbar_position,
                             thickness,
@@ -807,7 +811,7 @@ impl TaskbarWindow {
                 // that compute their own maximized rect) were never re-checked, so
                 // they could sit under the bar/notch. Same throttled watchdog as the
                 // secondary path; windows already in place cost one EnumWindows pass.
-                if primary_like
+                if exact_work
                     && !need_reserve
                     && !mon_st.fullscreen
                     && inner.last_bar_clamp.elapsed() >= Duration::from_millis(500)
@@ -820,7 +824,7 @@ impl TaskbarWindow {
                 // work-area reservations there, so keep already-maximized
                 // windows clamped to the strip below the bar. Runs whenever the
                 // bar height/position changes and as a throttled watchdog.
-                if !primary_like
+                if !exact_work
                     && cfg.taskbar_replace_windows
                     && inner.last_bar_clamp.elapsed() >= Duration::from_millis(400)
                 {
