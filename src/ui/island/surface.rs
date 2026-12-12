@@ -315,7 +315,11 @@ pub(super) fn render_island_surface(
         false
     };
 
-    // 3. Draw multi-color album streaks (Music card / closed media pill) or subtle radial glow
+    // 3. Draw multi-color album streaks (Music card / closed media pill) or subtle radial glow.
+    // On light surfaces the cover colours are washed toward white (dark covers
+    // would otherwise turn the card grey) and the scrim is white, not black.
+    let light = palette.is_light;
+    let tint = |c: Rgba| if light { c.lerp(Rgba::WHITE, 0.45) } else { c };
     if openness >= 0.20
         && state.active_tab == IslandTab::Music
         && cfg.music_background == MusicBackgroundStyle::AlbumColours
@@ -327,7 +331,7 @@ pub(super) fn render_island_surface(
                 y + h * 0.28,
                 w * 0.42,
                 h * 0.52,
-                c0.with_alpha(0.36 * fade),
+                tint(c0).with_alpha(0.36 * fade),
                 Rgba::TRANSPARENT,
             );
             canvas.fill_radial_glow(
@@ -335,7 +339,7 @@ pub(super) fn render_island_surface(
                 y + h * 0.26,
                 w * 0.38,
                 h * 0.48,
-                c1.with_alpha(0.30 * fade),
+                tint(c1).with_alpha(0.30 * fade),
                 Rgba::TRANSPARENT,
             );
             canvas.fill_radial_glow(
@@ -343,7 +347,7 @@ pub(super) fn render_island_surface(
                 y + h * 0.82,
                 w * 0.46,
                 h * 0.48,
-                c2.with_alpha(0.34 * fade),
+                tint(c2).with_alpha(0.34 * fade),
                 Rgba::TRANSPARENT,
             );
             canvas.fill_radial_glow(
@@ -351,11 +355,17 @@ pub(super) fn render_island_surface(
                 y + h * 0.78,
                 w * 0.40,
                 h * 0.46,
-                c3.with_alpha(0.28 * fade),
+                tint(c3).with_alpha(0.28 * fade),
                 Rgba::TRANSPARENT,
             );
-            // Soft dark scrim guarantees crisp typography and button contrast on bright covers
-            canvas.fill_rect(x, y, w, h, Rgba::from_hex_alpha(0x06060A, 0.26 * fade));
+            // Scrim keeps typography and buttons crisp over any cover: dark on
+            // dark surfaces, white on light ones.
+            let scrim = if light {
+                Rgba::from_hex_alpha(0xFFFFFF, 0.34 * fade)
+            } else {
+                Rgba::from_hex_alpha(0x06060A, 0.26 * fade)
+            };
+            canvas.fill_rect(x, y, w, h, scrim);
         }
     } else if closed_media_aurora {
         if let Some([c0, _, c2, _]) = view.album_palette {
@@ -364,7 +374,7 @@ pub(super) fn render_island_surface(
                 y + h * 0.55,
                 w * 0.34,
                 h * 0.75,
-                c0.with_alpha(0.34),
+                tint(c0).with_alpha(0.34),
                 Rgba::TRANSPARENT,
             );
             canvas.fill_radial_glow(
@@ -372,7 +382,7 @@ pub(super) fn render_island_surface(
                 y + h * 0.55,
                 w * 0.34,
                 h * 0.75,
-                c2.with_alpha(0.32),
+                tint(c2).with_alpha(0.32),
                 Rgba::TRANSPARENT,
             );
         }
@@ -400,7 +410,7 @@ pub(super) fn render_island_surface(
                 y + h * 0.50,
                 w * 0.34,
                 h * 0.45,
-                glow_col.with_alpha(glow_alpha),
+                tint(glow_col).with_alpha(glow_alpha),
                 Rgba::TRANSPARENT,
             );
         }

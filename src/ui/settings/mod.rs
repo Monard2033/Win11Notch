@@ -1,4 +1,5 @@
 pub mod controls;
+mod drop;
 pub mod sections;
 
 use std::cell::RefCell;
@@ -363,7 +364,6 @@ pub(super) enum Action {
     SetFont(FontChoice),
     SetSurface(SurfaceStyle),
     SetAnimSpeed(AnimationSpeed),
-    SetSettingsTheme(SettingsTheme),
     SetBarTheme(SettingsTheme),
     SetMonitorMode(MonitorMode),
     SetTaskbarPosition(TaskbarPosition),
@@ -511,6 +511,8 @@ struct SettingsInner {
     local_dirty: bool,
     last_light_theme: Option<bool>,
     last_monitor_key: Option<(i32, i32, i32, u32)>,
+    /// Water-drop opening transition from the notch (while running).
+    drop: Option<drop::DropTransition>,
 }
 
 /// Native dark Windows 11 Settings Window for NotchMonard.
@@ -595,6 +597,7 @@ impl SettingsWindow {
             local_dirty: true,
             last_light_theme: None,
             last_monitor_key: None,
+            drop: None,
         }));
 
         unsafe {
@@ -642,6 +645,80 @@ impl SettingsWindow {
         self.inner.borrow().visible
     }
 
+    /// True while the opening transition runs (the main loop keeps full frame rate).
+    pub fn is_animating(&self) -> bool {
+        self.inner.borrow().drop.is_some()
+    }
+
+    /// Start the water-drop transition from the Island body `origin`; false if
+    /// it cannot run (the caller then shows the window directly).
+    fn start_drop(&mut self, origin: [f32; 4]) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if inner.visible || inner.drop.is_some() {
+            return false;
+        }
+        let Ok(cfg) = inner.state.lock().map(|s| s.config.clone()) else {
+            return false;
+        };
+        if cfg.motion_mode == crate::config::MotionMode::BatterySaver || origin[2] < 8.0 {
+            return false;
+        }
+        let mut wr = RECT::default();
+        unsafe {
+            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(inner.hwnd, &mut wr).is_err() {
+                return false;
+            }
+        }
+        let notch_pal = crate::theme::SurfacePalette::for_config(&cfg);
+        let from = notch_pal.bg.with_alpha(notch_pal.bg.a.max(0.94));
+        let to = SettingsPalette::new(crate::theme::theme_is_light(&cfg)).bg_app.with_alpha(1.0);
+        let scale = dpi::monitor_from_window(inner.hwnd).dpi as f32 / 96.0;
+        let notch = drop::RectF {
+            x: origin[0],
+            y: origin[1],
+            w: origin[2],
+            h: origin[3],
+        };
+        let target = drop::RectF::from_rect(&wr);
+        let engine = inner.engine.clone();
+        inner.drop = drop::DropTransition::start(&engine, notch, target, from, to, scale);
+        inner.drop.is_some()
+    }
+
+    fn step_drop(&mut self) {
+        let (reveal, done) = {
+            let mut inner = self.inner.borrow_mut();
+            let engine = inner.engine.clone();
+            let live_origin = inner.state.try_lock().ok().and_then(|s| s.settings_drop_origin);
+            let Some(d) = inner.drop.as_mut() else {
+                return;
+            };
+            if let Some(o) = live_origin {
+                d.set_notch(drop::RectF {
+                    x: o[0],
+                    y: o[1],
+                    w: o[2],
+                    h: o[3],
+                });
+            }
+            let reveal = d.take_reveal();
+            let running = d.step(&engine);
+            (reveal, !running)
+        };
+        if reveal {
+            self.show();
+        }
+        if done {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.visible {
+                drop(inner);
+                self.show();
+                inner = self.inner.borrow_mut();
+            }
+            inner.drop = None;
+        }
+    }
+
     pub fn apply_capture_exclusion(&self, exclude: bool) {
         let hwnd = self.inner.borrow().hwnd;
         set_capture_exclusion(hwnd, exclude);
@@ -665,8 +742,18 @@ impl SettingsWindow {
         };
 
         if want_open {
-            self.show();
+            let origin = self
+                .inner
+                .borrow()
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| s.settings_drop_origin);
+            if !origin.is_some_and(|o| self.start_drop(o)) {
+                self.show();
+            }
         }
+        self.step_drop();
 
         // Detect a move to another display even when the effective DPI is identical
         // (e.g. 1080p@100% -> 2K@100%): recompute the UI scale for the new screen.
@@ -804,11 +891,7 @@ impl SettingsInner {
         }
 
         let font = resolve_font_family(snap.cfg.font_family);
-        let is_light = match snap.cfg.settings_theme {
-            SettingsTheme::Light => true,
-            SettingsTheme::Dark => false,
-            SettingsTheme::System => quick_tools::is_windows_light_theme(),
-        };
+        let is_light = crate::theme::theme_is_light(&snap.cfg);
         let pal = SettingsPalette::new(is_light);
         if self.last_light_theme != Some(pal.is_light) {
             self.last_light_theme = Some(pal.is_light);
@@ -1517,7 +1600,6 @@ impl SettingsInner {
             Action::SetFont(v) => self.mutate_cfg(|c| c.font_family = v),
             Action::SetSurface(v) => self.mutate_cfg(|c| c.surface = v),
             Action::SetAnimSpeed(v) => self.mutate_cfg(|c| c.animation_speed = v),
-            Action::SetSettingsTheme(t) => self.mutate_cfg(|c| c.settings_theme = t),
             Action::SetBarTheme(t) => self.mutate_cfg(|c| c.bar_theme = t),
             Action::SetMonitorMode(m) => self.mutate_cfg(|c| c.monitor_mode = m),
             Action::SetTaskbarPosition(v) => self.mutate_cfg(|c| c.taskbar_position = v),

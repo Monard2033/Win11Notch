@@ -1127,7 +1127,8 @@ fn run_app() -> windows::core::Result<()> {
                     // 3. Adapt frame cadence: full 30/60/120/240fps while animating, low-overhead polling at idle
                     let is_animating = islands.iter().any(|w| w.is_animating())
                         || taskbars.iter().any(|w| w.is_animating())
-                        || color_picker.is_active();
+                        || color_picker.is_active()
+                        || settings.is_animating();
                     // While EVERY Island is hidden by a fullscreen game, stay at a light
                     // 30Hz poll and release the global 1ms timer. When a second monitor's
                     // Island is visible, idle state still releases the 1ms timer automatically

@@ -626,7 +626,18 @@ fn activate_inner(
         }
     }
 
-    // 3. If app is closed and we have an AUMID, `shell:AppsFolder\<AUMID>` launches MSIX/desktop apps reliably
+    // 3. Toasts only the shell can activate: no `launch` payload and no COM
+    //    activator (e.g. "Mobile devices" phone photos, which CrossDevice streams
+    //    from the phone into Snipping Tool only on a real toast click).
+    if act.launch_args.is_none()
+        && act.activator_clsid.is_none()
+        && act.aumid.is_some()
+        && activate_via_notification_center(_title)
+    {
+        return true;
+    }
+
+    // 4. If app is closed and we have an AUMID, `shell:AppsFolder\<AUMID>` launches MSIX/desktop apps reliably
     if let Some(aumid) = act.aumid.as_deref() {
         let is_running = find_matching_window(app, "", running_apps).is_some();
         if !is_running && launch_by_aumid(aumid) {
@@ -634,6 +645,100 @@ fn activate_inner(
         }
     }
 
+    false
+}
+
+/// Click the toast titled `title` inside Windows' Notification Center (UI
+/// Automation `Invoke` on its list item), which the shell turns into the same
+/// activation as a click by the user. Returns false (and closes the Center) when
+/// no such toast is listed there.
+fn activate_via_notification_center(title: &str) -> bool {
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
+        UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let needle = normalize_match_text(title);
+    if needle.is_empty() {
+        return false;
+    }
+    let restore_to = crate::win32::taskbar_ctrl::foreground_hwnd();
+    if !crate::win32::taskbar_ctrl::foreground_is_shell_flyout() {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                w!("ms-actioncenter:"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    let Ok(uia) = (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return false;
+    };
+    let Ok(cond) = (unsafe {
+        let v = windows::core::VARIANT::from(UIA_ListItemControlTypeId.0);
+        uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v)
+    }) else {
+        return false;
+    };
+
+    // The Center animates in and fills its list lazily: poll for ~2 s.
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(100));
+        if !crate::win32::taskbar_ctrl::foreground_is_shell_flyout() {
+            continue;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        let Ok(root) = (unsafe { uia.ElementFromHandle(fg) }) else {
+            continue;
+        };
+        let Ok(items) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
+            continue;
+        };
+        let len = unsafe { items.Length().unwrap_or(0) };
+        if len == 0 {
+            continue;
+        }
+        // Item names read "<title>. <body>. . Received at 3:02 PM"; newest first.
+        for i in 0..len {
+            let Ok(item) = (unsafe { items.GetElement(i) }) else {
+                continue;
+            };
+            let name = unsafe { item.CurrentName() }.map(|n| n.to_string()).unwrap_or_default();
+            let norm = normalize_match_text(&name);
+            if !norm.starts_with(&needle) {
+                continue;
+            }
+            let invoked = unsafe {
+                item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .and_then(|p| p.Invoke())
+                    .is_ok()
+            };
+            if invoked {
+                // The shell usually hides the Center when it activates the app;
+                // if it is still up (the app opens slowly or in the background),
+                // close it without moving focus away from what is opening.
+                for _ in 0..12 {
+                    thread::sleep(Duration::from_millis(100));
+                    if !crate::win32::taskbar_ctrl::foreground_is_shell_flyout() {
+                        return true;
+                    }
+                }
+                crate::win32::taskbar_ctrl::close_flyout_with_escape();
+                return true;
+            }
+        }
+        // List is populated but the toast is not in it.
+        break;
+    }
+    crate::win32::taskbar_ctrl::dismiss_shell_flyout(restore_to);
     false
 }
 

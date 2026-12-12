@@ -2273,6 +2273,14 @@ pub fn open_windows_action_center() {
     send_key_chord(&[VK_LWIN, VK_N]);
 }
 
+/// Close the foreground shell flyout with Escape (Notification Center closes on
+/// Escape; activation is left with whatever the flyout handed it to).
+pub fn close_flyout_with_escape() {
+    if foreground_is_shell_flyout() {
+        send_key_chord(&[windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE]);
+    }
+}
+
 /// Window classes of Windows shell light-dismiss flyouts (Quick Settings /
 /// Wi-Fi list, Notification Center + calendar, Start, input switcher, tray overflow).
 const SHELL_FLYOUT_CLASSES: &[&str] = &[

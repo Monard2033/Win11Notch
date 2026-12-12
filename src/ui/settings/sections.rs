@@ -120,19 +120,9 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .map(|&t| (t.label(), cfg.bar_theme == t, None, Action::SetBarTheme(t)))
         .collect();
     b.segmented_row(
-        "Taskbar & Notch theme",
-        "Day or night base for the Surface above; System follows Windows",
+        "App theme",
+        "Day or night base for the Taskbar, Notch, Start and Settings; System follows Windows",
         &bar_themes,
-    );
-
-    let settings_themes: Vec<_> = SettingsTheme::ALL
-        .iter()
-        .map(|&t| (t.label(), cfg.settings_theme == t, None, Action::SetSettingsTheme(t)))
-        .collect();
-    b.segmented_row(
-        "Settings theme",
-        "Match Windows system theme or force Dark / Light",
-        &settings_themes,
     );
 
     b.group_title("MOTION");

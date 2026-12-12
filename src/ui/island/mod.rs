@@ -531,6 +531,11 @@ struct IslandInner {
 
     // Hit regions rebuilt on every render
     hit_regions: Vec<HitRegion>,
+    /// Island body on screen `[x, y, w, h]` from the last frame.
+    last_body_screen: [f32; 4],
+    /// While set, the body rect is published as `settings_drop_origin` so the
+    /// Settings water-drop stays attached to the notch as the Island collapses.
+    drop_feed_until: Option<Instant>,
 
     // Local UI state for tabs
     sys_sub_tab: SysSubTab,
@@ -689,6 +694,8 @@ impl IslandWindow {
             hover_pos: None,
             dragging: None,
             hit_regions: Vec::with_capacity(64),
+            last_body_screen: [0.0; 4],
+            drop_feed_until: None,
             sys_sub_tab: SysSubTab::Overview,
             show_qr: false,
             show_lyrics: false,
@@ -1939,6 +1946,17 @@ impl IslandInner {
             }
         };
 
+        self.last_body_screen = [win_x as f32 + pad_x, win_y as f32 + pad_top, body_w, body_h];
+        if let Some(until) = self.drop_feed_until {
+            let live = Instant::now() < until;
+            if let Ok(mut s) = self.state.try_lock() {
+                s.settings_drop_origin = live.then_some(self.last_body_screen);
+            }
+            if !live {
+                self.drop_feed_until = None;
+            }
+        }
+
         let geom_changed = self.win_x != win_x
             || self.win_y != win_y
             || self.win_w != win_w
@@ -2259,9 +2277,19 @@ impl IslandInner {
             }
         }
 
+        self.open_settings_with_drop();
+    }
+
+    /// Open Settings with the water-drop transition: collapse the Island and
+    /// publish its body rect so the drop drips from the notch.
+    fn open_settings_with_drop(&mut self) {
         if let Ok(mut s) = self.state.lock() {
             s.request_open_settings = true;
+            s.settings_drop_origin = Some(self.last_body_screen);
+            s.dirty_island = true;
         }
+        self.drop_feed_until = Some(Instant::now() + std::time::Duration::from_millis(900));
+        self.set_expanded(false, false);
     }
 
     fn handle_mouse_wheel(&mut self, delta: i16) {
@@ -2689,10 +2717,7 @@ impl IslandInner {
                 self.snap_cache = None;
             }
             HitAction::OpenSettings | HitAction::OpenAgentSettings => {
-                if let Ok(mut s) = self.state.lock() {
-                    s.request_open_settings = true;
-                    s.dirty_island = true;
-                }
+                self.open_settings_with_drop();
             }
             HitAction::CycleSurface => {
                 if let Ok(mut s) = self.state.lock() {
