@@ -727,6 +727,9 @@ pub struct SharedState {
 
     // Window & lifecycle signals
     pub request_open_settings: bool,
+    /// Island body on screen `[x, y, w, h]` (physical px) when Settings is opened
+    /// from the Island: the Settings window then drips out of the notch.
+    pub settings_drop_origin: Option<[f32; 4]>,
     pub request_color_picker: bool,
     pub request_quit: bool,
 
@@ -792,6 +795,7 @@ impl SharedState {
             dirty_settings: false,
             dirty_overlay: true,
             request_open_settings: false,
+            settings_drop_origin: None,
             request_color_picker: false,
             request_quit: false,
             obs_connected: false,

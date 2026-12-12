@@ -576,9 +576,11 @@ pub struct AppConfig {
     // --- General ---
     pub run_at_startup: bool,
     pub monitor_mode: MonitorMode,
+    /// Legacy separate Settings-window theme; the App theme (`bar_theme`) now
+    /// drives the Settings window too. Kept so older configs still load.
     pub settings_theme: SettingsTheme,
-    /// Theme of the desktop surfaces (Taskbar, Notch/Island, Start, HUD):
-    /// Dark = chosen Surface, Light = white surface, System = follow Windows.
+    /// App theme: day/night base of everything NotchMonard draws (Taskbar,
+    /// Notch/Island, Start, HUDs and the Settings window). System = follow Windows.
     #[serde(default = "default_bar_theme")]
     pub bar_theme: SettingsTheme,
     pub lyrics_enabled: bool,
