@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
     WM_NULL,
 };
 
@@ -161,6 +161,55 @@ unsafe fn track_popup_menu_at_cursor(hwnd: HWND, menu: windows::Win32::UI::Windo
     .0 as u32;
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     cmd
+}
+
+/// One line of a popup menu built from data (jump lists).
+pub enum MenuLine {
+    /// Greyed, non-clickable group title ("Tasks", "Recently closed").
+    Header(String),
+    Item(String),
+    Separator,
+}
+
+/// Show `lines` as a popup menu at the cursor; returns the index (into
+/// `lines`) of the chosen `Item`.
+pub fn show_lines_menu(hwnd: HWND, lines: &[MenuLine]) -> Option<usize> {
+    const CMD_BASE: u32 = 5000;
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, line) in lines.iter().enumerate() {
+            match line {
+                MenuLine::Separator => {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                MenuLine::Header(text) | MenuLine::Item(text) => {
+                    // `&` would become a mnemonic underline.
+                    let label = text.replace('&', "&&");
+                    let label = if label.chars().count() > 60 {
+                        format!("{}…", label.chars().take(58).collect::<String>())
+                    } else {
+                        label
+                    };
+                    let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let flags = if matches!(line, MenuLine::Header(_)) {
+                        MF_STRING | MF_GRAYED
+                    } else {
+                        MF_STRING
+                    };
+                    let _ = AppendMenuW(menu, flags, (CMD_BASE + i as u32) as usize, PCWSTR(wide.as_ptr()));
+                }
+            }
+        }
+        let cmd = track_popup_menu_at_cursor(hwnd, menu);
+        let _ = DestroyMenu(menu);
+        if cmd >= CMD_BASE {
+            let idx = (cmd - CMD_BASE) as usize;
+            if matches!(lines.get(idx), Some(MenuLine::Item(_))) {
+                return Some(idx);
+            }
+        }
+        None
+    }
 }
 
 /// Keyboard layout menu: returns the chosen layout index, or `Some(usize::MAX)`

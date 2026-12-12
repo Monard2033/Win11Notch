@@ -198,9 +198,9 @@ pub(super) fn draw_top_bar(
         let slot = RectF::new(x, cy - slot_sz * 0.5, slot_sz, slot_sz);
         draw_app_slot(c, p, font, slot, app, is_hovered(hover_pos, slot), false, true);
         let tip = if app.is_pinned {
-            format!("{} (Right-click: Unpin)", app.title)
+            format!("{} (Right-click: Jump List)", app.title)
         } else {
-            format!("{} (Right-click: Pin)", app.title)
+            format!("{} (Right-click: Jump List)", app.title)
         };
         regions.push(HitRegion {
             rect: slot,

@@ -129,6 +129,11 @@ pub(super) struct HitRegion {
 }
 
 #[derive(Debug, Clone)]
+/// What the app jump list left for the caller to do.
+enum JumpChoice {
+    TogglePin,
+}
+
 pub(super) struct DisplayApp {
     pub(super) hwnd: Option<isize>,
     pub(super) name: String,
@@ -905,6 +910,90 @@ impl TaskbarInner {
         }
         crate::win32::taskbar_ctrl::dismiss_shell_flyout(fly.restore_to);
         clicked == Some(fly.kind)
+    }
+
+    /// The app's Jump List (what the native taskbar shows on right-click):
+    /// its published categories and tasks, then the app itself, pin/unpin and
+    /// close. Returns what the caller still has to do.
+    fn show_app_jump_list(
+        &mut self,
+        exe_path: &str,
+        name: &str,
+        is_pinned: bool,
+        windows: &[isize],
+    ) -> Option<JumpChoice> {
+        use crate::win32::tray::MenuLine;
+        enum Act {
+            Item(crate::win32::jumplist::JumpItem),
+            Launch,
+            Pin,
+            Close,
+        }
+        let cats = crate::win32::jumplist::jump_list_for_exe(exe_path);
+        let mut lines = Vec::new();
+        let mut acts: Vec<Option<Act>> = Vec::new();
+        for cat in cats {
+            if !lines.is_empty() {
+                lines.push(MenuLine::Separator);
+                acts.push(None);
+            }
+            lines.push(MenuLine::Header(cat.name));
+            acts.push(None);
+            for item in cat.items {
+                lines.push(MenuLine::Item(item.title.clone()));
+                acts.push(Some(Act::Item(item)));
+            }
+        }
+        if !lines.is_empty() {
+            lines.push(MenuLine::Separator);
+            acts.push(None);
+        }
+        let app_label = if name.trim().is_empty() {
+            std::path::Path::new(exe_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Open".into())
+        } else {
+            name.to_string()
+        };
+        lines.push(MenuLine::Item(app_label));
+        acts.push(Some(Act::Launch));
+        lines.push(MenuLine::Item(
+            if is_pinned { "Unpin from taskbar" } else { "Pin to taskbar" }.into(),
+        ));
+        acts.push(Some(Act::Pin));
+        if !windows.is_empty() {
+            lines.push(MenuLine::Item(
+                if windows.len() > 1 { "Close all windows" } else { "Close window" }.into(),
+            ));
+            acts.push(Some(Act::Close));
+        }
+
+        let idx = crate::win32::tray::show_lines_menu(self.hwnd, &lines)?;
+        match acts.into_iter().nth(idx).flatten()? {
+            Act::Item(item) => {
+                item.launch();
+                None
+            }
+            Act::Launch => {
+                crate::win32::taskbar_ctrl::launch_exe(exe_path);
+                None
+            }
+            Act::Pin => Some(JumpChoice::TogglePin),
+            Act::Close => {
+                for &h in windows {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            windows::Win32::Foundation::HWND(h as *mut core::ffi::c_void),
+                            windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Keyboard layout menu. The menu takes activation from the window the user
@@ -1756,10 +1845,21 @@ impl TaskbarInner {
                 exe_path,
                 name,
                 is_pinned,
-                ..
+                group,
+                hwnd,
             } => {
                 if exe_path.trim().is_empty() {
                     return;
+                }
+                let mut windows = group.clone();
+                if let Some(h) = hwnd {
+                    if !windows.contains(&h) {
+                        windows.push(h);
+                    }
+                }
+                match self.show_app_jump_list(&exe_path, &name, is_pinned, &windows) {
+                    Some(JumpChoice::TogglePin) => {}
+                    _ => return,
                 }
                 if let Ok(mut s) = self.state.lock() {
                     if is_pinned {
