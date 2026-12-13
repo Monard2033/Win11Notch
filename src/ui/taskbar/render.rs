@@ -2429,7 +2429,7 @@ const APPS_ICON_SCALE: f32 = 1.55;
 
 /// Share of the bar height the tray icons fill, leaving ~25 % padding above
 /// and below, like the native taskbar's tray.
-const TRAY_ICON_FRACTION: f32 = 0.45;
+const TRAY_ICON_FRACTION: f32 = 0.40;
 
 /// Right-zone tray icons share one size derived from the bar height (the
 /// button is `bar_h - 7`).

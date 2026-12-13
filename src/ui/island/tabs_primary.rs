@@ -1228,9 +1228,18 @@ pub(super) fn render_tab_controls(
         let hov = is_hovered(hover_pos, px, y, pill_w, body_h);
         let pill_bg = palette.ink(if hov { 0.11 } else { 0.065 });
 
+        let fill_h = if bright_ratio > 0.02 {
+            (body_h * bright_ratio).max(pill_r * 1.4).min(body_h)
+        } else {
+            0.0
+        };
+        let on_fill = if palette.is_light {
+            Rgba::from_hex(0xF8FAFC)
+        } else {
+            Rgba::from_hex(0x111827)
+        };
         canvas.fill_rounded_rect(px, y, pill_w, body_h, pill_r, pill_r, pill_bg);
-        if bright_ratio > 0.02 {
-            let fill_h = (body_h * bright_ratio).max(pill_r * 1.4).min(body_h);
+        if fill_h > 0.0 {
             canvas.fill_rounded_rect(
                 px,
                 y + body_h - fill_h,
@@ -1251,8 +1260,8 @@ pub(super) fn render_tab_controls(
             font,
             pct_font,
             true,
-            if bright_ratio > 0.85 {
-                Rgba::from_hex(0x111827)
+            if fill_h > body_h - 20.0 * scale {
+                on_fill
             } else {
                 palette.text_primary
             },
@@ -1277,8 +1286,8 @@ pub(super) fn render_tab_controls(
                 font,
                 8.5 * scale,
                 true,
-                if bright_ratio > 0.28 {
-                    Rgba::from_hex(0x111827).with_alpha(0.75)
+                if fill_h > 28.0 * scale {
+                    on_fill.with_alpha(0.82)
                 } else {
                     palette.text_secondary
                 },
@@ -1291,8 +1300,8 @@ pub(super) fn render_tab_controls(
             px + pill_w * 0.5,
             y + body_h - 15.5 * scale,
             icon_size,
-            if bright_ratio > 0.18 {
-                Rgba::from_hex(0x111827)
+            if fill_h > 15.5 * scale {
+                on_fill
             } else {
                 palette.text_primary
             },
@@ -1316,6 +1325,16 @@ pub(super) fn render_tab_controls(
         state.audio.master_volume.clamp(0.0, 1.0)
     };
     let vol_hov = is_hovered(hover_pos, vol_x, y, pill_w, body_h);
+    let vol_fill_h = if vol_ratio > 0.02 {
+        (body_h * vol_ratio).max(pill_r * 1.4).min(body_h)
+    } else {
+        0.0
+    };
+    let on_vol_fill = if palette.is_light {
+        Rgba::from_hex(0xF8FAFC)
+    } else {
+        Rgba::from_hex(0x111827)
+    };
     canvas.fill_rounded_rect(
         vol_x,
         y,
@@ -1325,13 +1344,12 @@ pub(super) fn render_tab_controls(
         pill_r,
         palette.ink(if vol_hov { 0.11 } else { 0.065 }),
     );
-    if vol_ratio > 0.02 {
-        let fill_h = (body_h * vol_ratio).max(pill_r * 1.4).min(body_h);
+    if vol_fill_h > 0.0 {
         canvas.fill_rounded_rect(
             vol_x,
-            y + body_h - fill_h,
+            y + body_h - vol_fill_h,
             pill_w,
-            fill_h,
+            vol_fill_h,
             pill_r,
             pill_r,
             palette.ink(0.88),
@@ -1347,8 +1365,8 @@ pub(super) fn render_tab_controls(
         font,
         pct_font,
         true,
-        if vol_ratio > 0.85 {
-            Rgba::from_hex(0x111827)
+        if vol_fill_h > body_h - 20.0 * scale {
+            on_vol_fill
         } else {
             palette.text_primary
         },
@@ -1364,8 +1382,8 @@ pub(super) fn render_tab_controls(
         vol_x + pill_w * 0.5,
         y + body_h - 15.5 * scale,
         icon_size,
-        if vol_ratio > 0.18 {
-            Rgba::from_hex(0x111827)
+        if vol_fill_h > 15.5 * scale {
+            on_vol_fill
         } else {
             palette.text_primary
         },

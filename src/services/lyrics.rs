@@ -19,6 +19,8 @@ pub const LYRIC_LEAD_SEC: f64 = 0.08;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LrclibResponse {
+    track_name: Option<String>,
+    artist_name: Option<String>,
     duration: Option<f64>,
     instrumental: Option<bool>,
     plain_lyrics: Option<String>,
@@ -194,7 +196,7 @@ fn fetch_lrclib_lyrics(
         } else {
             format!("{cand_artist} {cand_title}")
         };
-        if let Some(resp) = query_lrclib_search(&query, duration_sec) {
+        if let Some(resp) = query_lrclib_search(&query, cand_artist, duration_sec) {
             return Some(resp);
         }
     }
@@ -206,13 +208,31 @@ fn build_search_candidates(raw_title: &str, raw_artist: &str) -> Vec<(String, St
     let clean_title = strip_video_noise(raw_title);
     let clean_artist = strip_video_noise(raw_artist);
 
+    let mut push_unique = |title: String, artist: String| {
+        if title.is_empty() {
+            return;
+        }
+        let pair = (title, artist);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+
     // If YouTube/browser title is "Artist - 'Track'", try split (Track, Artist) first!
     for sep in [" — ", " – ", " - "] {
         if let Some((left, right)) = clean_title.split_once(sep) {
             let parsed_artist = strip_quotes(left.trim());
             let parsed_track = strip_quotes(right.trim());
             if !parsed_artist.is_empty() && !parsed_track.is_empty() {
-                out.push((parsed_track, parsed_artist));
+                let base_track = strip_featuring(&parsed_track);
+                let main_artist = primary_artist(&parsed_artist);
+                push_unique(parsed_track.clone(), parsed_artist.clone());
+                if base_track != parsed_track {
+                    push_unique(base_track.clone(), parsed_artist);
+                }
+                if !main_artist.is_empty() {
+                    push_unique(base_track, main_artist);
+                }
                 break;
             }
         }
@@ -220,13 +240,100 @@ fn build_search_candidates(raw_title: &str, raw_artist: &str) -> Vec<(String, St
 
     let t = strip_quotes(&clean_title);
     let a = strip_quotes(&clean_artist);
-    if !t.is_empty() {
-        let pair = (t, a);
-        if !out.contains(&pair) {
-            out.push(pair);
+    let base_t = strip_featuring(&t);
+    let bare_t = strip_all_parentheticals(&base_t);
+    let main_a = primary_artist(&a);
+
+    push_unique(t.clone(), a.clone());
+    if base_t != t {
+        push_unique(base_t.clone(), a.clone());
+    }
+    if !bare_t.is_empty() && bare_t != base_t {
+        push_unique(bare_t.clone(), a.clone());
+    }
+    if !main_a.is_empty() && main_a != a {
+        push_unique(t, main_a.clone());
+        push_unique(base_t.clone(), main_a.clone());
+        if !bare_t.is_empty() && bare_t != base_t {
+            push_unique(bare_t, main_a);
         }
     }
     out
+}
+
+/// Strips any remaining `(...)` or `[...]` blocks (e.g. `(Meaux Green x Magnifico Remix)`,
+/// `(Super Slowed + Reverb)`, `[NCS Release]`) as a fallback when the exact version isn't on LRCLIB.
+fn strip_all_parentheticals(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        loop {
+            let mut removed = false;
+            if let Some(start) = s.rfind(open) {
+                if let Some(end_rel) = s[start..].find(close) {
+                    s.replace_range(start..start + end_rel + 1, " ");
+                    removed = true;
+                }
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_featuring(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        loop {
+            let mut removed = false;
+            if let Some(start) = s.rfind(open) {
+                if let Some(end_rel) = s[start..].find(close) {
+                    let inside = s[start + 1..start + end_rel].trim().to_ascii_lowercase();
+                    if inside.starts_with("ft.")
+                        || inside.starts_with("ft ")
+                        || inside.starts_with("feat.")
+                        || inside.starts_with("feat ")
+                        || inside.starts_with("featuring ")
+                        || inside.starts_with("prod.")
+                        || inside.starts_with("prod ")
+                    {
+                        s.replace_range(start..start + end_rel + 1, " ");
+                        removed = true;
+                    }
+                }
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring "] {
+        if let Some(idx) = lower.find(marker) {
+            s.truncate(idx);
+            break;
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn primary_artist(raw: &str) -> String {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    let mut best_idx = None;
+    for sep in [" & ", ", ", " feat. ", " feat ", " ft. ", " ft ", " x ", " × ", "; "] {
+        if let Some(idx) = lower.find(sep) {
+            best_idx = Some(match best_idx {
+                Some(prev) if prev < idx => prev,
+                _ => idx,
+            });
+        }
+    }
+    match best_idx {
+        Some(idx) => s[..idx].trim().to_string(),
+        None => s.to_string(),
+    }
 }
 
 fn strip_quotes(s: &str) -> String {
@@ -274,21 +381,60 @@ fn strip_video_noise(raw: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn query_lrclib_search(query: &str, duration_sec: f64) -> Option<LrclibResponse> {
+fn percent_encode_utf8(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn artist_matches_result(
+    expected_artist: &str,
+    result_artist: Option<&str>,
+    result_track: Option<&str>,
+) -> bool {
+    let expected = expected_artist.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {}",
+        result_artist.unwrap_or_default().to_lowercase(),
+        result_track.unwrap_or_default().to_lowercase()
+    );
+    expected
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().count() >= 2)
+        .any(|tok| haystack.contains(&tok.to_lowercase()))
+}
+
+fn query_lrclib_search(
+    query: &str,
+    expected_artist: &str,
+    duration_sec: f64,
+) -> Option<LrclibResponse> {
     if query.trim().is_empty() {
         return None;
     }
+    let url = format!("{LRCLIB_SEARCH_URL}?q={}", percent_encode_utf8(query.trim()));
     let mut cmd = Command::new("curl.exe");
     cmd.creation_flags(CREATE_NO_WINDOW)
         .arg("-sS")
         .arg("--max-time")
         .arg("8")
-        .arg("--get")
         .arg("-A")
         .arg(USER_AGENT)
-        .arg("--data-urlencode")
-        .arg(format!("q={query}"))
-        .arg(LRCLIB_SEARCH_URL);
+        .arg(&url);
 
     let output = cmd.output().ok()?;
     if !output.status.success() || output.stdout.is_empty() {
@@ -298,7 +444,14 @@ fn query_lrclib_search(query: &str, duration_sec: f64) -> Option<LrclibResponse>
     let list: Vec<LrclibResponse> = serde_json::from_slice(&output.stdout).ok()?;
     list.into_iter()
         .filter(|r| {
-            r.synced_lyrics.is_some() || r.plain_lyrics.is_some() || r.instrumental.unwrap_or(false)
+            (r.synced_lyrics.is_some()
+                || r.plain_lyrics.is_some()
+                || r.instrumental.unwrap_or(false))
+                && artist_matches_result(
+                    expected_artist,
+                    r.artist_name.as_deref(),
+                    r.track_name.as_deref(),
+                )
         })
         .max_by_key(|r| {
             let mut score: i32 = 0;
@@ -329,32 +482,32 @@ fn query_lrclib(
     album: Option<&str>,
     duration_sec: Option<f64>,
 ) -> Option<LrclibResponse> {
-    let mut cmd = Command::new("curl.exe");
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .arg("-sS")
-        .arg("--max-time")
-        .arg("8")
-        .arg("--get")
-        .arg("-A")
-        .arg(USER_AGENT)
-        .arg("--data-urlencode")
-        .arg(format!("track_name={title}"))
-        .arg("--data-urlencode")
-        .arg(format!("artist_name={artist}"));
-
+    let mut url = format!(
+        "{LRCLIB_GET_URL}?track_name={}&artist_name={}",
+        percent_encode_utf8(title),
+        percent_encode_utf8(artist),
+    );
     if let Some(alb) = album {
         if !alb.is_empty() {
-            cmd.arg("--data-urlencode").arg(format!("album_name={alb}"));
+            url.push_str("&album_name=");
+            url.push_str(&percent_encode_utf8(alb));
         }
     }
     if let Some(dur) = duration_sec {
         if dur > 1.0 {
             let secs = dur.round() as u64;
-            cmd.arg("--data-urlencode").arg(format!("duration={secs}"));
+            url.push_str(&format!("&duration={secs}"));
         }
     }
 
-    cmd.arg(LRCLIB_GET_URL);
+    let mut cmd = Command::new("curl.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("-sS")
+        .arg("--max-time")
+        .arg("8")
+        .arg("-A")
+        .arg(USER_AGENT)
+        .arg(&url);
 
     let output = cmd.output().ok()?;
     if !output.status.success() || output.stdout.is_empty() {
@@ -482,5 +635,24 @@ mod tests {
             cands.first(),
             Some(&("Runaways".to_string(), "The Midnight".to_string()))
         );
+
+        let cyr = build_search_candidates("Самая (ft. Amigo)", "MiyaGi & Эндшпиль");
+        assert!(cyr.contains(&("Самая".to_string(), "MiyaGi".to_string())));
+        assert_eq!(
+            percent_encode_utf8("MiyaGi Самая"),
+            "MiyaGi%20%D0%A1%D0%B0%D0%BC%D0%B0%D1%8F"
+        );
+
+        let remix = build_search_candidates("To Ü (Meaux Green x Magnifico Remix)", "Jack Ü");
+        assert!(remix.contains(&("To Ü".to_string(), "Jack Ü".to_string())));
+
+        let wrong_artist_guard = build_search_candidates("Улетай", "Ярмак, Лев, Фир, Тоф");
+        assert!(wrong_artist_guard.iter().all(|(_, a)| !a.is_empty()));
+        assert!(!artist_matches_result("Ярмак", Some("TARA202"), Some("Улетай")));
+        assert!(artist_matches_result(
+            "MiyaGi",
+            Some("Miyagi & Andy Panda"),
+            Some("Самая (feat. Amigo)")
+        ));
     }
 }
