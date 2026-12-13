@@ -5,5 +5,7 @@
 *.res
 *.tmp
 *.bak
+*.bak_*
+.claude/
 .DS_Store
 Thumbs.db
