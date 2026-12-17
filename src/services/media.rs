@@ -40,6 +40,9 @@ fn run_loop(state: AppState) {
 
     let mut cached_track_key = String::new();
     let mut cached_thumbnail: Option<(u32, u32, Vec<u8>)> = None;
+    let mut last_thumb_attempt = Instant::now() - Duration::from_secs(10);
+    let mut thumb_retries: u8 = 0;
+    let mut thumb_recheck_at: Option<Instant> = None;
     let mut initial_sync_done = false;
 
     let mut last_smtc_pos_ticks: i64 = -1;
@@ -163,15 +166,52 @@ fn run_loop(state: AppState) {
 
                     let track_key = format!("{source_app}|{title}|{artist}|{album}");
                     let track_changed = track_key != cached_track_key;
+                    let mut thumb_updated = false;
 
                     if track_changed {
                         cached_track_key = track_key;
                         last_smtc_pos_ticks = -1;
                         last_smtc_updated_utc = 0;
+                        thumb_retries = 0;
+                        last_thumb_attempt = Instant::now();
                         cached_thumbnail = props
                             .Thumbnail()
                             .ok()
                             .and_then(|thumb_ref| decode_thumbnail_rgba(&thumb_ref));
+                        // Chromium/Brave often publishes Title/Artist to SMTC before the new
+                        // YouTube artwork finishes downloading (or while still holding the
+                        // previous video's thumbnail), so schedule a follow-up check.
+                        thumb_recheck_at = Some(Instant::now() + Duration::from_millis(1600));
+                        thumb_updated = true;
+                    } else if cached_thumbnail.is_none()
+                        && thumb_retries < 15
+                        && last_thumb_attempt.elapsed() >= Duration::from_millis(650)
+                    {
+                        thumb_retries += 1;
+                        last_thumb_attempt = Instant::now();
+                        if let Some(decoded) = props
+                            .Thumbnail()
+                            .ok()
+                            .and_then(|thumb_ref| decode_thumbnail_rgba(&thumb_ref))
+                        {
+                            cached_thumbnail = Some(decoded);
+                            thumb_recheck_at = None;
+                            thumb_updated = true;
+                        }
+                    } else if let Some(recheck_at) = thumb_recheck_at {
+                        if Instant::now() >= recheck_at {
+                            thumb_recheck_at = None;
+                            if let Some(decoded) = props
+                                .Thumbnail()
+                                .ok()
+                                .and_then(|thumb_ref| decode_thumbnail_rgba(&thumb_ref))
+                            {
+                                if cached_thumbnail.as_ref() != Some(&decoded) {
+                                    cached_thumbnail = Some(decoded);
+                                    thumb_updated = true;
+                                }
+                            }
+                        }
                     }
 
                     if let Ok(mut s) = state.lock() {
@@ -188,7 +228,7 @@ fn run_loop(state: AppState) {
                         s.media.is_playing = is_playing;
                         s.media.position_sec = est_pos_sec;
                         s.media.duration_sec = est_dur_sec;
-                        if track_changed {
+                        if thumb_updated {
                             s.media.thumbnail_rgba = cached_thumbnail.clone();
                         }
 
@@ -201,7 +241,7 @@ fn run_loop(state: AppState) {
                             s.push_notice(title, sub, None, NoticeKind::Media);
                         }
 
-                        if was_different || track_changed {
+                        if was_different || track_changed || thumb_updated {
                             s.dirty_island = true;
                             s.dirty_taskbar = true;
                         }
@@ -214,6 +254,8 @@ fn run_loop(state: AppState) {
                 if !cached_track_key.is_empty() {
                     cached_track_key.clear();
                     cached_thumbnail = None;
+                    thumb_retries = 0;
+                    thumb_recheck_at = None;
                 }
                 if let Ok(mut s) = state.lock() {
                     if s.media.has_session {
@@ -388,18 +430,27 @@ fn clean_app_name(aumid: &str) -> String {
 /// Read an SMTC thumbnail stream and decode it via WIC into compact RGBA bytes (<= 128x128).
 fn decode_thumbnail_rgba(thumb_ref: &IRandomAccessStreamReference) -> Option<(u32, u32, Vec<u8>)> {
     let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+    let _ = stream.Seek(0);
     let size = stream.Size().ok()? as usize;
     if size == 0 || size > MAX_THUMBNAIL_BYTES {
         return None;
     }
 
     let reader = DataReader::CreateDataReader(&stream).ok()?;
-    let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()? as usize;
-    if loaded == 0 {
+    let mut encoded = Vec::with_capacity(size);
+    while encoded.len() < size {
+        let remaining = (size - encoded.len()) as u32;
+        let loaded = reader.LoadAsync(remaining).ok()?.get().ok()? as usize;
+        if loaded == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; loaded];
+        reader.ReadBytes(&mut chunk).ok()?;
+        encoded.extend_from_slice(&chunk);
+    }
+    if encoded.is_empty() {
         return None;
     }
-    let mut encoded = vec![0u8; loaded];
-    reader.ReadBytes(&mut encoded).ok()?;
 
     decode_image_bytes_wic(&encoded)
 }
