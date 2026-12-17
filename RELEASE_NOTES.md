@@ -1,4 +1,4 @@
-## Win11Notch v0.5.3
+## Win11Notch v0.5.8
 
 Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,19 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ---
 
-### What's New in v0.5.3
+### What's New in v0.5.8
+
+- **Reliable SMTC Album Art Fetching (`src/services/media.rs`):**
+  - Added automatic delayed thumbnail retries (`650ms` interval, up to 15 attempts) plus a `1.6s` post-change re-check so Chromium/Brave YouTube album art updates seamlessly instead of getting stuck on the browser fallback icon.
+  - Added `stream.Seek(0)` and full loop reading in `decode_thumbnail_rgba()` for partial WinRT stream loads.
+- **LRCLIB UTF-8, Remix & Strict Artist Matching (`src/services/lyrics.rs`):**
+  - Replaced `curl.exe --data-urlencode` with native Rust UTF-8 percent-encoding so Cyrillic and other non-ASCII tracks query LRCLIB cleanly on Windows.
+  - Added progressive candidate cleanup (`strip_featuring`, `strip_all_parentheticals`, `primary_artist`) for remixes/multi-artist tracks and strict `artist_matches_result()` filtering to prevent wrong-artist lyrics.
+- **Light/Dark Slider Contrast & Scaling Fixes (`src/ui/island/tabs_primary.rs`, `src/ui/taskbar/`, `src/ui/settings/`):**
+  - Fixed vertical Brightness/Volume slider text & icon contrast on Light and Dark themes based on actual fill height (`fill_h`).
+  - Exact work area reservation on every display, DPI-only Settings scaling, resting Notch clock scaling with taskbar height, and refined tray icon sizing (`TRAY_ICON_FRACTION = 0.40`).
+
+### Previous Highlights (v0.5.3)
 
 - **Right-Click Jump Lists & Uniform Native Tray Icons (`src/ui/taskbar/`):**
   - Right-clicking taskbar apps now opens native Windows Jump Lists (recent files, app tasks, and pinned items).

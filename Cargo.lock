@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "notch_monard"
-version = "0.5.3"
+version = "0.5.8"
 dependencies = [
  "chrono",
  "qrcode",

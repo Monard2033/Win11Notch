@@ -119,3 +119,12 @@ Rezultatul analizei pe tot proiectul. Secțiunea 1 e deja implementată; restul 
 3. Implementează gruparea cu badge + hover list (secțiunea 4.1) și ștergerea per element din Clipboard.
 
 Build nou: `target\next\release\Win11Notch.exe`. Instanța care rulează acum blochează `target\release`.
+
+## 7. Planuri de implementare (Roadmap)
+
+1. **Migrare Layout Engine pe `taffy` (Flexbox / CSS Grid peste Direct2D):**
+   - Integrarea crate-ului Rust pur `taffy` (0 runtime, sub 1 MB) ca motor de layout declarativ tip CSS Flexbox/Grid peste randarea nativă Direct2D la 240Hz și ~20 MB RAM.
+   - Migrare incrementală per tab/componentă fără regresie vizuală sau funcțională, eliminând calculele manuale de pixeli (`x, y, w, h`).
+2. **Target `v1.0.1` — Visual „macOS / Glass” real (DirectComposition + Windows 11 Blur + Direct2D Shaders):**
+   - DirectComposition + `DwmSetWindowAttribute` / Acrylic blur real de Windows 11 combinat cu efecte/shadere Direct2D (`D2D1_EFFECT_GAUSSIAN_BLUR`).
+   - Aspect autentic de tip CSS `backdrop-filter` nativ pe GPU, cu consum infim de RAM/GPU și fără overhead-ul WebView2/Electron.

@@ -82,6 +82,11 @@ Send JSON POST payloads to `http://127.0.0.1:47824/hook` (or install hooks direc
 
 Check server health via `GET http://127.0.0.1:47824/health`.
 
+## Roadmap
+
+- **CSS Flexbox / Grid Layout Engine (`taffy` over Direct2D):** Pure-Rust declarative layout engine (`taffy`, zero runtime overhead) replacing manual pixel math while preserving native 240Hz Direct2D rendering and ~20 MB RAM footprint.
+- **Target `v1.0.1` — True macOS / Glass Visual Engine:** Native DirectComposition + Windows 11 `DwmSetWindowAttribute` / Acrylic blur + Direct2D GPU effects (`D2D1_EFFECT_GAUSSIAN_BLUR`) for authentic `backdrop-filter`-grade glass with minimal GPU/RAM cost.
+
 ## Download & Releases
 
 Pre-built Windows x64 packages are published on [GitHub Releases](https://github.com/Monard2033/Win11Notch/releases):
