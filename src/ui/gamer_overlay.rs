@@ -72,11 +72,8 @@ impl GamerOverlayWindow {
         let hinst = HINSTANCE(hmod.0);
         ensure_window_class(hinst);
 
-        let ex_style = WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE;
+        let ex_style =
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -153,14 +150,12 @@ impl GamerOverlayWindow {
         let mon = primary_monitor();
         let scale = mon.scale();
 
-        let top_offset_logical = if cfg.taskbar_enabled
-            && cfg.taskbar_position == TaskbarPosition::Top
-            && !fullscreen
-        {
-            cfg.taskbar_horizontal_height.clamp(35, 100) as i32 + 17
-        } else {
-            10
-        };
+        let top_offset_logical =
+            if cfg.taskbar_enabled && cfg.taskbar_position == TaskbarPosition::Top && !fullscreen {
+                cfg.taskbar_horizontal_height.clamp(35, 100) as i32 + 17
+            } else {
+                10
+            };
 
         let style_changed = self.last_surface_style != Some(cfg.surface);
         let pos_changed = self.last_top_offset != top_offset_logical;
@@ -277,13 +272,9 @@ fn build_metric_chips(
 ) -> Vec<MetricChip> {
     let mut chips = Vec::with_capacity(5);
 
-    if cfg.gamer_show_fps {
-        let fps_txt = if stats.fps_estimate >= 1.0 {
-            format!("{:.0}", stats.fps_estimate)
-        } else {
-            "--".to_string()
-        };
-        let fps_col = if stats.fps_estimate >= 55.0 || stats.fps_estimate < 1.0 {
+    if cfg.gamer_show_fps && stats.fps_estimate >= 1.0 {
+        let fps_txt = format!("{:.0}", stats.fps_estimate);
+        let fps_col = if stats.fps_estimate >= 55.0 {
             palette.success
         } else if stats.fps_estimate >= 30.0 {
             palette.warning
@@ -379,14 +370,21 @@ fn render_overlay(
     );
 
     // Main translucent capsule
-    let bg = palette.bg.with_alpha((palette.bg.a * 0.94).clamp(0.68, 0.96));
+    let bg = palette
+        .bg
+        .with_alpha((palette.bg.a * 0.94).clamp(0.68, 0.96));
     canvas.fill_rounded_rect(x, y, w, h, r, r, bg);
     canvas.stroke_rounded_rect(x, y, w, h, r, r, 1.0 * scale, palette.border);
 
     // Subtle left telemetry status dot
     let mut cursor_x = x + 10.0 * scale;
     let cy = y + h * 0.5;
-    canvas.fill_circle(cursor_x + 3.0 * scale, cy, 4.5 * scale, palette.accent.with_alpha(0.25));
+    canvas.fill_circle(
+        cursor_x + 3.0 * scale,
+        cy,
+        4.5 * scale,
+        palette.accent.with_alpha(0.25),
+    );
     canvas.fill_circle(cursor_x + 3.0 * scale, cy, 2.5 * scale, palette.accent);
     cursor_x += 14.0 * scale;
 

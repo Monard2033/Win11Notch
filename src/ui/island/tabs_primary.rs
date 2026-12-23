@@ -116,17 +116,45 @@ pub(super) fn render_tab_music(
         1.4 * scale,
     );
 
-    // Distinct circular glass transport buttons: Prev (32px) / Play-Pause (40px) / Next (32px)
-    let side_d = 32.0 * scale;
-    let main_d = 40.0 * scale;
+    // Music transport buttons via `taffy` Flexbox (+5% larger):
+    // minimal borderless Prev/Next (34px) flanking a vibrant accent-gradient Play/Pause circle (42px) with neon glow.
+    let side_d = 34.0 * scale;
+    let main_d = 42.0 * scale;
     let ctrl_gap = 6.0 * scale;
     let ctrl_total_w = side_d * 2.0 + main_d + ctrl_gap * 2.0;
     let ctrl_x = x + w - ctrl_total_w;
     let ctrl_cy = art_y + art_sz * 0.5;
 
+    let mut t_css = crate::ui::layout::CssTree::new();
+    let prev_n = t_css.leaf(crate::ui::layout::fixed_size(side_d, side_d));
+    let play_n = t_css.leaf(crate::ui::layout::fixed_size(main_d, main_d));
+    let next_n = t_css.leaf(crate::ui::layout::fixed_size(side_d, side_d));
+    let ctrl_row = t_css.row(
+        ctrl_gap,
+        crate::ui::layout::Style {
+            align_items: Some(taffy::AlignItems::Center),
+            ..crate::ui::layout::fill_parent()
+        },
+        &[prev_n, play_n, next_n],
+    );
+    let t_layout = t_css.compute(
+        ctrl_row,
+        ctrl_x,
+        ctrl_cy - main_d * 0.5,
+        ctrl_total_w,
+        main_d,
+    );
+
     let transport = [
-        (IconId::Prev, HitAction::MediaPrev, side_d, 14.0 * scale),
         (
+            prev_n,
+            IconId::Prev,
+            HitAction::MediaPrev,
+            side_d,
+            28.0 * scale,
+        ),
+        (
+            play_n,
             if state.media.is_playing {
                 IconId::Pause
             } else {
@@ -134,46 +162,79 @@ pub(super) fn render_tab_music(
             },
             HitAction::MediaPlayPause,
             main_d,
-            18.0 * scale,
+            32.0 * scale,
         ),
-        (IconId::Next, HitAction::MediaNext, side_d, 14.0 * scale),
+        (
+            next_n,
+            IconId::Next,
+            HitAction::MediaNext,
+            side_d,
+            28.0 * scale,
+        ),
     ];
-    let mut bx = ctrl_x;
-    for (i, (icon_id, action, d, isz)) in transport.into_iter().enumerate() {
+    for (i, (node, icon_id, action, d, isz)) in transport.into_iter().enumerate() {
         let is_main = i == 1;
-        let by = ctrl_cy - d * 0.5;
+        let br = t_layout.rect(node);
+        let bx = br.x;
+        let by = br.y;
+        let cx_b = bx + d * 0.5;
         let hov = is_hovered(hover_pos, bx, by, d, d);
-        let fill_a = match (is_main, hov) {
-            (true, true) => 0.24,
-            (true, false) => 0.16,
-            (false, true) => 0.15,
-            (false, false) => 0.08,
-        };
-        let border_a = if is_main { 0.34 } else { 0.20 };
-        let border_w = if is_main { 1.2 * scale } else { 1.0 * scale };
-        canvas.fill_circle(bx + d * 0.5, ctrl_cy, d * 0.5, palette.ink(fill_a));
-        canvas.stroke_circle(
-            bx + d * 0.5,
-            ctrl_cy,
-            d * 0.5 - border_w * 0.5,
-            border_w,
-            palette.ink(if hov { border_a + 0.12 } else { border_a }),
-        );
-        icons::draw_icon(
-            canvas,
-            icon_id,
-            bx + d * 0.5,
-            ctrl_cy,
-            isz,
-            if is_main || hov {
-                palette.text_primary
+
+        if is_main {
+            let btn_accent = if state.media.has_session {
+                accent
             } else {
-                palette.text_primary.with_alpha(0.85)
-            },
-            1.5 * scale,
-        );
+                palette.accent
+            };
+            let glow_r = d * (if hov { 0.86 } else { 0.76 });
+            canvas.fill_radial_glow(
+                cx_b,
+                ctrl_cy,
+                glow_r,
+                glow_r,
+                btn_accent.with_alpha(if hov { 0.48 } else { 0.34 }),
+                btn_accent.with_alpha(0.0),
+            );
+            let top_col = btn_accent.lerp(Rgba::WHITE, if hov { 0.24 } else { 0.14 });
+            let bot_col = btn_accent.lerp(Rgba::from_hex(0x0F172A), 0.18);
+            canvas.fill_vertical_gradient_rounded_rect(bx, by, d, d, d * 0.5, top_col, bot_col);
+            canvas.stroke_circle(
+                cx_b,
+                ctrl_cy,
+                d * 0.5 - 0.55 * scale,
+                1.1 * scale,
+                Rgba::WHITE.with_alpha(if hov { 0.44 } else { 0.28 }),
+            );
+            icons::draw_icon(
+                canvas,
+                icon_id,
+                cx_b,
+                ctrl_cy,
+                isz,
+                Rgba::WHITE,
+                1.5 * scale,
+            );
+        } else {
+            if hov {
+                let glow_col = if palette.is_light {
+                    palette.accent.with_alpha(0.85)
+                } else {
+                    Rgba::WHITE
+                };
+                icons::draw_transport_glow(canvas, icon_id, cx_b, ctrl_cy, isz, glow_col, scale);
+            }
+            let icon_col = if hov {
+                if palette.is_light {
+                    palette.text_primary
+                } else {
+                    Rgba::WHITE
+                }
+            } else {
+                palette.text_primary.with_alpha(0.82)
+            };
+            icons::draw_icon(canvas, icon_id, cx_b, ctrl_cy, isz, icon_col, 1.5 * scale);
+        }
         push_hit(hits, bx, by, d, d, action);
-        bx += d + ctrl_gap;
     }
 
     // Typographic hierarchy centered vertically beside album art
@@ -434,12 +495,28 @@ pub(super) fn render_tab_music(
         );
     }
 
+    // Bottom Music footer row laid out via `taffy` Flexbox: [Lyrics] [spacer] [Volume] [spacer] [Palette]
+    let vol_w = (136.0 * scale).min((w - 64.0 * scale).max(60.0));
+    let mut f_css = crate::ui::layout::CssTree::new();
+    let lyr_btn = f_css.leaf(crate::ui::layout::fixed_width(24.0 * scale));
+    let sp_l = f_css.leaf(crate::ui::layout::flex_item(1.0));
+    let vol_bar = f_css.leaf(crate::ui::layout::fixed_width(vol_w));
+    let sp_r = f_css.leaf(crate::ui::layout::flex_item(1.0));
+    let pal_btn = f_css.leaf(crate::ui::layout::fixed_width(24.0 * scale));
+    let footer_row = f_css.row(
+        0.0,
+        crate::ui::layout::fill_parent(),
+        &[lyr_btn, sp_l, vol_bar, sp_r, pal_btn],
+    );
+    let f_layout = f_css.compute(footer_row, x, vol_y, w, vol_h);
+
+    let lr = f_layout.rect(lyr_btn);
     draw_icon_pill(
         canvas,
-        x,
-        vol_y,
-        24.0 * scale,
-        vol_h,
+        lr.x,
+        lr.y,
+        lr.w,
+        lr.h,
         IconId::Lyrics,
         cfg.lyrics_enabled,
         scale,
@@ -449,14 +526,13 @@ pub(super) fn render_tab_music(
         HitAction::ToggleLyrics,
     );
 
-    let vol_w = (136.0 * scale).min((w - 64.0 * scale).max(60.0));
-    let vol_x = x + (w - vol_w) * 0.5;
+    let vr = f_layout.rect(vol_bar);
     draw_volume_row(
         canvas,
-        vol_x,
-        vol_y,
-        vol_w,
-        vol_h,
+        vr.x,
+        vr.y,
+        vr.w,
+        vr.h,
         scale,
         state.audio.master_volume,
         state.audio.master_muted,
@@ -468,12 +544,13 @@ pub(super) fn render_tab_music(
         HitAction::MasterVolumeBar,
     );
 
+    let pr = f_layout.rect(pal_btn);
     draw_icon_pill(
         canvas,
-        x + w - 24.0 * scale,
-        vol_y,
-        24.0 * scale,
-        vol_h,
+        pr.x,
+        pr.y,
+        pr.w,
+        pr.h,
         IconId::Palette,
         cfg.music_background == MusicBackgroundStyle::AlbumColours,
         scale,
@@ -896,7 +973,13 @@ fn draw_music_progress_bar(
             if p < 0.996 {
                 let rem_x = px.max(x);
                 let rem_w = (x + w - rem_x).max(track_h);
-                canvas.draw_rounded_bar(rem_x, base_y - track_h * 0.5, rem_w, track_h, yt_grey_track);
+                canvas.draw_rounded_bar(
+                    rem_x,
+                    base_y - track_h * 0.5,
+                    rem_w,
+                    track_h,
+                    yt_grey_track,
+                );
             }
 
             // Played One UI 9 layered coral-red wave ribbon rising smoothly above the baseline
@@ -911,8 +994,7 @@ fn draw_music_progress_bar(
                         let sum: f32 = viz_bars.iter().take(6).copied().sum();
                         (0.58 + 0.42 * (sum / viz_bars.len().min(6) as f32)).clamp(0.45, 1.0)
                     };
-                    let max_amp = ((base_y - y) + 1.5 * scale)
-                        .clamp(5.0 * scale, 10.5 * scale)
+                    let max_amp = ((base_y - y) + 1.5 * scale).clamp(5.0 * scale, 10.5 * scale)
                         * width_gain
                         * viz_energy;
                     let steps = ((fill_w / (2.5 * scale)).ceil() as usize).clamp(12, 96);
@@ -951,7 +1033,9 @@ fn draw_music_progress_bar(
             let mut wave_samples = [0.25f32; 64];
             let mut seed: u32 = 0x9E37_79B9;
             for b in title.bytes().chain(artist.bytes()) {
-                seed = seed.wrapping_mul(1664525).wrapping_add(b as u32 + 1013904223);
+                seed = seed
+                    .wrapping_mul(1664525)
+                    .wrapping_add(b as u32 + 1013904223);
             }
             for (i, s) in wave_samples.iter_mut().enumerate() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -964,13 +1048,28 @@ fn draw_music_progress_bar(
                 };
                 *s = (base * 0.78 + live).clamp(0.14, 1.0);
             }
-            canvas.draw_dot_waveform_scrubber(x, y, w, h, p, &wave_samples, active_col, inactive_col);
+            canvas.draw_dot_waveform_scrubber(
+                x,
+                y,
+                w,
+                h,
+                p,
+                &wave_samples,
+                active_col,
+                inactive_col,
+            );
         }
         MusicProgressStyle::Simple => {
             let track_h = (2.6 * scale).max(2.0);
             canvas.draw_rounded_bar(x, cy - track_h * 0.5, w, track_h, inactive_col);
             if p > 0.005 {
-                canvas.draw_rounded_bar(x, cy - track_h * 0.5, (w * p).max(track_h), track_h, active_col);
+                canvas.draw_rounded_bar(
+                    x,
+                    cy - track_h * 0.5,
+                    (w * p).max(track_h),
+                    track_h,
+                    active_col,
+                );
             }
             canvas.fill_circle(px, cy, 4.6 * scale, Rgba::WHITE);
         }
@@ -998,7 +1097,8 @@ fn draw_music_progress_bar(
                     let t = i as f32 / steps as f32;
                     let sx = x + played_w * t;
                     let envelope = wave_envelope(t);
-                    let sy = cy + ((sx - x) * 0.14 / scale.max(0.8) - phase * 1.6).sin() * amp * envelope;
+                    let sy = cy
+                        + ((sx - x) * 0.14 / scale.max(0.8) - phase * 1.6).sin() * amp * envelope;
                     pts.push((sx, sy));
                 }
                 canvas.stroke_polyline(&pts, (2.2 * scale).max(1.6), active_col, false);
@@ -1023,7 +1123,11 @@ fn draw_music_progress_bar(
                 } else {
                     inactive_col.with_alpha(0.38)
                 };
-                let sz = if t <= p { sq * (0.82 + 0.25 * shimmer) } else { sq * 0.72 };
+                let sz = if t <= p {
+                    sq * (0.82 + 0.25 * shimmer)
+                } else {
+                    sq * 0.72
+                };
                 canvas.fill_rounded_rect(
                     cx - sz * 0.5,
                     cy - sz * 0.5,
@@ -1046,7 +1150,13 @@ fn draw_music_progress_bar(
         }
         MusicProgressStyle::Comet => {
             let track_h = (1.8 * scale).max(1.4);
-            canvas.draw_rounded_bar(x, cy - track_h * 0.5, w, track_h, inactive_col.with_alpha(0.45));
+            canvas.draw_rounded_bar(
+                x,
+                cy - track_h * 0.5,
+                w,
+                track_h,
+                inactive_col.with_alpha(0.45),
+            );
             let played_w = (px - x).max(0.0);
             if played_w > 2.0 {
                 // Tapered glowing comet tail
@@ -1071,11 +1181,20 @@ fn draw_music_progress_bar(
                         let sx = (px - d).max(x);
                         let sy = cy + ((phase * 3.1 + s_idx as f32 * 1.9).sin()) * 3.2 * scale;
                         let a = (1.0 - d / (24.0 * scale)).clamp(0.0, 1.0);
-                        canvas.fill_circle(sx, sy, (1.5 * scale) * a, Rgba::WHITE.with_alpha(0.85 * a));
+                        canvas.fill_circle(
+                            sx,
+                            sy,
+                            (1.5 * scale) * a,
+                            Rgba::WHITE.with_alpha(0.85 * a),
+                        );
                     }
                 }
             }
-            let pulse = if is_playing { 0.8 + 0.25 * (phase * 2.0).sin() } else { 0.7 };
+            let pulse = if is_playing {
+                0.8 + 0.25 * (phase * 2.0).sin()
+            } else {
+                0.7
+            };
             canvas.fill_circle(px, cy, 6.5 * scale * pulse, active_col.with_alpha(0.32));
             canvas.fill_circle(px, cy, 3.6 * scale, Rgba::WHITE);
         }
@@ -1185,23 +1304,81 @@ pub(super) fn render_tab_controls(
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
+    use crate::ui::layout::{
+        fixed_width, flex_item, grid_span, length, percent, CssTree, NodeId, Rect, Size, Style,
+    };
+
     let hairline = (0.75 * scale).max(0.5);
     let gap = 6.0 * scale;
     let section_gap = 8.0 * scale;
     let footer_h = 30.0 * scale;
-    let body_h = (h - footer_h - section_gap).max(90.0 * scale);
+    let pad = 3.0 * scale;
 
-    // Rebalanced split:
-    // - Right 2x3 quick-toggle tiles trimmed tightly to icon + label + compact padding
-    // - Left slider zone reserved for up to 3 monitor brightness sliders + 1 master volume slider
-    //   (active sliders expand dynamically in width to fill the reserved zone)
+    // Declarative CSS Flexbox + CSS Grid layout via `taffy`:
+    // - Root: flex-direction: column (body row + bottom power-plan bar)
+    // - Body row: Left flex row of 1..=3 monitor brightness sliders + 1 volume slider (flex: 1)
+    //             Right 3x2 CSS Grid (VPN card `grid-column: span 2`, + 4 compact tiles)
     let grid_w = (w * 0.535).clamp(216.0 * scale, 252.0 * scale);
-    let sliders_total_w = (w - grid_w - section_gap).max(160.0 * scale);
-
     let monitors = &state.stats.monitor_brightness;
     let n_mon = monitors.len().clamp(1, 3);
-    let total_sliders = n_mon + 1; // 1..=3 monitor brightness sliders + 1 volume slider
-    let pill_w = (sliders_total_w - gap * (total_sliders as f32 - 1.0)) / total_sliders as f32;
+    let total_sliders = n_mon + 1;
+
+    let mut css = CssTree::new();
+    let mon_nodes: Vec<NodeId> = (0..n_mon).map(|_| css.leaf(flex_item(1.0))).collect();
+    let vol_node = css.leaf(flex_item(1.0));
+    let mut slider_children = mon_nodes.clone();
+    slider_children.push(vol_node);
+    let sliders_row = css.row(gap, flex_item(1.0), &slider_children);
+
+    let vpn_node = css.leaf(grid_span(2, 1));
+    let tile_nodes: [NodeId; 4] = [
+        css.leaf(Style::default()),
+        css.leaf(Style::default()),
+        css.leaf(Style::default()),
+        css.leaf(Style::default()),
+    ];
+    let mut grid_children = Vec::with_capacity(5);
+    grid_children.push(vpn_node);
+    grid_children.extend_from_slice(&tile_nodes);
+    let right_grid = css.grid(3, 2, gap, gap, fixed_width(grid_w), &grid_children);
+
+    let body_row = css.row(section_gap, flex_item(1.0), &[sliders_row, right_grid]);
+
+    let power_nodes: [NodeId; 3] = [
+        css.leaf(flex_item(1.0)),
+        css.leaf(flex_item(1.0)),
+        css.leaf(flex_item(1.0)),
+    ];
+    let power_bar = css.row(
+        0.0,
+        Style {
+            size: Size {
+                width: percent(1.0_f32),
+                height: length(footer_h),
+            },
+            padding: Rect::length(pad),
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        &power_nodes,
+    );
+
+    let root = css.col(
+        section_gap,
+        Style {
+            size: Size {
+                width: percent(1.0_f32),
+                height: percent(1.0_f32),
+            },
+            ..Default::default()
+        },
+        &[body_row, power_bar],
+    );
+    let layout = css.compute(root, x, y, w, h);
+
+    let first_slider_r = layout.rect(mon_nodes[0]);
+    let body_h = first_slider_r.h.max(90.0 * scale);
+    let pill_w = first_slider_r.w;
     let pill_r = (pill_w * 0.34).clamp(13.0 * scale, 22.0 * scale);
     let pill_border = palette.ink(0.11);
     let pct_font = if total_sliders >= 4 {
@@ -1224,8 +1401,9 @@ pub(super) fn render_tab_controls(
             .unwrap_or(100)
             .min(100);
         let bright_ratio = (bright_pct as f32 / 100.0).clamp(0.0, 1.0);
-        let px = x + m_idx as f32 * (pill_w + gap);
-        let hov = is_hovered(hover_pos, px, y, pill_w, body_h);
+        let sr = layout.rect(mon_nodes[m_idx]);
+        let px = sr.x;
+        let hov = is_hovered(hover_pos, px, sr.y, sr.w, sr.h);
         let pill_bg = palette.ink(if hov { 0.11 } else { 0.065 });
 
         let fill_h = if bright_ratio > 0.02 {
@@ -1318,7 +1496,8 @@ pub(super) fn render_tab_controls(
     }
 
     // Last slider in the reserved zone: Interactive Vertical Master Volume pill
-    let vol_x = x + n_mon as f32 * (pill_w + gap);
+    let vr = layout.rect(vol_node);
+    let vol_x = vr.x;
     let vol_ratio = if state.audio.master_muted {
         0.0
     } else {
@@ -1355,7 +1534,16 @@ pub(super) fn render_tab_controls(
             palette.ink(0.88),
         );
     }
-    canvas.stroke_rounded_rect(vol_x, y, pill_w, body_h, pill_r, pill_r, hairline, pill_border);
+    canvas.stroke_rounded_rect(
+        vol_x,
+        y,
+        pill_w,
+        body_h,
+        pill_r,
+        pill_r,
+        hairline,
+        pill_border,
+    );
     canvas.draw_text(
         &format!("{}%", (vol_ratio * 100.0).round() as u32),
         vol_x,
@@ -1389,22 +1577,25 @@ pub(super) fn render_tab_controls(
         },
         1.5 * scale,
     );
-    push_hit(hits, vol_x, y, pill_w, body_h, HitAction::VerticalMasterVolumeBar);
+    push_hit(
+        hits,
+        vol_x,
+        y,
+        pill_w,
+        body_h,
+        HitAction::VerticalMasterVolumeBar,
+    );
 
-    // Right: Row 0 Cols 0-1 = Windows-analog VPN card; Row 0 Col 2 = Dark mode; Row 1 = Mic, Sound, Battery
-    let grid_x = x + sliders_total_w + section_gap;
-    let cols = 3usize;
-    let rows = 2usize;
-    let tile_w = (grid_w - gap * (cols as f32 - 1.0)) / cols as f32;
-    let tile_h = (body_h - gap * (rows as f32 - 1.0)) / rows as f32;
+    // Right: CSS Grid 3x2 — VPN card (`grid-column: span 2`) + Dark mode, Mic, Sound, Battery
     let tile_r = 13.0 * scale;
 
     // 2-column-wide Windows-analog VPN card (Row 0, Cols 0-1)
     {
-        let vpn_x = grid_x;
-        let vpn_y = y;
-        let vpn_w = tile_w * 2.0 + gap;
-        let vpn_h = tile_h;
+        let vr = layout.rect(vpn_node);
+        let vpn_x = vr.x;
+        let vpn_y = vr.y;
+        let vpn_w = vr.w;
+        let vpn_h = vr.h;
         let any_connected = state.vpn_entries.iter().any(|v| v.connected);
         let any_busy = state.vpn_entries.iter().any(|v| v.busy);
         let green = Rgba::from_hex(0x22C55E);
@@ -1421,7 +1612,16 @@ pub(super) fn render_tab_controls(
             palette.ink(0.10)
         };
         canvas.fill_rounded_rect(vpn_x, vpn_y, vpn_w, vpn_h, tile_r, tile_r, card_bg);
-        canvas.stroke_rounded_rect(vpn_x, vpn_y, vpn_w, vpn_h, tile_r, tile_r, hairline, card_border);
+        canvas.stroke_rounded_rect(
+            vpn_x,
+            vpn_y,
+            vpn_w,
+            vpn_h,
+            tile_r,
+            tile_r,
+            hairline,
+            card_border,
+        );
 
         let pad_x = 7.0 * scale;
         let pad_y = 5.5 * scale;
@@ -1484,7 +1684,14 @@ pub(super) fn render_tab_controls(
             },
             1.25 * scale,
         );
-        push_hit(hits, gear_x, gear_y, gear_sz, gear_sz, HitAction::OpenVpnSettings);
+        push_hit(
+            hits,
+            gear_x,
+            gear_y,
+            gear_sz,
+            gear_sz,
+            HitAction::OpenVpnSettings,
+        );
 
         let status_x = title_x + 26.0 * scale;
         let status_w = (gear_x - status_x - 3.0 * scale).max(16.0 * scale);
@@ -1503,7 +1710,12 @@ pub(super) fn render_tab_controls(
             let max_off = state.vpn_entries.len().saturating_sub(2);
             let off = vpn_offset.min(max_off);
             (
-                format!("{}-{}/{}", off + 1, (off + 2).min(state.vpn_entries.len()), state.vpn_entries.len()),
+                format!(
+                    "{}-{}/{}",
+                    off + 1,
+                    (off + 2).min(state.vpn_entries.len()),
+                    state.vpn_entries.len()
+                ),
                 palette.text_secondary,
             )
         } else {
@@ -1584,7 +1796,13 @@ pub(super) fn render_tab_controls(
             let row_gap = 3.0 * scale;
             let row_h = ((list_h - row_gap) / 2.0).clamp(15.0 * scale, 22.0 * scale);
 
-            for (slot, entry) in state.vpn_entries.iter().skip(start).take(max_vis).enumerate() {
+            for (slot, entry) in state
+                .vpn_entries
+                .iter()
+                .skip(start)
+                .take(max_vis)
+                .enumerate()
+            {
                 let ry = list_y + slot as f32 * (row_h + row_gap);
                 let rhov = is_hovered(hover_pos, inner_x, ry, inner_w, row_h);
                 let row_bg = if rhov {
@@ -1693,41 +1911,67 @@ pub(super) fn render_tab_controls(
         "AC Power".to_string()
     };
 
-    // Remaining 4 compact tiles: (col, row, icon, title, sub, active, badge_col, action)
-    let tiles: [(usize, usize, IconId, &str, String, bool, Rgba, HitAction); 4] = [
+    let win_light = crate::services::quick_tools::is_windows_light_theme();
+
+    // Remaining 4 compact tiles laid out by CSS Grid (`tile_nodes`)
+    let tiles: [(NodeId, IconId, &str, String, bool, Rgba, HitAction); 4] = [
         (
-            2,
-            0,
-            IconId::Moon,
-            "Dark mode",
-            "Theme".into(),
-            false,
-            Rgba::from_hex(0x8B5CF6),
+            tile_nodes[0],
+            if win_light {
+                IconId::Brightness
+            } else {
+                IconId::Moon
+            },
+            if win_light { "Light mode" } else { "Dark mode" },
+            if win_light {
+                "Light".into()
+            } else {
+                "Dark".into()
+            },
+            true,
+            if win_light {
+                Rgba::from_hex(0xF59E0B)
+            } else {
+                Rgba::from_hex(0x8B5CF6)
+            },
             HitAction::ToggleDarkMode,
         ),
         (
-            0,
-            1,
-            if state.audio.mic_muted { IconId::MicMute } else { IconId::Mic },
+            tile_nodes[1],
+            if state.audio.mic_muted {
+                IconId::MicMute
+            } else {
+                IconId::Mic
+            },
             "Mic",
-            if state.audio.mic_muted { "Muted".into() } else { "Live".into() },
+            if state.audio.mic_muted {
+                "Muted".into()
+            } else {
+                "Live".into()
+            },
             state.audio.mic_muted,
             Rgba::from_hex(0xEF4444),
             HitAction::ToggleMicMute,
         ),
         (
-            1,
-            1,
-            if state.audio.master_muted { IconId::VolumeMute } else { IconId::VolumeHigh },
+            tile_nodes[2],
+            if state.audio.master_muted {
+                IconId::VolumeMute
+            } else {
+                IconId::VolumeHigh
+            },
             "Sound",
-            if state.audio.master_muted { "Muted".into() } else { "On".into() },
+            if state.audio.master_muted {
+                "Muted".into()
+            } else {
+                "On".into()
+            },
             !state.audio.master_muted,
             Rgba::from_hex(0x0EA5E9),
             HitAction::ToggleMasterMute,
         ),
         (
-            2,
-            1,
+            tile_nodes[3],
             IconId::Battery,
             &bat_title,
             bat_sub,
@@ -1737,9 +1981,12 @@ pub(super) fn render_tab_controls(
         ),
     ];
 
-    for (col_i, row_i, icon_id, title, sub, active, badge_col, action) in tiles {
-        let tx = grid_x + col_i as f32 * (tile_w + gap);
-        let ty = y + row_i as f32 * (tile_h + gap);
+    for (tile_node, icon_id, title, sub, active, badge_col, action) in tiles {
+        let tr = layout.rect(tile_node);
+        let tx = tr.x;
+        let ty = tr.y;
+        let tile_w = tr.w;
+        let tile_h = tr.h;
         let hov = is_hovered(hover_pos, tx, ty, tile_w, tile_h);
 
         let t_bg = if active {
@@ -1766,11 +2013,7 @@ pub(super) fn render_tab_controls(
             bx + badge_d * 0.5,
             by + badge_d * 0.5,
             badge_d * 0.5,
-            if active {
-                badge_col
-            } else {
-                palette.ink(0.14)
-            },
+            if active { badge_col } else { palette.ink(0.14) },
         );
         icons::draw_icon(
             canvas,
@@ -1814,10 +2057,19 @@ pub(super) fn render_tab_controls(
     }
 
     // Bottom: Full-width One UI 7 Power Profile segmented pill (Battery | Balanced | Performance)
-    let bar_y = y + body_h + section_gap;
-    let bar_r = footer_h * 0.5;
-    canvas.fill_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, palette.ink(0.065));
-    canvas.stroke_rounded_rect(x, bar_y, w, footer_h, bar_r, bar_r, hairline, palette.ink(0.10));
+    let pr = layout.rect(power_bar);
+    let bar_r = pr.h * 0.5;
+    canvas.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, bar_r, bar_r, palette.ink(0.065));
+    canvas.stroke_rounded_rect(
+        pr.x,
+        pr.y,
+        pr.w,
+        pr.h,
+        bar_r,
+        bar_r,
+        hairline,
+        palette.ink(0.10),
+    );
 
     let segs = [
         ("Battery", HitAction::SetPowerPlan(0)),
@@ -1825,12 +2077,12 @@ pub(super) fn render_tab_controls(
         ("Performance", HitAction::SetPowerPlan(2)),
     ];
     let active_plan = state.stats.power_plan.unwrap_or(1).min(2) as usize;
-    let pad = 3.0 * scale;
-    let seg_w = (w - pad * 2.0) / 3.0;
     for (i, (label, act)) in segs.into_iter().enumerate() {
-        let sx = x + pad + i as f32 * seg_w;
-        let sy = bar_y + pad;
-        let sh = footer_h - pad * 2.0;
+        let sr = layout.rect(power_nodes[i]);
+        let sx = sr.x;
+        let sy = sr.y;
+        let seg_w = sr.w;
+        let sh = sr.h;
         let selected = i == active_plan;
         let hov = is_hovered(hover_pos, sx, sy, seg_w, sh);
         if selected || hov {
@@ -1915,31 +2167,48 @@ pub(super) fn render_tab_notifications(
     let hdr_h = 22.0 * scale;
     let total_count = state.notifications.len();
 
-    // Right controls: Cards/Compact view toggle + optional Clear All pill
-    let toggle_w = 26.0 * scale;
-    let toggle_x = x + w - toggle_w;
-    let toggle_hov = is_hovered(hover_pos, toggle_x, y, toggle_w, hdr_h);
+    // Right header controls laid out via `taffy` Flexbox
+    let mut h_css = crate::ui::layout::CssTree::new();
+    let hdr_spacer = h_css.leaf(crate::ui::layout::flex_item(1.0));
+    let clear_node = if total_count > 0 {
+        Some(h_css.leaf(crate::ui::layout::fixed_width(56.0 * scale)))
+    } else {
+        None
+    };
+    let toggle_node = h_css.leaf(crate::ui::layout::fixed_width(26.0 * scale));
+    let mut hdr_children = vec![hdr_spacer];
+    if let Some(cn) = clear_node {
+        hdr_children.push(cn);
+    }
+    hdr_children.push(toggle_node);
+    let hdr_row = h_css.row(6.0 * scale, crate::ui::layout::fill_parent(), &hdr_children);
+    let h_layout = h_css.compute(hdr_row, x, y, w, hdr_h);
+
+    let tr = h_layout.rect(toggle_node);
+    let toggle_x = tr.x;
+    let toggle_w = tr.w;
+    let toggle_hov = is_hovered(hover_pos, toggle_x, tr.y, toggle_w, tr.h);
     canvas.fill_rounded_rect(
         toggle_x,
-        y,
+        tr.y,
         toggle_w,
-        hdr_h,
+        tr.h,
         7.0 * scale,
         7.0 * scale,
         palette.ink(if toggle_hov { 0.15 } else { 0.08 }),
     );
     canvas.stroke_rounded_rect(
         toggle_x,
-        y,
+        tr.y,
         toggle_w,
-        hdr_h,
+        tr.h,
         7.0 * scale,
         7.0 * scale,
         hairline,
         palette.ink(0.14),
     );
-    let tcx = toggle_x + toggle_w * 0.5;
-    let tcy = y + hdr_h * 0.5;
+    let tcx = tr.cx();
+    let tcy = tr.cy();
     match cfg.notification_view_mode {
         ClipboardViewMode::Cards => {
             icons::draw_icon(
@@ -1956,18 +2225,23 @@ pub(super) fn render_tab_notifications(
             draw_cards_view_icon(canvas, tcx, tcy, 12.0 * scale, palette.text_primary);
         }
     }
-    push_hit(hits, toggle_x, y, toggle_w, hdr_h, HitAction::ToggleNotifViewMode);
+    push_hit(
+        hits,
+        toggle_x,
+        tr.y,
+        toggle_w,
+        tr.h,
+        HitAction::ToggleNotifViewMode,
+    );
 
-    let mut right_cursor = toggle_x - 6.0 * scale;
-    if total_count > 0 {
-        let clear_w = 56.0 * scale;
-        let clear_x = right_cursor - clear_w;
+    let right_cursor = if let Some(cn) = clear_node {
+        let cr = h_layout.rect(cn);
         draw_small_pill(
             canvas,
-            clear_x,
-            y,
-            clear_w,
-            hdr_h,
+            cr.x,
+            cr.y,
+            cr.w,
+            cr.h,
             "Clear All",
             false,
             scale,
@@ -1977,8 +2251,10 @@ pub(super) fn render_tab_notifications(
             hits,
             HitAction::ClearAllNotifications,
         );
-        right_cursor = clear_x - 6.0 * scale;
-    }
+        cr.x - 6.0 * scale
+    } else {
+        toggle_x - 6.0 * scale
+    };
 
     // Left controls: Filter pills ("All (N)" + up to 4 dynamic unique apps)
     let mut unique_apps: Vec<String> = Vec::new();
@@ -1999,7 +2275,8 @@ pub(super) fn render_tab_notifications(
     } else {
         "All".to_string()
     };
-    let (all_tw, _) = canvas.measure_text(&all_label, font, 10.0 * scale, true, 120.0 * scale, hdr_h);
+    let (all_tw, _) =
+        canvas.measure_text(&all_label, font, 10.0 * scale, true, 120.0 * scale, hdr_h);
     let all_w = (all_tw + 16.0 * scale).clamp(36.0 * scale, 72.0 * scale);
     let all_active = app_filter.is_none();
     let all_hov = is_hovered(hover_pos, fx, y, all_w, hdr_h);
@@ -2027,7 +2304,14 @@ pub(super) fn render_tab_notifications(
         },
         TextAlign::Center,
     );
-    push_hit(hits, fx, y, all_w, hdr_h, HitAction::SetNotifAppFilter(None));
+    push_hit(
+        hits,
+        fx,
+        y,
+        all_w,
+        hdr_h,
+        HitAction::SetNotifAppFilter(None),
+    );
     fx += all_w + pill_gap;
 
     for app in &unique_apps {
@@ -2080,9 +2364,7 @@ pub(super) fn render_tab_notifications(
     let filtered: Vec<&NotificationItem> = state
         .notifications
         .iter()
-        .filter(|item| {
-            app_filter.is_none_or(|f| item.app.eq_ignore_ascii_case(f))
-        })
+        .filter(|item| app_filter.is_none_or(|f| item.app.eq_ignore_ascii_case(f)))
         .collect();
 
     if filtered.is_empty() {
@@ -2671,17 +2953,39 @@ pub(super) fn render_tab_files(
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
+    use crate::ui::layout::{fill_parent, fixed_height, fixed_width, flex_item, CssTree};
+
     let hairline = (0.75 * scale).max(0.5);
     let card_bg = palette.ink(0.045);
     let card_border = palette.ink(0.08);
     let hdr_h = 22.0 * scale;
     let count = state.shelf_files.len();
+    let show_clear = count > 0 && !view.show_qr;
+
+    let mut css = CssTree::new();
+    let title_node = css.leaf(flex_item(1.0));
+    let qr_btn_node = css.leaf(fixed_width(112.0 * scale));
+    let clear_node = if show_clear {
+        Some(css.leaf(fixed_width(48.0 * scale)))
+    } else {
+        None
+    };
+    let mut hdr_children = vec![title_node, qr_btn_node];
+    if let Some(cn) = clear_node {
+        hdr_children.push(cn);
+    }
+    let hdr_row = css.row(6.0 * scale, fixed_height(hdr_h), &hdr_children);
+    let body_node = css.leaf(flex_item(1.0));
+    let root = css.col(7.0 * scale, fill_parent(), &[hdr_row, body_node]);
+    let layout = css.compute(root, x, y, w, h);
+
+    let tr = layout.rect(title_node);
     canvas.draw_text(
         &format!("Files Shelf ({count})"),
-        x,
-        y,
-        w * 0.45,
-        hdr_h,
+        tr.x,
+        tr.y,
+        tr.w,
+        tr.h,
         font,
         11.5 * scale,
         true,
@@ -2689,20 +2993,23 @@ pub(super) fn render_tab_files(
         TextAlign::Left,
     );
 
-    let qr_btn_w = 112.0 * scale;
-    let qr_btn_x = if count > 0 && !view.show_qr {
-        x + w - qr_btn_w - 54.0 * scale
-    } else {
-        x + w - qr_btn_w
-    };
+    let qbr = layout.rect(qr_btn_node);
     draw_icon_text_pill(
         canvas,
-        qr_btn_x,
-        y,
-        qr_btn_w,
-        hdr_h,
-        if view.show_qr { IconId::Folder } else { IconId::Phone },
-        if view.show_qr { "Back to Files" } else { "Send to Phone" },
+        qbr.x,
+        qbr.y,
+        qbr.w,
+        qbr.h,
+        if view.show_qr {
+            IconId::Folder
+        } else {
+            IconId::Phone
+        },
+        if view.show_qr {
+            "Back to Files"
+        } else {
+            "Send to Phone"
+        },
         view.show_qr,
         scale,
         palette,
@@ -2712,13 +3019,14 @@ pub(super) fn render_tab_files(
         HitAction::ToggleSendToPhoneQr,
     );
 
-    if count > 0 && !view.show_qr {
+    if let Some(cn) = clear_node {
+        let cr = layout.rect(cn);
         draw_small_pill(
             canvas,
-            x + w - 48.0 * scale,
-            y,
-            48.0 * scale,
-            hdr_h,
+            cr.x,
+            cr.y,
+            cr.w,
+            cr.h,
             "Clear",
             false,
             scale,
@@ -2730,16 +3038,31 @@ pub(super) fn render_tab_files(
         );
     }
 
-    let body_y = y + hdr_h + 7.0 * scale;
-    let body_h = (h - hdr_h - 7.0 * scale).max(30.0);
+    let br = layout.rect(body_node);
+    let body_y = br.y;
+    let body_h = br.h.max(30.0);
 
     if view.show_qr {
         // Send to Phone QR View
         let qr_box = (body_h - 4.0 * scale).min(138.0 * scale);
-        canvas.fill_rounded_rect(x, body_y, qr_box, qr_box, 10.0 * scale, 10.0 * scale, Rgba::WHITE);
+        canvas.fill_rounded_rect(
+            x,
+            body_y,
+            qr_box,
+            qr_box,
+            10.0 * scale,
+            10.0 * scale,
+            Rgba::WHITE,
+        );
 
         if let Some(matrix) = view.qr_matrix {
-            draw_qr_matrix(canvas, x + 7.0 * scale, body_y + 7.0 * scale, qr_box - 14.0 * scale, matrix);
+            draw_qr_matrix(
+                canvas,
+                x + 7.0 * scale,
+                body_y + 7.0 * scale,
+                qr_box - 14.0 * scale,
+                matrix,
+            );
         } else {
             canvas.draw_text(
                 "Starting\nLAN Server...",
@@ -2796,7 +3119,11 @@ pub(super) fn render_tab_files(
             url_h,
             8.0 * scale,
             8.0 * scale,
-            if url_hov { palette.card_hover } else { palette.card },
+            if url_hov {
+                palette.card_hover
+            } else {
+                palette.card
+            },
         );
         canvas.stroke_rounded_rect(
             info_x,
@@ -2820,7 +3147,14 @@ pub(super) fn render_tab_files(
             palette.accent,
             TextAlign::Center,
         );
-        push_hit(hits, info_x, url_y, info_w, url_h, HitAction::CopySendToPhoneUrl);
+        push_hit(
+            hits,
+            info_x,
+            url_y,
+            info_w,
+            url_h,
+            HitAction::CopySendToPhoneUrl,
+        );
 
         canvas.draw_text(
             &format!("{count} file(s) ready · Click URL to copy"),
@@ -2879,10 +3213,17 @@ pub(super) fn render_tab_files(
     let row_gap = 4.0 * scale;
     let row_h = ((list_h - row_gap * 3.0) / 4.0).clamp(24.0 * scale, 32.0 * scale);
     let start = view.files_offset.min(count.saturating_sub(4));
+    let btn_w = 21.0 * scale;
+    let zip_w = 28.0 * scale;
+    let btn_gap = 2.5 * scale;
+    let actions_total_w = btn_w * 4.0 + zip_w + btn_gap * 4.0 + 4.0 * scale;
+    let open_w = (w - actions_total_w - 4.0 * scale).max(80.0 * scale);
+    let size_w = 46.0 * scale;
+
     for (slot, file) in state.shelf_files.iter().skip(start).take(4).enumerate() {
         let abs_idx = start + slot;
         let ry = body_y + slot as f32 * (row_h + row_gap);
-        let row_hov = is_hovered(hover_pos, x, ry, w - 50.0 * scale, row_h);
+        let row_hov = is_hovered(hover_pos, x, ry, open_w, row_h);
         canvas.fill_rounded_rect(
             x,
             ry,
@@ -2905,21 +3246,26 @@ pub(super) fn render_tab_files(
 
         icons::draw_icon(
             canvas,
-            if file.is_dir { IconId::Folder } else { IconId::Clipboard },
-            x + 15.0 * scale,
+            if file.is_dir {
+                IconId::Folder
+            } else {
+                IconId::Clipboard
+            },
+            x + 14.0 * scale,
             ry + row_h * 0.5,
-            12.0 * scale,
+            11.5 * scale,
             palette.text_secondary,
             1.5 * scale,
         );
+        let name_w = (open_w - 28.0 * scale - size_w - 4.0 * scale).max(40.0 * scale);
         canvas.draw_text(
             &file.name,
-            x + 28.0 * scale,
+            x + 26.0 * scale,
             ry,
-            (w - 134.0 * scale).max(40.0),
+            name_w,
             row_h,
             font,
-            11.0 * scale,
+            10.6 * scale,
             true,
             palette.text_primary,
             TextAlign::Left,
@@ -2931,45 +3277,198 @@ pub(super) fn render_tab_files(
         };
         canvas.draw_text(
             &sz,
-            x + w - 102.0 * scale,
+            x + open_w - size_w - 4.0 * scale,
             ry,
-            48.0 * scale,
+            size_w,
             row_h,
             font,
-            9.8 * scale,
+            9.2 * scale,
             false,
             palette.text_muted,
             TextAlign::Right,
         );
-        push_hit(hits, x, ry, w - 50.0 * scale, row_h, HitAction::OpenShelfFile(abs_idx));
+        push_hit(
+            hits,
+            x,
+            ry,
+            open_w,
+            row_h,
+            HitAction::OpenShelfFile(abs_idx),
+        );
 
-        // Reveal in Explorer button
-        let exp_x = x + w - 48.0 * scale;
+        // Compact one-click row action strip: Send to phone · Copy path · Zip · Reveal · Remove
+        let act_h = (row_h - 6.0 * scale).max(16.0 * scale);
+        let act_y = ry + (row_h - act_h) * 0.5;
+        let act_r = 5.5 * scale;
+        let mut ax = x + w - actions_total_w;
+
+        // 1. Send to phone (QR)
+        let ph_hov = is_hovered(hover_pos, ax, act_y, btn_w, act_h);
+        if ph_hov {
+            canvas.fill_rounded_rect(
+                ax,
+                act_y,
+                btn_w,
+                act_h,
+                act_r,
+                act_r,
+                palette.accent.with_alpha(0.22),
+            );
+        }
+        icons::draw_icon(
+            canvas,
+            IconId::Phone,
+            ax + btn_w * 0.5,
+            ry + row_h * 0.5,
+            10.5 * scale,
+            if ph_hov {
+                palette.accent
+            } else {
+                palette.text_secondary
+            },
+            1.4 * scale,
+        );
+        push_hit(
+            hits,
+            ax,
+            ry,
+            btn_w,
+            row_h,
+            HitAction::SendShelfFileToPhone(abs_idx),
+        );
+        ax += btn_w + btn_gap;
+
+        // 2. Copy path
+        let cp_hov = is_hovered(hover_pos, ax, act_y, btn_w, act_h);
+        if cp_hov {
+            canvas.fill_rounded_rect(ax, act_y, btn_w, act_h, act_r, act_r, palette.ink(0.14));
+        }
+        icons::draw_icon(
+            canvas,
+            IconId::Copy,
+            ax + btn_w * 0.5,
+            ry + row_h * 0.5,
+            10.5 * scale,
+            if cp_hov {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+            1.4 * scale,
+        );
+        push_hit(
+            hits,
+            ax,
+            ry,
+            btn_w,
+            row_h,
+            HitAction::CopyShelfFilePath(abs_idx),
+        );
+        ax += btn_w + btn_gap;
+
+        // 3. Zip archive
+        let zip_hov = is_hovered(hover_pos, ax, act_y, zip_w, act_h);
+        canvas.fill_rounded_rect(
+            ax,
+            act_y,
+            zip_w,
+            act_h,
+            act_r,
+            act_r,
+            if zip_hov {
+                palette.accent.with_alpha(0.26)
+            } else {
+                palette.ink(0.075)
+            },
+        );
+        canvas.draw_text(
+            "Zip",
+            ax,
+            act_y,
+            zip_w,
+            act_h,
+            font,
+            8.6 * scale,
+            true,
+            if zip_hov {
+                palette.accent
+            } else {
+                palette.text_secondary
+            },
+            TextAlign::Center,
+        );
+        push_hit(hits, ax, ry, zip_w, row_h, HitAction::ZipShelfFile(abs_idx));
+        ax += zip_w + btn_gap;
+
+        // 4. Reveal in Explorer
+        let exp_hov = is_hovered(hover_pos, ax, act_y, btn_w, act_h);
+        if exp_hov {
+            canvas.fill_rounded_rect(ax, act_y, btn_w, act_h, act_r, act_r, palette.ink(0.14));
+        }
         icons::draw_icon(
             canvas,
             IconId::Folder,
-            exp_x + 11.0 * scale,
+            ax + btn_w * 0.5,
             ry + row_h * 0.5,
-            11.5 * scale,
-            palette.text_secondary,
-            1.5 * scale,
+            10.5 * scale,
+            if exp_hov {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+            1.4 * scale,
         );
-        push_hit(hits, exp_x, ry, 22.0 * scale, row_h, HitAction::RevealShelfFile(abs_idx));
+        push_hit(
+            hits,
+            ax,
+            ry,
+            btn_w,
+            row_h,
+            HitAction::RevealShelfFile(abs_idx),
+        );
+        ax += btn_w + btn_gap;
 
-        // Remove button
-        let rm_x = x + w - 24.0 * scale;
+        // 5. Remove
+        let rm_hov = is_hovered(hover_pos, ax, act_y, btn_w, act_h);
+        if rm_hov {
+            canvas.fill_rounded_rect(
+                ax,
+                act_y,
+                btn_w,
+                act_h,
+                act_r,
+                act_r,
+                palette.danger.with_alpha(0.24),
+            );
+        }
         icons::draw_icon(
             canvas,
             IconId::Close,
-            rm_x + 11.0 * scale,
+            ax + btn_w * 0.5,
             ry + row_h * 0.5,
-            10.5 * scale,
-            palette.danger.with_alpha(0.85),
-            1.5 * scale,
+            9.8 * scale,
+            palette.danger.with_alpha(if rm_hov { 1.0 } else { 0.85 }),
+            1.4 * scale,
         );
-        push_hit(hits, rm_x, ry, 22.0 * scale, row_h, HitAction::RemoveShelfFile(abs_idx));
+        push_hit(
+            hits,
+            ax,
+            ry,
+            btn_w,
+            row_h,
+            HitAction::RemoveShelfFile(abs_idx),
+        );
     }
-    draw_list_scrollbar(canvas, x + w + 0.5 * scale, body_y, list_h, start, 4, count, scale);
+    draw_list_scrollbar(
+        canvas,
+        x + w + 0.5 * scale,
+        body_y,
+        list_h,
+        start,
+        4,
+        count,
+        scale,
+    );
 
     // Bottom drop-zone hint
     let hy = body_y + list_h + 5.0 * scale;
@@ -3069,6 +3568,81 @@ fn draw_cards_view_icon(canvas: &Canvas<'_>, cx: f32, cy: f32, sz: f32, color: R
     }
 }
 
+fn clipboard_item_matches_query(item: &ClipboardItem, query: &str) -> bool {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    item.text.to_ascii_lowercase().contains(&needle)
+        || item.preview.to_ascii_lowercase().contains(&needle)
+}
+
+fn smart_kind_badge_colors(
+    kind: &crate::services::clipboard_smart::SmartKind,
+    is_light: bool,
+) -> (Rgba, Rgba) {
+    use crate::services::clipboard_smart::SmartKind;
+    let base = match kind {
+        SmartKind::Url => {
+            if is_light {
+                Rgba::from_hex(0x0284C7)
+            } else {
+                Rgba::from_hex(0x38BDF8)
+            }
+        }
+        SmartKind::Email => {
+            if is_light {
+                Rgba::from_hex(0x0891B2)
+            } else {
+                Rgba::from_hex(0x22D3EE)
+            }
+        }
+        SmartKind::ColorHex => {
+            if is_light {
+                Rgba::from_hex(0xDB2777)
+            } else {
+                Rgba::from_hex(0xF472B6)
+            }
+        }
+        SmartKind::Json => {
+            if is_light {
+                Rgba::from_hex(0x059669)
+            } else {
+                Rgba::from_hex(0x34D399)
+            }
+        }
+        SmartKind::Base64 => {
+            if is_light {
+                Rgba::from_hex(0x7C3AED)
+            } else {
+                Rgba::from_hex(0xA78BFA)
+            }
+        }
+        SmartKind::UrlEncoded => {
+            if is_light {
+                Rgba::from_hex(0x4F46E5)
+            } else {
+                Rgba::from_hex(0x818CF8)
+            }
+        }
+        SmartKind::UnixTimestamp => {
+            if is_light {
+                Rgba::from_hex(0xD97706)
+            } else {
+                Rgba::from_hex(0xFBBF24)
+            }
+        }
+        SmartKind::FilePath => {
+            if is_light {
+                Rgba::from_hex(0xEA580C)
+            } else {
+                Rgba::from_hex(0xFB923C)
+            }
+        }
+    };
+    (base.with_alpha(if is_light { 0.16 } else { 0.22 }), base)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_clipboard(
     canvas: &Canvas<'_>,
@@ -3084,32 +3658,66 @@ pub(super) fn render_tab_clipboard(
     scroll_y: f32,
     max_scroll_out: &Cell<f32>,
     filter: ClipboardFilter,
+    search_focused: bool,
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
     let hdr_h = 22.0 * scale;
+    let query = state.clipboard_search.as_str();
     let filtered: Vec<usize> = state
         .clipboard
         .iter()
         .enumerate()
-        .filter(|(_, item)| filter.matches(item))
+        .filter(|(_, item)| filter.matches(item) && clipboard_item_matches_query(item, query))
         .map(|(idx, _)| idx)
         .collect();
     let total_filtered = filtered.len();
 
-    // Filter pills on left: All / Text / Images / Files
-    let mut fx = x;
-    let gap = 4.5 * scale;
-    for &f in ClipboardFilter::ALL {
+    // Filter pills on left + inline Search bar + right controls laid out via `taffy` Flexbox
+    let gap = 4.0 * scale;
+    let mut c_css = crate::ui::layout::CssTree::new();
+    let filter_nodes: Vec<crate::ui::layout::NodeId> = ClipboardFilter::ALL
+        .iter()
+        .map(|&f| {
+            let pw = match f {
+                ClipboardFilter::All => 30.0 * scale,
+                ClipboardFilter::Text => 38.0 * scale,
+                ClipboardFilter::Images => 48.0 * scale,
+                ClipboardFilter::Files => 38.0 * scale,
+            };
+            c_css.leaf(crate::ui::layout::fixed_width(pw))
+        })
+        .collect();
+    let left_row = c_css.row(gap, crate::ui::layout::Style::default(), &filter_nodes);
+    let search_node = c_css.leaf(crate::ui::layout::flex_item(1.0));
+    let clear_node = if total_filtered > 0 {
+        Some(c_css.leaf(crate::ui::layout::fixed_width(42.0 * scale)))
+    } else {
+        None
+    };
+    let toggle_node = c_css.leaf(crate::ui::layout::fixed_width(24.0 * scale));
+    let mut right_children = Vec::new();
+    if let Some(cn) = clear_node {
+        right_children.push(cn);
+    }
+    right_children.push(toggle_node);
+    let right_row = c_css.row(
+        5.0 * scale,
+        crate::ui::layout::Style::default(),
+        &right_children,
+    );
+    let c_hdr = c_css.row(
+        6.0 * scale,
+        crate::ui::layout::fill_parent(),
+        &[left_row, search_node, right_row],
+    );
+    let c_layout = c_css.compute(c_hdr, x, y, w, hdr_h);
+
+    for (idx, &f) in ClipboardFilter::ALL.iter().enumerate() {
         let label = f.label();
-        let pill_w = match f {
-            ClipboardFilter::All => 34.0 * scale,
-            ClipboardFilter::Text => 42.0 * scale,
-            ClipboardFilter::Images => 54.0 * scale,
-            ClipboardFilter::Files => 42.0 * scale,
-        };
+        let fr = c_layout.rect(filter_nodes[idx]);
         let active = filter == f;
-        let hov = is_hovered(hover_pos, fx, y, pill_w, hdr_h);
+        let hov = is_hovered(hover_pos, fr.x, fr.y, fr.w, fr.h);
         let bg = if active {
             palette.accent.lerp(Rgba::WHITE, 0.12)
         } else if hov {
@@ -3117,48 +3725,173 @@ pub(super) fn render_tab_clipboard(
         } else {
             palette.ink(0.065)
         };
-        canvas.fill_rounded_rect(fx, y, pill_w, hdr_h, hdr_h * 0.5, hdr_h * 0.5, bg);
+        canvas.fill_rounded_rect(fr.x, fr.y, fr.w, fr.h, fr.h * 0.5, fr.h * 0.5, bg);
         canvas.draw_text(
             label,
-            fx,
-            y,
-            pill_w,
-            hdr_h,
+            fr.x,
+            fr.y,
+            fr.w,
+            fr.h,
             font,
-            10.0 * scale,
+            9.6 * scale,
             active,
-            if active { Rgba::WHITE } else { palette.text_secondary },
+            if active {
+                Rgba::WHITE
+            } else {
+                palette.text_secondary
+            },
             TextAlign::Center,
         );
-        push_hit(hits, fx, y, pill_w, hdr_h, HitAction::SetClipboardFilter(f));
-        fx += pill_w + gap;
+        push_hit(
+            hits,
+            fr.x,
+            fr.y,
+            fr.w,
+            fr.h,
+            HitAction::SetClipboardFilter(f),
+        );
     }
 
-    // Right controls: optional Compact pagination chevrons, Clear, and Cards/Compact toggle
-    let toggle_w = 26.0 * scale;
-    let toggle_x = x + w - toggle_w;
-    let toggle_hov = is_hovered(hover_pos, toggle_x, y, toggle_w, hdr_h);
+    // Inline Clipboard Pro Search bar
+    {
+        let sr = c_layout.rect(search_node);
+        let s_hov = is_hovered(hover_pos, sr.x, sr.y, sr.w, sr.h);
+        let s_r = sr.h * 0.5;
+        let s_bg = if search_focused {
+            palette.ink(0.11)
+        } else if s_hov {
+            palette.ink(0.09)
+        } else {
+            palette.ink(0.055)
+        };
+        let s_border = if search_focused {
+            palette.accent.with_alpha(0.75)
+        } else if s_hov {
+            palette.ink(0.22)
+        } else {
+            palette.ink(0.12)
+        };
+        canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, s_r, s_r, s_bg);
+        canvas.stroke_rounded_rect(
+            sr.x,
+            sr.y,
+            sr.w,
+            sr.h,
+            s_r,
+            s_r,
+            if search_focused {
+                1.15 * scale
+            } else {
+                (0.75 * scale).max(0.5)
+            },
+            s_border,
+        );
+        icons::draw_icon(
+            canvas,
+            IconId::Search,
+            sr.x + 10.0 * scale,
+            sr.cy(),
+            9.5 * scale,
+            if search_focused {
+                palette.accent
+            } else {
+                palette.text_muted
+            },
+            1.35 * scale,
+        );
+
+        let has_q = !query.is_empty();
+        let clear_w = if has_q { 18.0 * scale } else { 0.0 };
+        let txt_x = sr.x + 19.0 * scale;
+        let txt_w = (sr.w - 23.0 * scale - clear_w).max(16.0 * scale);
+        let (disp, disp_col) = if has_q {
+            if search_focused {
+                (format!("{query}|"), palette.text_primary)
+            } else {
+                (query.to_string(), palette.text_primary)
+            }
+        } else if search_focused {
+            ("|".to_string(), palette.accent)
+        } else {
+            ("Search...".to_string(), palette.text_muted)
+        };
+        canvas.draw_text(
+            &disp,
+            txt_x,
+            sr.y,
+            txt_w,
+            sr.h,
+            font,
+            9.5 * scale,
+            false,
+            disp_col,
+            TextAlign::Left,
+        );
+        push_hit(
+            hits,
+            sr.x,
+            sr.y,
+            (sr.w - clear_w).max(16.0 * scale),
+            sr.h,
+            HitAction::FocusClipboardSearch,
+        );
+
+        if has_q {
+            let cx = sr.x + sr.w - clear_w - 1.0 * scale;
+            let c_hov = is_hovered(hover_pos, cx, sr.y, clear_w, sr.h);
+            if c_hov {
+                canvas.fill_circle(cx + clear_w * 0.5, sr.cy(), 6.5 * scale, palette.ink(0.16));
+            }
+            icons::draw_icon(
+                canvas,
+                IconId::Close,
+                cx + clear_w * 0.5,
+                sr.cy(),
+                7.8 * scale,
+                if c_hov {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                },
+                1.35 * scale,
+            );
+            push_hit(
+                hits,
+                cx,
+                sr.y,
+                clear_w + 1.0 * scale,
+                sr.h,
+                HitAction::ClearClipboardSearch,
+            );
+        }
+    }
+
+    // Right controls: optional Clear and Cards/Compact toggle
+    let tr = c_layout.rect(toggle_node);
+    let toggle_x = tr.x;
+    let toggle_w = tr.w;
+    let toggle_hov = is_hovered(hover_pos, toggle_x, tr.y, toggle_w, tr.h);
     canvas.fill_rounded_rect(
         toggle_x,
-        y,
+        tr.y,
         toggle_w,
-        hdr_h,
+        tr.h,
         7.0 * scale,
         7.0 * scale,
         palette.ink(if toggle_hov { 0.15 } else { 0.08 }),
     );
     canvas.stroke_rounded_rect(
         toggle_x,
-        y,
+        tr.y,
         toggle_w,
-        hdr_h,
+        tr.h,
         7.0 * scale,
         7.0 * scale,
         (0.75 * scale).max(0.5),
         palette.ink(0.14),
     );
-    let tcx = toggle_x + toggle_w * 0.5;
-    let tcy = y + hdr_h * 0.5;
+    let tcx = tr.cx();
+    let tcy = tr.cy();
     match cfg.clipboard_view_mode {
         ClipboardViewMode::Cards => {
             icons::draw_icon(
@@ -3175,18 +3908,24 @@ pub(super) fn render_tab_clipboard(
             draw_cards_view_icon(canvas, tcx, tcy, 12.0 * scale, palette.text_primary);
         }
     }
-    push_hit(hits, toggle_x, y, toggle_w, hdr_h, HitAction::ToggleClipboardViewMode);
+    push_hit(
+        hits,
+        toggle_x,
+        tr.y,
+        toggle_w,
+        tr.h,
+        HitAction::ToggleClipboardViewMode,
+    );
 
     let mut right_cursor = toggle_x - 6.0 * scale;
-    if total_filtered > 0 {
-        let clear_w = 46.0 * scale;
-        let clear_x = right_cursor - clear_w;
+    if let Some(cn) = clear_node {
+        let cr = c_layout.rect(cn);
         draw_small_pill(
             canvas,
-            clear_x,
-            y,
-            clear_w,
-            hdr_h,
+            cr.x,
+            cr.y,
+            cr.w,
+            cr.h,
             "Clear",
             false,
             scale,
@@ -3196,7 +3935,7 @@ pub(super) fn render_tab_clipboard(
             hits,
             HitAction::ClearClipboard,
         );
-        right_cursor = clear_x - 6.0 * scale;
+        right_cursor = cr.x - 6.0 * scale;
     }
 
     let _ = right_cursor;
@@ -3205,14 +3944,20 @@ pub(super) fn render_tab_clipboard(
     let body_h = (h - hdr_h - 7.0 * scale).max(24.0);
 
     if filtered.is_empty() {
-        let empty_msg = match filter {
-            ClipboardFilter::All => "Copy text, images, files, or #HEX colors to build history",
-            ClipboardFilter::Text => "No copied text items yet",
-            ClipboardFilter::Images => "No copied images yet",
-            ClipboardFilter::Files => "No copied files yet",
+        let empty_msg = if !query.trim().is_empty() {
+            format!("No clipboard items match \"{}\"", query.trim())
+        } else {
+            match filter {
+                ClipboardFilter::All => {
+                    "Copy text, images, files, or #HEX colors to build history".to_string()
+                }
+                ClipboardFilter::Text => "No copied text items yet".to_string(),
+                ClipboardFilter::Images => "No copied images yet".to_string(),
+                ClipboardFilter::Files => "No copied files yet".to_string(),
+            }
         };
         canvas.draw_text(
-            empty_msg,
+            &empty_msg,
             x,
             body_y,
             w,
@@ -3382,11 +4127,7 @@ fn render_clipboard_cards(
                     .unwrap_or(palette.accent);
                 (sw.with_alpha(0.22), palette.text_primary, "Color")
             }
-            ClipKind::Text => (
-                palette.ink(0.075),
-                palette.text_secondary,
-                "Text",
-            ),
+            ClipKind::Text => (palette.ink(0.075), palette.text_secondary, "Text"),
         };
 
         canvas.push_clip(cx, y, card_w, hdr_h);
@@ -3463,19 +4204,45 @@ fn render_clipboard_cards(
             }
         }
 
-        let age_w = 28.0 * scale;
-        canvas.draw_text(
-            hdr_label,
-            lx,
-            y,
-            (cx + card_w - age_w - 6.0 * scale - lx).max(20.0),
-            hdr_h,
-            font,
-            10.0 * scale,
-            true,
-            hdr_fg,
-            TextAlign::Left,
-        );
+        let age_w = 26.0 * scale;
+        let smart_badge = if item.image_png.is_none() {
+            crate::services::clipboard_smart::badge_for(&item.text)
+        } else {
+            None
+        };
+        if let Some((badge_txt, ref skind)) = smart_badge {
+            let (b_bg, b_fg) = smart_kind_badge_colors(skind, palette.is_light);
+            let b_h = 13.5 * scale;
+            let b_w =
+                ((badge_txt.len() as f32 * 5.8 + 10.0) * scale).clamp(26.0 * scale, 42.0 * scale);
+            let b_y = y + (hdr_h - b_h) * 0.5;
+            canvas.fill_rounded_rect(lx, b_y, b_w, b_h, 4.0 * scale, 4.0 * scale, b_bg);
+            canvas.draw_text(
+                badge_txt,
+                lx,
+                b_y,
+                b_w,
+                b_h,
+                font,
+                7.8 * scale,
+                true,
+                b_fg,
+                TextAlign::Center,
+            );
+        } else {
+            canvas.draw_text(
+                hdr_label,
+                lx,
+                y,
+                (cx + card_w - age_w - 6.0 * scale - lx).max(20.0),
+                hdr_h,
+                font,
+                10.0 * scale,
+                true,
+                hdr_fg,
+                TextAlign::Left,
+            );
+        }
         canvas.draw_text(
             &age_str,
             cx + card_w - age_w - 8.0 * scale,
@@ -3572,7 +4339,15 @@ fn render_clipboard_cards(
                     .and_then(parse_hex_rgba)
                     .unwrap_or(palette.accent);
                 let bar_h = 26.0 * scale;
-                canvas.fill_rounded_rect(inner_x, inner_y, inner_w, bar_h, 6.0 * scale, 6.0 * scale, sw);
+                canvas.fill_rounded_rect(
+                    inner_x,
+                    inner_y,
+                    inner_w,
+                    bar_h,
+                    6.0 * scale,
+                    6.0 * scale,
+                    sw,
+                );
                 canvas.stroke_rounded_rect(
                     inner_x,
                     inner_y,
@@ -3643,7 +4418,11 @@ fn render_clipboard_cards(
         let pin_x = cx + card_w - pin_w - 2.0 * scale;
         icons::draw_icon(
             canvas,
-            if item.pinned { IconId::StarFilled } else { IconId::Star },
+            if item.pinned {
+                IconId::StarFilled
+            } else {
+                IconId::Star
+            },
             pin_x + pin_w * 0.5,
             footer_y + footer_h * 0.5,
             10.5 * scale,
@@ -3793,7 +4572,8 @@ fn render_clipboard_compact(
                     .as_deref()
                     .and_then(parse_hex_rgba)
                     .unwrap_or(palette.accent);
-                canvas.fill_rounded_rect(thumb_x, thumb_y, thumb_sz, thumb_sz, thumb_r, thumb_r, sw);
+                canvas
+                    .fill_rounded_rect(thumb_x, thumb_y, thumb_sz, thumb_sz, thumb_r, thumb_r, sw);
                 canvas.stroke_rounded_rect(
                     thumb_x,
                     thumb_y,
@@ -3865,6 +4645,17 @@ fn render_clipboard_compact(
         };
 
         let pin_w = 22.0 * scale;
+        let smart_badge = if item.image_png.is_none() {
+            crate::services::clipboard_smart::badge_for(&item.text)
+        } else {
+            None
+        };
+        let badge_w = smart_badge
+            .as_ref()
+            .map(|(txt, _)| {
+                ((txt.len() as f32 * 5.2 + 8.0) * scale).clamp(22.0 * scale, 36.0 * scale)
+            })
+            .unwrap_or(0.0);
         let text_x = thumb_x + thumb_sz + 8.0 * scale;
         let text_w = (tx + tile_w - pin_w - 4.0 * scale - text_x).max(30.0);
         let top_h = tile_h * 0.52;
@@ -3887,11 +4678,32 @@ fn render_clipboard_compact(
         } else {
             format!("{type_tag} · {age_str}")
         };
+        let sub_x = if let Some((badge_txt, ref skind)) = smart_badge {
+            let (b_bg, b_fg) = smart_kind_badge_colors(skind, palette.is_light);
+            let b_h = (sub_h - 3.0 * scale).clamp(11.0 * scale, 13.5 * scale);
+            let b_y = ty + top_h + (sub_h - b_h) * 0.5 - 1.0 * scale;
+            canvas.fill_rounded_rect(text_x, b_y, badge_w, b_h, 3.5 * scale, 3.5 * scale, b_bg);
+            canvas.draw_text(
+                badge_txt,
+                text_x,
+                b_y,
+                badge_w,
+                b_h,
+                font,
+                7.4 * scale,
+                true,
+                b_fg,
+                TextAlign::Center,
+            );
+            text_x + badge_w + 4.5 * scale
+        } else {
+            text_x
+        };
         canvas.draw_text(
             &sub_label,
-            text_x,
+            sub_x,
             ty + top_h - 1.0 * scale,
-            text_w,
+            (text_x + text_w - sub_x).max(16.0),
             sub_h,
             font,
             8.9 * scale,
@@ -3907,7 +4719,11 @@ fn render_clipboard_compact(
         let pin_x = tx + tile_w - pin_w - 3.0 * scale;
         icons::draw_icon(
             canvas,
-            if item.pinned { IconId::StarFilled } else { IconId::Star },
+            if item.pinned {
+                IconId::StarFilled
+            } else {
+                IconId::Star
+            },
             pin_x + pin_w * 0.5,
             ty + tile_h * 0.5,
             10.5 * scale,
@@ -3973,22 +4789,108 @@ pub(super) fn render_tab_timer(
     hover_pos: Option<(f32, f32)>,
     hits: &mut Option<&mut Vec<HitRegion>>,
 ) {
+    use crate::ui::layout::{
+        fill_parent, fixed_height, fixed_width, flex_item, length, percent, CssTree, NodeId, Rect,
+        Size, Style,
+    };
+
+    let seg_h = 22.0 * scale;
+    let btn_h = 28.0 * scale;
+    let prog_h = 5.0 * scale;
+    let meta_h = 20.0 * scale;
+    let pw = 44.0 * scale;
+    let p_gap = 5.0 * scale;
+
+    let mut css = CssTree::new();
+    let mode_nodes: [NodeId; 3] = [
+        css.leaf(flex_item(1.0)),
+        css.leaf(flex_item(1.0)),
+        css.leaf(flex_item(1.0)),
+    ];
+    let mode_row = css.row(6.0 * scale, fixed_height(seg_h), &mode_nodes);
+
+    let clock_node = css.leaf(fixed_height(38.0 * scale));
+    let sub_node = css.leaf(fixed_height(15.0 * scale));
+    let prog_node = css.leaf(Style {
+        size: Size {
+            width: percent(1.0_f32),
+            height: length(prog_h),
+        },
+        margin: Rect {
+            left: length(20.0 * scale),
+            right: length(20.0 * scale),
+            top: length(4.0 * scale),
+            bottom: length(0.0_f32),
+        },
+        flex_shrink: 0.0,
+        ..Default::default()
+    });
+    let eye_node = css.leaf(fixed_width(114.0 * scale));
+    let meta_spacer = css.leaf(flex_item(1.0));
+    let stats_node = css.leaf(fixed_width(118.0 * scale));
+    let meta_row = css.row(
+        6.0 * scale,
+        Style {
+            size: Size {
+                width: percent(1.0_f32),
+                height: length(meta_h),
+            },
+            margin: Rect {
+                left: length(16.0 * scale),
+                right: length(16.0 * scale),
+                top: length(6.0 * scale),
+                bottom: length(0.0_f32),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        &[eye_node, meta_spacer, stats_node],
+    );
+    let center_col = css.col(
+        0.0,
+        Style {
+            flex_grow: 1.0,
+            padding: Rect {
+                top: length(4.0 * scale),
+                left: length(0.0_f32),
+                right: length(0.0_f32),
+                bottom: length(0.0_f32),
+            },
+            ..Default::default()
+        },
+        &[clock_node, sub_node, prog_node, meta_row],
+    );
+
+    let start_node = css.leaf(fixed_width(86.0 * scale));
+    let reset_node = css.leaf(fixed_width(60.0 * scale));
+    let left_btns = css.row(6.0 * scale, Style::default(), &[start_node, reset_node]);
+    let spacer = css.leaf(flex_item(1.0));
+    let preset_nodes: [NodeId; 4] = [
+        css.leaf(fixed_width(pw)),
+        css.leaf(fixed_width(pw)),
+        css.leaf(fixed_width(pw)),
+        css.leaf(fixed_width(pw)),
+    ];
+    let preset_row = css.row(p_gap, Style::default(), &preset_nodes);
+    let bottom_row = css.row(0.0, fixed_height(btn_h), &[left_btns, spacer, preset_row]);
+
+    let root = css.col(0.0, fill_parent(), &[mode_row, center_col, bottom_row]);
+    let layout = css.compute(root, x, y, w, h);
+
     // Top mode selector
-    let seg_h = 24.0 * scale;
     let modes = [
         (TimerMode::Pomodoro, "Pomodoro"),
         (TimerMode::Countdown, "Countdown"),
         (TimerMode::Stopwatch, "Stopwatch"),
     ];
-    let seg_w = (w - 12.0 * scale) / 3.0;
     for (i, (mode, label)) in modes.into_iter().enumerate() {
-        let sx = x + i as f32 * (seg_w + 6.0 * scale);
+        let mr = layout.rect(mode_nodes[i]);
         draw_small_pill(
             canvas,
-            sx,
-            y,
-            seg_w,
-            seg_h,
+            mr.x,
+            mr.y,
+            mr.w,
+            mr.h,
             label,
             state.timer.mode == mode,
             scale,
@@ -4000,15 +4902,15 @@ pub(super) fn render_tab_timer(
         );
     }
 
-    // Center large clock readout + progress bar
-    let clock_y = y + seg_h + 10.0 * scale;
+    // Center large clock readout + subtitle + progress bar
+    let cr = layout.rect(clock_node);
     let clock_str = state.timer.formatted_time();
     canvas.draw_text(
         &clock_str,
-        x,
-        clock_y,
-        w,
-        42.0 * scale,
+        cr.x,
+        cr.y,
+        cr.w,
+        cr.h,
         font,
         32.0 * scale,
         true,
@@ -4016,61 +4918,71 @@ pub(super) fn render_tab_timer(
         TextAlign::Center,
     );
 
-    let sub_str = match state.timer.mode {
-        TimerMode::Pomodoro => format!(
-            "{} · {} session(s) completed",
-            state.timer.pomodoro_phase.label(),
-            state.timer.pomodoro_completed
-        ),
-        TimerMode::Countdown => {
-            if state.timer.running {
-                "Counting down...".to_string()
-            } else {
-                "Ready".to_string()
+    let sub_str = if state.eye_care_break_remaining_sec > 0 {
+        format!(
+            "Eye break · {}s — look 20 ft away",
+            state.eye_care_break_remaining_sec
+        )
+    } else {
+        match state.timer.mode {
+            TimerMode::Pomodoro => format!(
+                "{} · {} session(s) completed",
+                state.timer.pomodoro_phase.label(),
+                state.timer.pomodoro_completed
+            ),
+            TimerMode::Countdown => {
+                if state.timer.running {
+                    "Counting down...".to_string()
+                } else {
+                    "Ready".to_string()
+                }
             }
-        }
-        TimerMode::Stopwatch => {
-            if state.timer.running {
-                "Running".to_string()
-            } else {
-                "Paused".to_string()
+            TimerMode::Stopwatch => {
+                if state.timer.running {
+                    "Running".to_string()
+                } else {
+                    "Paused".to_string()
+                }
             }
         }
     };
+    let sr = layout.rect(sub_node);
     canvas.draw_text(
         &sub_str,
-        x,
-        clock_y + 42.0 * scale,
-        w,
-        16.0 * scale,
+        sr.x,
+        sr.y,
+        sr.w,
+        sr.h,
         font,
-        10.2 * scale,
-        false,
-        palette.text_secondary,
+        10.0 * scale,
+        state.eye_care_break_remaining_sec > 0,
+        if state.eye_care_break_remaining_sec > 0 {
+            Rgba::from_hex(0x2DD4BF)
+        } else {
+            palette.text_secondary
+        },
         TextAlign::Center,
     );
 
-    // Progress bar
-    let prog_y = clock_y + 64.0 * scale;
-    let prog_h = 6.0 * scale;
+    let pr = layout.rect(prog_node);
     let ratio = state.timer.progress_ratio();
     canvas.fill_rounded_rect(
-        x + 24.0 * scale,
-        prog_y,
-        w - 48.0 * scale,
-        prog_h,
-        3.0 * scale,
-        3.0 * scale,
+        pr.x,
+        pr.y,
+        pr.w,
+        pr.h,
+        2.5 * scale,
+        2.5 * scale,
         palette.card_hover,
     );
     if ratio > 0.005 {
         canvas.fill_rounded_rect(
-            x + 24.0 * scale,
-            prog_y,
-            ((w - 48.0 * scale) * ratio).max(prog_h),
-            prog_h,
-            3.0 * scale,
-            3.0 * scale,
+            pr.x,
+            pr.y,
+            (pr.w * ratio).max(pr.h),
+            pr.h,
+            2.5 * scale,
+            2.5 * scale,
             if state.timer.running {
                 palette.success
             } else {
@@ -4079,18 +4991,128 @@ pub(super) fn render_tab_timer(
         );
     }
 
-    // Bottom row: Start/Pause + Reset + Quick Presets (5m, 15m, 25m, 45m)
-    let btn_h = 30.0 * scale;
-    let btn_y = y + h - btn_h;
+    // Compact 20-20-20 Eye-Care toggle pill + Today's Focus Stats badge
+    {
+        let er = layout.rect(eye_node);
+        let eye_on = state.config.eye_care_enabled;
+        let eye_hov = is_hovered(hover_pos, er.x, er.y, er.w, er.h);
+        let teal = if palette.is_light {
+            Rgba::from_hex(0x0D9488)
+        } else {
+            Rgba::from_hex(0x2DD4BF)
+        };
+        let eye_bg = if eye_on {
+            teal.with_alpha(if eye_hov { 0.24 } else { 0.16 })
+        } else if eye_hov {
+            palette.ink(0.11)
+        } else {
+            palette.ink(0.055)
+        };
+        let eye_border = if eye_on {
+            teal.with_alpha(0.42)
+        } else {
+            palette.ink(0.14)
+        };
+        let er_r = er.h * 0.5;
+        canvas.fill_rounded_rect(er.x, er.y, er.w, er.h, er_r, er_r, eye_bg);
+        canvas.stroke_rounded_rect(
+            er.x,
+            er.y,
+            er.w,
+            er.h,
+            er_r,
+            er_r,
+            (0.75 * scale).max(0.5),
+            eye_border,
+        );
+        canvas.fill_circle(
+            er.x + 10.0 * scale,
+            er.cy(),
+            2.6 * scale,
+            if eye_on { teal } else { palette.text_muted },
+        );
+        let eye_lbl = if state.eye_care_break_remaining_sec > 0 {
+            format!("Break · {}s", state.eye_care_break_remaining_sec)
+        } else if eye_on {
+            "Eye Care: ON".to_string()
+        } else {
+            "Eye Care: OFF".to_string()
+        };
+        canvas.draw_text(
+            &eye_lbl,
+            er.x + 16.0 * scale,
+            er.y,
+            (er.w - 20.0 * scale).max(20.0),
+            er.h,
+            font,
+            9.0 * scale,
+            eye_on,
+            if eye_on { teal } else { palette.text_secondary },
+            TextAlign::Left,
+        );
+        push_hit(hits, er.x, er.y, er.w, er.h, HitAction::ToggleEyeCare);
 
+        let st_r = layout.rect(stats_node);
+        let st_r_rad = st_r.h * 0.5;
+        canvas.fill_rounded_rect(
+            st_r.x,
+            st_r.y,
+            st_r.w,
+            st_r.h,
+            st_r_rad,
+            st_r_rad,
+            palette.ink(0.055),
+        );
+        canvas.stroke_rounded_rect(
+            st_r.x,
+            st_r.y,
+            st_r.w,
+            st_r.h,
+            st_r_rad,
+            st_r_rad,
+            (0.75 * scale).max(0.5),
+            palette.ink(0.12),
+        );
+        let today_lbl = format!(
+            "Today: {} · {}m",
+            state.focus_sessions_today, state.focus_minutes_today
+        );
+        canvas.draw_text(
+            &today_lbl,
+            st_r.x + 6.0 * scale,
+            st_r.y,
+            (st_r.w - 12.0 * scale).max(20.0),
+            st_r.h,
+            font,
+            9.0 * scale,
+            state.focus_sessions_today > 0,
+            if state.focus_sessions_today > 0 {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+            TextAlign::Center,
+        );
+    }
+
+    // Bottom row: Start/Pause + Reset + Quick Presets (5m, 15m, 25m, 45m)
+    let st_r = layout.rect(start_node);
     draw_icon_text_pill(
         canvas,
-        x,
-        btn_y,
-        88.0 * scale,
-        btn_h,
-        if state.timer.running { IconId::Pause } else { IconId::Play },
-        if state.timer.running { "Pause" } else { "Start" },
+        st_r.x,
+        st_r.y,
+        st_r.w,
+        st_r.h,
+        if state.timer.running {
+            IconId::Pause
+        } else {
+            IconId::Play
+        },
+        if state.timer.running {
+            "Pause"
+        } else {
+            "Start"
+        },
         true,
         scale,
         palette,
@@ -4099,12 +5121,13 @@ pub(super) fn render_tab_timer(
         hits,
         HitAction::TimerToggle,
     );
+    let rs_r = layout.rect(reset_node);
     draw_small_pill(
         canvas,
-        x + 94.0 * scale,
-        btn_y,
-        62.0 * scale,
-        btn_h,
+        rs_r.x,
+        rs_r.y,
+        rs_r.w,
+        rs_r.h,
         "Reset",
         false,
         scale,
@@ -4115,18 +5138,20 @@ pub(super) fn render_tab_timer(
         HitAction::TimerReset,
     );
 
-    let presets = [(5 * 60, "5m"), (15 * 60, "15m"), (25 * 60, "25m"), (45 * 60, "45m")];
-    let pw = 46.0 * scale;
-    let p_gap = 5.0 * scale;
-    let start_px = x + w - (pw * 4.0 + p_gap * 3.0);
+    let presets = [
+        (5 * 60, "5m"),
+        (15 * 60, "15m"),
+        (25 * 60, "25m"),
+        (45 * 60, "45m"),
+    ];
     for (i, (secs, lbl)) in presets.into_iter().enumerate() {
-        let px = start_px + i as f32 * (pw + p_gap);
+        let p_r = layout.rect(preset_nodes[i]);
         draw_small_pill(
             canvas,
-            px,
-            btn_y,
-            pw,
-            btn_h,
+            p_r.x,
+            p_r.y,
+            p_r.w,
+            p_r.h,
             lbl,
             false,
             scale,
@@ -4140,7 +5165,6 @@ pub(super) fn render_tab_timer(
 }
 
 // --- Tab 7: System (Overview + Processes + Ports) ---
-
 
 pub(super) fn draw_album_art(
     canvas: &Canvas<'_>,
@@ -4242,7 +5266,6 @@ pub(super) fn draw_visualizer(
     }
 }
 
-
 pub(super) fn draw_qr_matrix(canvas: &Canvas<'_>, x: f32, y: f32, size: f32, matrix: &[Vec<bool>]) {
     let n = matrix.len();
     if n == 0 || size <= 4.0 {
@@ -4311,13 +5334,24 @@ mod tests {
         assert!(ClipboardFilter::Files.matches(&st.clipboard[1]));
         assert!(ClipboardFilter::Text.matches(&st.clipboard[2]));
 
-        let promoted = st.promote_clipboard_item(2).expect("text item should exist");
+        let promoted = st
+            .promote_clipboard_item(2)
+            .expect("text item should exist");
         assert_eq!(promoted.text, "hello world");
         assert_eq!(st.clipboard[0].text, "hello world");
 
         let (fname, folder) = extract_file_card_info("C:\\Videos\\Recordings\\clip.mp4");
         assert_eq!(fname, "clip.mp4");
         assert_eq!(folder, "Recordings");
+
+        assert!(super::clipboard_item_matches_query(
+            &st.clipboard[0],
+            "HELLO"
+        ));
+        assert!(!super::clipboard_item_matches_query(
+            &st.clipboard[0],
+            "zzzzz"
+        ));
 
         assert_eq!(format_clip_relative_age(1000, 1020), "Now");
         assert_eq!(format_clip_relative_age(1000, 1000 + 22 * 60), "22m");
@@ -4338,7 +5372,8 @@ mod tests {
         use crate::win32::d2d::{D2dEngine, LayeredSurface};
 
         let engine = D2dEngine::new().expect("D2dEngine should initialize");
-        let surface = LayeredSurface::new(&engine, 960, 480).expect("LayeredSurface should initialize");
+        let surface =
+            LayeredSurface::new(&engine, 960, 480).expect("LayeredSurface should initialize");
 
         let mut cfg = AppConfig::default();
         cfg.open_size_percent = 140; // Reproduces content_scale > 1.5 at >=125% DPI
@@ -4386,7 +5421,13 @@ mod tests {
             shared.config.notification_view_mode = mode;
             let snap = RenderSnapshot::from_shared(&shared, 0);
 
-            for &(scale, h) in &[(1.0f32, 20.0f32), (1.675, 20.0), (2.01, 20.0), (1.5, 220.0), (2.0, 260.0)] {
+            for &(scale, h) in &[
+                (1.0f32, 20.0f32),
+                (1.675, 20.0),
+                (2.01, 20.0),
+                (1.5, 220.0),
+                (2.0, 260.0),
+            ] {
                 for &scroll_y in &[0.0f32, 48.0, 9999.0, -10.0, f32::NAN] {
                     for &hover_pos in &[None, Some((120.0, 80.0)), Some((400.0, 120.0))] {
                         let mut hits: Vec<HitRegion> = Vec::new();
@@ -4431,6 +5472,10 @@ mod tests {
                 clip_scroll_y: 0.0,
                 clip_max_scroll_y: &max_scroll,
                 clip_filter: ClipboardFilter::All,
+                clip_search_focused: false,
+                notes_view_snippets: false,
+                snippets: &[],
+                snippets_offset: 0,
                 sys_offset: 0,
                 agents_offset: 0,
                 mixer_offset: 0,
@@ -4464,13 +5509,17 @@ mod tests {
                     Some(&mut hits),
                 );
             });
-            assert!(res.is_ok(), "render_island_surface failed at openness={openness}");
+            assert!(
+                res.is_ok(),
+                "render_island_surface failed at openness={openness}"
+            );
         }
 
         // 3. Collapsed notice banner in both unhovered and hovered states (Cyrillic + long body)
         shared.active_notice = Some(ActiveNotice {
             title: "Telegram — Рабочий чат 🚀".to_string(),
-            subtitle: "Добрый день! Ședința începe în 5 minute. Verificați documentul atașat.".to_string(),
+            subtitle: "Добрый день! Ședința începe în 5 minute. Verificați documentul atașat."
+                .to_string(),
             value: None,
             kind: NoticeKind::Notification,
             accent_color: Some(Rgba::from_hex(0x2AABEE)),
@@ -4492,6 +5541,10 @@ mod tests {
                 clip_scroll_y: 0.0,
                 clip_max_scroll_y: &max_scroll,
                 clip_filter: ClipboardFilter::All,
+                clip_search_focused: false,
+                notes_view_snippets: false,
+                snippets: &[],
+                snippets_offset: 0,
                 sys_offset: 0,
                 agents_offset: 0,
                 mixer_offset: 0,
@@ -4525,7 +5578,10 @@ mod tests {
                     Some(&mut hits),
                 );
             });
-            assert!(res.is_ok(), "collapsed notice render failed for hovered={hovered}");
+            assert!(
+                res.is_ok(),
+                "collapsed notice render failed for hovered={hovered}"
+            );
         }
     }
 }

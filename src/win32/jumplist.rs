@@ -15,23 +15,41 @@
 //! themselves are loaded through COM and the stream position says where the
 //! next entry starts.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistStream, IStream,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STREAM_SEEK_CUR,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, IPersistStream,
+    IStream, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STREAM_SEEK_CUR,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
-    IShellItem, IShellLinkW, SHCreateMemStream, SHLoadIndirectString, ShellExecuteW, SIGDN_FILESYSPATH,
-    SIGDN_NORMALDISPLAY,
+    IShellItem, IShellLinkW, SHCreateMemStream, SHLoadIndirectString, ShellExecuteW, ShellLink,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const FOOTER: u32 = 0xBABF_FBAB;
 const MAX_ITEMS_PER_CATEGORY: usize = 10;
+const RESUME_CACHE_TTL: Duration = Duration::from_secs(30);
+const RESUME_CACHE_CAP: usize = 16;
+const MAX_RECENT_FOLDERS: usize = 3;
+const MAX_RECENT_LNK_SCAN: usize = 80;
+const MAX_JUMP_ITEMS_PER_APP: usize = 3;
+
+const KNOWN_RESUME_APPS: &[(&str, &str)] = &[
+    ("brave.exe", "Brave"),
+    ("chrome.exe", "Chrome"),
+    ("msedge.exe", "Edge"),
+    ("code.exe", "VS Code"),
+    ("cursor.exe", "Cursor"),
+];
+
+static RESUME_CACHE: OnceLock<Mutex<Option<(Instant, Vec<ResumeItem>)>>> = OnceLock::new();
 
 const PKEY_TITLE: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
@@ -58,28 +76,69 @@ pub struct JumpCategory {
     pub items: Vec<JumpItem>,
 }
 
+/// One entry for the Start Menu's "Continuă de unde ai rămas" (Continue where
+/// you left off) section — either a recently opened Explorer folder or a recent
+/// app Jump List item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeItem {
+    pub title: String,
+    pub subtitle: String,
+    pub path: String,
+    pub args: String,
+    pub workdir: String,
+    pub is_folder: bool,
+}
+
 impl JumpItem {
     /// Run the entry the way the shell would.
     pub fn launch(&self) {
-        let file: Vec<u16> = self.path.encode_utf16().chain(std::iter::once(0)).collect();
-        let args: Vec<u16> = self.args.encode_utf16().chain(std::iter::once(0)).collect();
-        let dir: Vec<u16> = self.workdir.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let _ = ShellExecuteW(
-                None,
-                windows::core::w!("open"),
-                PCWSTR(file.as_ptr()),
-                if self.args.is_empty() { PCWSTR::null() } else { PCWSTR(args.as_ptr()) },
-                if self.workdir.is_empty() { PCWSTR::null() } else { PCWSTR(dir.as_ptr()) },
-                SW_SHOWNORMAL,
-            );
-        }
+        launch_shell_open(&self.path, &self.args, &self.workdir);
     }
 }
 
-fn custom_destinations_dir() -> Option<PathBuf> {
+impl ResumeItem {
+    /// Launch this resume entry (folder, recent browser tab, workspace, etc.)
+    /// via the Windows shell.
+    pub fn launch(&self) {
+        let path = self.path.trim();
+        if path.is_empty() {
+            return;
+        }
+        launch_shell_open(path, &self.args, &self.workdir);
+    }
+}
+
+fn launch_shell_open(path: &str, args: &str, workdir: &str) {
+    let file: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let dir_w: Vec<u16> = workdir.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            PCWSTR(file.as_ptr()),
+            if args.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(args_w.as_ptr())
+            },
+            if workdir.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(dir_w.as_ptr())
+            },
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn recent_dir() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
-    Some(Path::new(&appdata).join(r"Microsoft\Windows\Recent\CustomDestinations"))
+    Some(Path::new(&appdata).join(r"Microsoft\Windows\Recent"))
+}
+
+fn custom_destinations_dir() -> Option<PathBuf> {
+    Some(recent_dir()?.join("CustomDestinations"))
 }
 
 fn file_name_lower(p: &str) -> String {
@@ -141,6 +200,464 @@ pub fn jump_list_for_exe(exe_path: &str) -> Vec<JumpCategory> {
     best.map(|(_, _, c)| c).unwrap_or_default()
 }
 
+/// Collect recently opened Explorer folders and recent app Jump List items
+/// (browsers and editors) for the Start Menu's "Continuă de unde ai rămas"
+/// section. Cached in memory for 30 seconds so Start Menu opens instantaneously.
+pub fn recent_resume_items(max_items: usize) -> Vec<ResumeItem> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let cache = RESUME_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((fetched_at, items)) = guard.as_ref() {
+            if fetched_at.elapsed() < RESUME_CACHE_TTL
+                && (max_items <= RESUME_CACHE_CAP || items.len() >= max_items)
+            {
+                return items.iter().take(max_items).cloned().collect();
+            }
+        }
+    }
+
+    let collect_cap = max_items.max(RESUME_CACHE_CAP);
+    let fresh = collect_resume_items(collect_cap);
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+
+    fresh.into_iter().take(max_items).collect()
+}
+
+/// Pure helper that removes empty or duplicate resume entries while preserving
+/// priority order and capping the result to `max_items`.
+pub fn dedupe_resume_items(items: Vec<ResumeItem>, max_items: usize) -> Vec<ResumeItem> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_items.min(items.len()));
+    let mut seen_target: HashSet<(String, String)> = HashSet::new();
+    let mut seen_title: HashSet<(String, String)> = HashSet::new();
+
+    for item in items {
+        if out.len() >= max_items {
+            break;
+        }
+        let title_trimmed = item.title.trim();
+        let path_trimmed = item.path.trim();
+        if title_trimmed.is_empty() || path_trimmed.is_empty() {
+            continue;
+        }
+        let norm_path = normalize_dedupe_path(path_trimmed);
+        if norm_path.is_empty() {
+            continue;
+        }
+        let norm_args = item.args.trim().to_lowercase();
+        let norm_title = title_trimmed.to_lowercase();
+
+        if !seen_target.insert((norm_path.clone(), norm_args)) {
+            continue;
+        }
+        if !seen_title.insert((norm_path, norm_title)) {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
+fn collect_resume_items(max_items: usize) -> Vec<ResumeItem> {
+    let _com = ComGuard::new();
+    let mut combined = collect_recent_folders(MAX_RECENT_FOLDERS);
+    let remaining = max_items.saturating_sub(combined.len());
+    if remaining > 0 {
+        combined.extend(collect_custom_destination_resume_items(max_items));
+    }
+    dedupe_resume_items(combined, max_items)
+}
+
+fn collect_recent_folders(max_folders: usize) -> Vec<ResumeItem> {
+    if max_folders == 0 {
+        return Vec::new();
+    }
+    let Some(dir) = recent_dir() else {
+        return Vec::new();
+    };
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+
+    let mut lnk_files: Vec<(PathBuf, SystemTime)> = read
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            Some((path, mtime))
+        })
+        .collect();
+
+    lnk_files.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let temp_dirs = env_temp_dirs();
+    let mut folders = Vec::with_capacity(max_folders);
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    for (lnk_path, _) in lnk_files.into_iter().take(MAX_RECENT_LNK_SCAN) {
+        if folders.len() >= max_folders {
+            break;
+        }
+        let Some(raw_target) = resolve_lnk_target(&lnk_path) else {
+            continue;
+        };
+        let target = clean_local_path(&raw_target);
+        if target.is_empty() || !is_local_drive_path(&target) {
+            continue;
+        }
+        if is_excluded_folder_with_temps(&target, &temp_dirs) {
+            continue;
+        }
+        let norm = normalize_dedupe_path(&target);
+        if seen_paths.contains(&norm) {
+            continue;
+        }
+        if !std::fs::metadata(&target).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let (title, subtitle) = folder_title_and_subtitle(Path::new(&target));
+        if title.is_empty() {
+            continue;
+        }
+        seen_paths.insert(norm);
+        folders.push(ResumeItem {
+            title,
+            subtitle,
+            path: target,
+            args: String::new(),
+            workdir: String::new(),
+            is_folder: true,
+        });
+    }
+
+    folders
+}
+
+fn resolve_lnk_target(lnk_path: &Path) -> Option<String> {
+    let wide: Vec<u16> = lnk_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = link.cast().ok()?;
+        pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let mut target = [0u16; 1024];
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        let s = wide_to_string(&target);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+fn collect_custom_destination_resume_items(max_items: usize) -> Vec<ResumeItem> {
+    let Some(dir) = custom_destinations_dir() else {
+        return Vec::new();
+    };
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+
+    // Best Jump List file per known app index: (exe_hits, mtime, categories).
+    let mut best_per_app: Vec<Option<(usize, SystemTime, Vec<JumpCategory>)>> =
+        vec![None; KNOWN_RESUME_APPS.len()];
+
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("customDestinations-ms"))
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let cats = parse(&bytes);
+        if cats.is_empty() {
+            continue;
+        }
+
+        // Identify which known browser/editor owns this file.
+        let mut best_match: Option<(usize, usize)> = None;
+        for (idx, (exe_name, _)) in KNOWN_RESUME_APPS.iter().enumerate() {
+            let hits = cats
+                .iter()
+                .flat_map(|c| c.items.iter())
+                .filter(|i| file_name_lower(&i.path) == *exe_name)
+                .count();
+            if hits > 0 && best_match.is_none_or(|(_, prev_hits)| hits > prev_hits) {
+                best_match = Some((idx, hits));
+            }
+        }
+        let Some((app_idx, hits)) = best_match else {
+            continue;
+        };
+
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        let better = match &best_per_app[app_idx] {
+            None => true,
+            Some((prev_hits, prev_mtime, _)) => {
+                hits > *prev_hits || (hits == *prev_hits && mtime > *prev_mtime)
+            }
+        };
+        if better {
+            best_per_app[app_idx] = Some((hits, mtime, cats));
+        }
+    }
+
+    let temp_dirs = env_temp_dirs();
+    let mut per_app_lists: Vec<(SystemTime, Vec<ResumeItem>)> = Vec::new();
+
+    for (app_idx, slot) in best_per_app.into_iter().enumerate() {
+        let Some((_, mtime, cats)) = slot else {
+            continue;
+        };
+        let app_label = KNOWN_RESUME_APPS[app_idx].1;
+        let items = extract_app_resume_items(app_label, cats, &temp_dirs);
+        if !items.is_empty() {
+            per_app_lists.push((mtime, items));
+        }
+    }
+
+    // Most recently updated browser/editor first.
+    per_app_lists.sort_by(|a, b| b.0.cmp(&a.0));
+
+    // Round-robin across apps so one app's Jump List doesn't crowd out the rest.
+    let mut interleaved = Vec::with_capacity(max_items);
+    for rank in 0..MAX_JUMP_ITEMS_PER_APP {
+        for (_, items) in &per_app_lists {
+            if let Some(item) = items.get(rank) {
+                interleaved.push(item.clone());
+                if interleaved.len() >= max_items * 2 {
+                    return interleaved;
+                }
+            }
+        }
+    }
+    interleaved
+}
+
+fn extract_app_resume_items(
+    app_label: &str,
+    cats: Vec<JumpCategory>,
+    temp_dirs: &[String],
+) -> Vec<ResumeItem> {
+    let mut ranked: Vec<(u8, JumpCategory)> = cats
+        .into_iter()
+        .filter(|cat| !is_tasks_category(&cat.name))
+        .map(|cat| (category_priority(&cat.name), cat))
+        .collect();
+    ranked.sort_by_key(|(prio, _)| *prio);
+
+    let mut out = Vec::new();
+    for (_, cat) in ranked {
+        let cat_name = cat.name.trim();
+        let subtitle = if cat_name.is_empty() {
+            app_label.to_string()
+        } else {
+            format!("{app_label} · {cat_name}")
+        };
+        for item in cat.items {
+            let title = item.title.trim();
+            let raw_path = item.path.trim();
+            if title.is_empty() || raw_path.is_empty() || is_generic_task_title(title) {
+                continue;
+            }
+            let cleaned_path = clean_local_path(raw_path);
+            if !is_valid_resume_target(&cleaned_path) {
+                continue;
+            }
+            let is_local = is_local_drive_path(&cleaned_path);
+            let is_dir = item.args.trim().is_empty()
+                && is_local
+                && std::fs::metadata(&cleaned_path).is_ok_and(|m| m.is_dir());
+            if is_dir && is_excluded_folder_with_temps(&cleaned_path, temp_dirs) {
+                continue;
+            }
+            out.push(ResumeItem {
+                title: title.to_string(),
+                subtitle: subtitle.clone(),
+                path: cleaned_path,
+                args: item.args.trim().to_string(),
+                workdir: item.workdir.trim().to_string(),
+                is_folder: is_dir,
+            });
+        }
+    }
+
+    dedupe_resume_items(out, MAX_JUMP_ITEMS_PER_APP)
+}
+
+fn is_tasks_category(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    lower == "tasks" || lower == "sarcini" || lower == "profile" || lower == "profiles"
+}
+
+fn category_priority(name: &str) -> u8 {
+    let lower = name.trim().to_lowercase();
+    if lower.contains("recent")
+        || lower.contains("closed")
+        || lower.contains("închis")
+        || lower.contains("workspace")
+        || lower.contains("project")
+        || lower.contains("proiect")
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn is_generic_task_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "new window"
+            | "new private window"
+            | "new incognito window"
+            | "new inprivate window"
+            | "new tab"
+            | "new profile"
+            | "open new window"
+            | "fereastră nouă"
+            | "fereastra noua"
+            | "filă nouă"
+            | "fila noua"
+    )
+}
+
+fn clean_local_path(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        if is_local_drive_path(stripped) {
+            s = stripped.to_string();
+        }
+    }
+    // Trim redundant trailing backslashes except for drive roots like `C:\`.
+    while s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
+        s.pop();
+    }
+    s
+}
+
+fn is_local_drive_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn is_valid_resume_target(path: &str) -> bool {
+    if path.is_empty() || path.starts_with(r"\\") {
+        return false;
+    }
+    if is_local_drive_path(path) {
+        return Path::new(path).exists();
+    }
+    true
+}
+
+fn normalize_dedupe_path(path: &str) -> String {
+    let mut s = clean_local_path(path).replace('/', "\\").to_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+fn env_temp_dirs() -> Vec<String> {
+    ["TEMP", "TMP"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|v| normalize_dedupe_path(&v.to_string_lossy()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_excluded_folder_with_temps(path: &str, temp_dirs: &[String]) -> bool {
+    let norm = normalize_dedupe_path(path);
+    if norm.is_empty() || norm.starts_with(r"\\") {
+        return true;
+    }
+    const EXCLUDED_SUBSTRINGS: &[&str] = &[
+        r"\$recycle.bin",
+        r"\recycler",
+        r"\appdata\",
+        r"\programdata\",
+        r"\windows\temp",
+        r"\windows\prefetch",
+        r"\windows\winsxs",
+        r"\windows\system32",
+        r"\windows\syswow64",
+        r"\system volume information",
+        r"\temp\",
+        r"\tmp\",
+    ];
+    if EXCLUDED_SUBSTRINGS.iter().any(|pat| norm.contains(pat)) {
+        return true;
+    }
+    if norm.ends_with(r"\appdata")
+        || norm.ends_with(r"\programdata")
+        || norm.ends_with(r"\temp")
+        || norm.ends_with(r"\tmp")
+    {
+        return true;
+    }
+    for temp in temp_dirs {
+        if norm == *temp || norm.starts_with(&format!(r"{temp}\")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn folder_title_and_subtitle(path: &Path) -> (String, String) {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let root = path.to_string_lossy().into_owned();
+        return (root, "Folder".to_string());
+    };
+    let subtitle = match path.parent() {
+        Some(parent) => {
+            let parent_label = parent
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| parent.to_string_lossy().trim_end_matches('\\').to_string());
+            if parent_label.is_empty() {
+                "Folder".to_string()
+            } else {
+                format!("Folder · {parent_label}")
+            }
+        }
+        None => "Folder".to_string(),
+    };
+    (name, subtitle)
+}
+
 struct ComGuard(bool);
 impl ComGuard {
     fn new() -> Self {
@@ -174,7 +691,10 @@ impl<'a> Reader<'a> {
     fn utf16(&mut self, chars: usize) -> Option<String> {
         let b = self.data.get(self.pos..self.pos + chars * 2)?;
         self.pos += chars * 2;
-        let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = b
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         Some(String::from_utf16_lossy(&w))
     }
     fn guid(&mut self) -> Option<GUID> {
@@ -202,7 +722,9 @@ pub fn parse(data: &[u8]) -> Vec<JumpCategory> {
         let (name, entries) = match kind {
             0 => {
                 let Some(len) = r.u16() else { break };
-                let Some(name) = r.utf16(len as usize) else { break };
+                let Some(name) = r.utf16(len as usize) else {
+                    break;
+                };
                 let Some(n) = r.u32() else { break };
                 (name, n)
             }
@@ -377,6 +899,145 @@ mod tests {
     fn rejects_garbage() {
         assert!(parse(&[]).is_empty());
         assert!(parse(&[2, 0, 0, 0, 1, 0, 0, 0]).is_empty());
+    }
+
+    fn sample_item(title: &str, path: &str, args: &str, is_folder: bool) -> ResumeItem {
+        ResumeItem {
+            title: title.to_string(),
+            subtitle: if is_folder {
+                "Folder · Work".to_string()
+            } else {
+                "Brave · Recently closed".to_string()
+            },
+            path: path.to_string(),
+            args: args.to_string(),
+            workdir: String::new(),
+            is_folder,
+        }
+    }
+
+    #[test]
+    fn dedupe_resume_items_removes_case_and_slash_duplicates() {
+        let items = vec![
+            sample_item(
+                "NotchMonard",
+                r"C:\Users\Monard\Documents\NotchMonard\",
+                "",
+                true,
+            ),
+            sample_item(
+                "NotchMonard",
+                "c:/users/monard/documents/notchmonard",
+                "",
+                true,
+            ),
+            sample_item(
+                "NotchMonard",
+                r#""C:\Users\Monard\Documents\NotchMonard""#,
+                "",
+                true,
+            ),
+            sample_item("Downloads", r"C:\Users\Monard\Downloads", "", true),
+        ];
+        let deduped = dedupe_resume_items(items, 10);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].title, "NotchMonard");
+        assert_eq!(deduped[1].title, "Downloads");
+    }
+
+    #[test]
+    fn dedupe_resume_items_handles_app_titles_and_distinct_folders() {
+        let items = vec![
+            // Same browser tab listed in both Recently closed and Most visited
+            sample_item(
+                "GitHub",
+                r"C:\Program Files\Brave\brave.exe",
+                "https://github.com/?a=1",
+                false,
+            ),
+            sample_item(
+                "github",
+                r"c:\program files\brave\brave.exe",
+                "https://github.com/",
+                false,
+            ),
+            // Different tab on the same browser executable is kept
+            sample_item(
+                "Rust Docs",
+                r"C:\Program Files\Brave\brave.exe",
+                "https://doc.rust-lang.org",
+                false,
+            ),
+            // Two distinct folders that happen to share the same basename are both kept
+            sample_item("src", r"C:\Work\Alpha\src", "", true),
+            sample_item("src", r"D:\Work\Beta\src", "", true),
+        ];
+        let deduped = dedupe_resume_items(items, 10);
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(deduped[0].title, "GitHub");
+        assert_eq!(deduped[1].title, "Rust Docs");
+        assert_eq!(deduped[2].path, r"C:\Work\Alpha\src");
+        assert_eq!(deduped[3].path, r"D:\Work\Beta\src");
+    }
+
+    #[test]
+    fn dedupe_resume_items_skips_empty_and_respects_max_items() {
+        let items = vec![
+            sample_item("", r"C:\Users\Monard\Docs", "", true),
+            sample_item("NoPath", "   ", "", true),
+            sample_item("One", r"C:\One", "", true),
+            sample_item("Two", r"C:\Two", "", true),
+            sample_item("Three", r"C:\Three", "", true),
+        ];
+        assert!(dedupe_resume_items(items.clone(), 0).is_empty());
+        let deduped = dedupe_resume_items(items, 2);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].title, "One");
+        assert_eq!(deduped[1].title, "Two");
+    }
+
+    #[test]
+    fn excluded_folder_filters_system_noise() {
+        let temps = vec![r"d:\customtemp".to_string()];
+        assert!(is_excluded_folder_with_temps(
+            r"C:\$Recycle.Bin\S-1-5-21",
+            &temps
+        ));
+        assert!(is_excluded_folder_with_temps(
+            r"C:\Users\Monard\AppData\Local\Temp",
+            &temps
+        ));
+        assert!(is_excluded_folder_with_temps(
+            r"C:\Users\Monard\AppData\Roaming\Microsoft",
+            &temps
+        ));
+        assert!(is_excluded_folder_with_temps(r"C:\Windows\Temp", &temps));
+        assert!(is_excluded_folder_with_temps(r"D:\CustomTemp\sub", &temps));
+        assert!(is_excluded_folder_with_temps(
+            r"\\server\share\docs",
+            &temps
+        ));
+        assert!(!is_excluded_folder_with_temps(
+            r"C:\Users\Monard\Documents\NotchMonard",
+            &temps
+        ));
+        assert!(!is_excluded_folder_with_temps(r"D:\Projects\Rust", &temps));
+    }
+
+    #[test]
+    fn folder_title_and_subtitle_formats_parent() {
+        assert_eq!(
+            folder_title_and_subtitle(Path::new(r"C:\Users\Monard\Documents\NotchMonard")),
+            ("NotchMonard".to_string(), "Folder · Documents".to_string())
+        );
+        assert_eq!(
+            folder_title_and_subtitle(Path::new(r"C:\Projects")),
+            ("Projects".to_string(), "Folder · C:".to_string())
+        );
+        assert_eq!(
+            folder_title_and_subtitle(Path::new(r"C:\")),
+            (r"C:\".to_string(), "Folder".to_string())
+        );
     }
 
     /// Prints the jump list Windows keeps for an installed browser.

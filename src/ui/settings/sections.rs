@@ -33,7 +33,14 @@ pub(super) fn build_general(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
     b.group_title("DISPLAYS");
     let monitor_modes: Vec<_> = MonitorMode::ALL
         .iter()
-        .map(|&m| (m.label(), cfg.monitor_mode == m, None, Action::SetMonitorMode(m)))
+        .map(|&m| {
+            (
+                m.label(),
+                cfg.monitor_mode == m,
+                None,
+                Action::SetMonitorMode(m),
+            )
+        })
         .collect();
     b.segmented_row_stacked(
         "Display placement",
@@ -97,7 +104,11 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .iter()
         .map(|&f| (f.label(), cfg.font_family == f, None, Action::SetFont(f)))
         .collect();
-    b.segmented_row("Font", "DirectWrite UI typeface (falls back cleanly if uninstalled)", &fonts);
+    b.segmented_row(
+        "Font",
+        "DirectWrite UI typeface (falls back cleanly if uninstalled)",
+        &fonts,
+    );
 
     // Surface = colour family; its light or dark variant follows the theme below.
     let light = crate::theme::theme_is_light(cfg);
@@ -106,7 +117,12 @@ pub(super) fn build_appearance(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         .iter()
         .map(|&st| {
             let pal = SurfacePalette::from_style_theme(st, light, false);
-            (st.themed_label(light), current == st, Some(pal.accent), Action::SetSurface(st))
+            (
+                st.themed_label(light),
+                current == st,
+                Some(pal.accent),
+                Action::SetSurface(st),
+            )
         })
         .collect();
     b.segmented_row(
@@ -148,7 +164,11 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
         .iter()
         .map(|&s| (s.label(), cfg.shape == s, None, Action::SetShape(s)))
         .collect();
-    b.segmented_row("Shape", "Floating rounded pill or edge-hugging concave notch", &shapes);
+    b.segmented_row(
+        "Shape",
+        "Floating rounded pill or edge-hugging concave notch",
+        &shapes,
+    );
 
     b.slider_row(
         "Distance from top",
@@ -174,7 +194,14 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
 
     let rest_opts: Vec<_> = RestingMode::ALL
         .iter()
-        .map(|&m| (m.label(), cfg.resting_mode == m, None, Action::SetRestingMode(m)))
+        .map(|&m| {
+            (
+                m.label(),
+                cfg.resting_mode == m,
+                None,
+                Action::SetRestingMode(m),
+            )
+        })
         .collect();
     b.segmented_row_stacked(
         "When resting show",
@@ -191,7 +218,14 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     b.group_title("INTERACTION & BEHAVIOR");
     let alignments: Vec<_> = IslandAlignment::ALL
         .iter()
-        .map(|&al| (al.label(), cfg.island_alignment == al, None, Action::SetIslandAlignment(al)))
+        .map(|&al| {
+            (
+                al.label(),
+                cfg.island_alignment == al,
+                None,
+                Action::SetIslandAlignment(al),
+            )
+        })
         .collect();
     b.segmented_row(
         "Alignment",
@@ -247,9 +281,20 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
 
     let speeds: Vec<_> = AnimationSpeed::ALL
         .iter()
-        .map(|&sp| (sp.label(), cfg.animation_speed == sp, None, Action::SetAnimSpeed(sp)))
+        .map(|&sp| {
+            (
+                sp.label(),
+                cfg.animation_speed == sp,
+                None,
+                Action::SetAnimSpeed(sp),
+            )
+        })
         .collect();
-    b.segmented_row("Animation speed", "Spring stiffness when expanding and collapsing", &speeds);
+    b.segmented_row(
+        "Animation speed",
+        "Spring stiffness when expanding and collapsing",
+        &speeds,
+    );
 
     b.switch_row(
         "Hide in fullscreen / maximized (Detached taskbar)",
@@ -319,7 +364,14 @@ pub(super) fn build_island(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
 
     let vis: Vec<_> = VisualizerStyle::ALL
         .iter()
-        .map(|&v| (v.label(), cfg.visualizer_style == v, None, Action::SetVisualizer(v)))
+        .map(|&v| {
+            (
+                v.label(),
+                cfg.visualizer_style == v,
+                None,
+                Action::SetVisualizer(v),
+            )
+        })
         .collect();
     b.segmented_row("Visualizer", "Now Playing audio spectrum style", &vis);
 }
@@ -356,141 +408,166 @@ pub(super) fn build_taskbar(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) 
     if cfg.taskbar_enabled {
         b.group_title("PLACEMENT & DETACHABLE DOCKING");
 
-    let positions: Vec<_> = TaskbarPosition::ALL
-        .iter()
-        .map(|&pos| (pos.label(), cfg.taskbar_position == pos, None, Action::SetTaskbarPosition(pos)))
-        .collect();
-    b.segmented_row(
-        "Position",
-        "Dock to Top Bar (coexists with Island), Bottom, Left, Right, or float Detached",
-        &positions,
-    );
+        let positions: Vec<_> = TaskbarPosition::ALL
+            .iter()
+            .map(|&pos| {
+                (
+                    pos.label(),
+                    cfg.taskbar_position == pos,
+                    None,
+                    Action::SetTaskbarPosition(pos),
+                )
+            })
+            .collect();
+        b.segmented_row(
+            "Position",
+            "Dock to Top Bar (coexists with Island), Bottom, Left, Right, or float Detached",
+            &positions,
+        );
 
-    let styles: Vec<_> = IslandShape::ALL
-        .iter()
-        .map(|&st| (st.label(), cfg.taskbar_style == st, None, Action::SetTaskbarStyle(st)))
-        .collect();
-    b.segmented_row("Style", "Floating rounded pill or edge-hugging concave notch", &styles);
+        let styles: Vec<_> = IslandShape::ALL
+            .iter()
+            .map(|&st| {
+                (
+                    st.label(),
+                    cfg.taskbar_style == st,
+                    None,
+                    Action::SetTaskbarStyle(st),
+                )
+            })
+            .collect();
+        b.segmented_row(
+            "Style",
+            "Floating rounded pill or edge-hugging concave notch",
+            &styles,
+        );
 
-    let layouts: Vec<_> = TaskbarLayout::ALL
-        .iter()
-        .map(|&ly| (ly.label(), cfg.taskbar_layout == ly, None, Action::SetTaskbarLayout(ly)))
-        .collect();
-    b.segmented_row(
-        "Top bar layout",
-        "Continuous full-width top bar or split left/right glass pills around the Island",
-        &layouts,
-    );
+        let layouts: Vec<_> = TaskbarLayout::ALL
+            .iter()
+            .map(|&ly| {
+                (
+                    ly.label(),
+                    cfg.taskbar_layout == ly,
+                    None,
+                    Action::SetTaskbarLayout(ly),
+                )
+            })
+            .collect();
+        b.segmented_row(
+            "Top bar layout",
+            "Continuous full-width top bar or split left/right glass pills around the Island",
+            &layouts,
+        );
 
-    let orient = [
-        (
-            "Horizontal",
-            !cfg.taskbar_detached_vertical,
-            None,
-            Action::SetTaskbarDetachedVertical(false),
-        ),
-        (
-            "Vertical",
-            cfg.taskbar_detached_vertical,
-            None,
-            Action::SetTaskbarDetachedVertical(true),
-        ),
-    ];
-    b.segmented_row(
-        "Detached Orientation",
-        "Layout used when Taskbar is floating freely in Detached mode",
-        &orient,
-    );
+        let orient = [
+            (
+                "Horizontal",
+                !cfg.taskbar_detached_vertical,
+                None,
+                Action::SetTaskbarDetachedVertical(false),
+            ),
+            (
+                "Vertical",
+                cfg.taskbar_detached_vertical,
+                None,
+                Action::SetTaskbarDetachedVertical(true),
+            ),
+        ];
+        b.segmented_row(
+            "Detached Orientation",
+            "Layout used when Taskbar is floating freely in Detached mode",
+            &orient,
+        );
 
-    let hh = cfg.taskbar_horizontal_height.clamp(35, 60);
-    b.slider_row(
-        "Horizontal dock height",
-        "Custom bar height for Top, Bottom, and Detached Horizontal modes (35–60 px)",
-        (hh - 35) as f32 / 25.0,
-        &format!("{} px", hh),
-        SliderId::TaskbarHorizHeight,
-    );
+        let hh = cfg.taskbar_horizontal_height.clamp(35, 60);
+        b.slider_row(
+            "Horizontal dock height",
+            "Custom bar height for Top, Bottom, and Detached Horizontal modes (35–60 px)",
+            (hh - 35) as f32 / 25.0,
+            &format!("{} px", hh),
+            SliderId::TaskbarHorizHeight,
+        );
 
-    let vw = cfg.taskbar_vertical_width.clamp(36, 100);
-    b.slider_row(
-        "Vertical dock width",
-        "Custom bar width for Left, Right, and Detached Vertical modes (36–100 px)",
-        (vw - 36) as f32 / 64.0,
-        &format!("{} px", vw),
-        SliderId::TaskbarVertWidth,
-    );
+        let vw = cfg.taskbar_vertical_width.clamp(36, 100);
+        b.slider_row(
+            "Vertical dock width",
+            "Custom bar width for Left, Right, and Detached Vertical modes (36–100 px)",
+            (vw - 36) as f32 / 64.0,
+            &format!("{} px", vw),
+            SliderId::TaskbarVertWidth,
+        );
 
-    b.info_banner(
+        b.info_banner(
         "Drag-to-Detach & Magnetic Edge Snap",
         "Grab the drag handle (or any empty bar area) and drag >20px off any edge to detach freely across monitors. Release within 24px of Top, Bottom, Left, or Right to snap & dock!",
         Rgba::from_hex(0x60A5FA),
     );
 
-    b.group_title("DESKTOP INTEGRATION");
-    let replace_sub = if cfg.taskbar_replace_windows {
-        "Locked ON in Custom Only mode — switch Taskbar mode to Both or Windows Only to restore native taskbar"
-    } else {
-        "Off in Both mode — turn ON to switch to Custom Only and hide native Windows taskbar"
-    };
-    b.switch_row_locked(
-        "Replace Windows Taskbar",
-        replace_sub,
-        cfg.taskbar_replace_windows,
-        BoolField::TaskbarReplaceWindows,
-        cfg.taskbar_replace_windows,
-    );
-    b.action_row(
-        "Safety Recovery",
-        "Immediately restore the native Windows taskbar if hidden",
-        "Restore Windows Taskbar Now",
-        Some(Rgba::from_hex_alpha(0x2563EB, 0.35)),
-        Action::RestoreWindowsTaskbar,
-    );
-    b.switch_row(
+        b.group_title("DESKTOP INTEGRATION");
+        let replace_sub = if cfg.taskbar_replace_windows {
+            "Locked ON in Custom Only mode — switch Taskbar mode to Both or Windows Only to restore native taskbar"
+        } else {
+            "Off in Both mode — turn ON to switch to Custom Only and hide native Windows taskbar"
+        };
+        b.switch_row_locked(
+            "Replace Windows Taskbar",
+            replace_sub,
+            cfg.taskbar_replace_windows,
+            BoolField::TaskbarReplaceWindows,
+            cfg.taskbar_replace_windows,
+        );
+        b.action_row(
+            "Safety Recovery",
+            "Immediately restore the native Windows taskbar if hidden",
+            "Restore Windows Taskbar Now",
+            Some(Rgba::from_hex_alpha(0x2563EB, 0.35)),
+            Action::RestoreWindowsTaskbar,
+        );
+        b.switch_row(
         "Reserve Screen Work Area (AppBar)",
         "Prevents maximized and new windows from overlapping the docked taskbar (native taskbar behavior)",
         cfg.taskbar_reserve_space,
         BoolField::TaskbarReserveSpace,
     );
-    b.switch_row(
-        "Hide over maximized windows",
-        "Automatically hide the taskbar when a maximized app is active",
-        cfg.taskbar_hide_over_maximized,
-        BoolField::TaskbarHideOverMax,
-    );
+        b.switch_row(
+            "Hide over maximized windows",
+            "Automatically hide the taskbar when a maximized app is active",
+            cfg.taskbar_hide_over_maximized,
+            BoolField::TaskbarHideOverMax,
+        );
 
-    b.group_title("TASKBAR WIDGETS");
-    b.switch_row(
-        "Show Desktop button",
-        "Add a slim Show Desktop strip at the far edge of the taskbar (Win+D)",
-        cfg.taskbar_show_desktop_btn,
-        BoolField::TaskbarShowDesktopBtn,
-    );
-    b.switch_row(
-        "Group windows of the same app",
-        "One button per app with a window count; click again to cycle its windows",
-        cfg.taskbar_group_windows,
-        BoolField::TaskbarGroupWindows,
-    );
+        b.group_title("TASKBAR WIDGETS");
+        b.switch_row(
+            "Show Desktop button",
+            "Add a slim Show Desktop strip at the far edge of the taskbar (Win+D)",
+            cfg.taskbar_show_desktop_btn,
+            BoolField::TaskbarShowDesktopBtn,
+        );
+        b.switch_row(
+            "Group windows of the same app",
+            "One button per app with a window count; click again to cycle its windows",
+            cfg.taskbar_group_windows,
+            BoolField::TaskbarGroupWindows,
+        );
 
-    b.group_title("APP BUTTONS ACROSS DISPLAYS");
-    let apps_modes: Vec<_> = TaskbarAppsMode::ALL
-        .iter()
-        .map(|&m| {
-            (
-                m.label(),
-                cfg.taskbar_apps_mode == m,
-                None,
-                Action::SetTaskbarAppsMode(m),
-            )
-        })
-        .collect();
-    b.segmented_row_stacked(
+        b.group_title("APP BUTTONS ACROSS DISPLAYS");
+        let apps_modes: Vec<_> = TaskbarAppsMode::ALL
+            .iter()
+            .map(|&m| {
+                (
+                    m.label(),
+                    cfg.taskbar_apps_mode == m,
+                    None,
+                    Action::SetTaskbarAppsMode(m),
+                )
+            })
+            .collect();
+        b.segmented_row_stacked(
         "Taskbar apps on",
         "Mirror every app on all displays, or keep each app button on the display where its window is open",
         &apps_modes,
     );
-    b.info_banner(
+        b.info_banner(
         "Why app icons repeat",
         "With \"All taskbars\" every running app appears on every taskbar. Pick \"Window's taskbar\" to show each app only on the display where it is open, or \"Main + window\" to keep everything on the main taskbar and only local apps on the others.",
         Rgba::from_hex(0x60A5FA),
@@ -633,7 +710,11 @@ pub(super) fn build_huds_audio(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         } else {
             "Audio output active"
         },
-        if snap.audio_muted { "Unmute Speakers" } else { "Mute Speakers" },
+        if snap.audio_muted {
+            "Unmute Speakers"
+        } else {
+            "Mute Speakers"
+        },
         if snap.audio_muted {
             Some(Rgba::from_hex_alpha(0xEF4444, 0.32))
         } else {
@@ -648,7 +729,11 @@ pub(super) fn build_huds_audio(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapsho
         } else {
             "Default microphone is live"
         },
-        if snap.mic_muted { "Unmute Mic" } else { "Mute Mic" },
+        if snap.mic_muted {
+            "Unmute Mic"
+        } else {
+            "Mute Mic"
+        },
         if snap.mic_muted {
             Some(Rgba::from_hex_alpha(0xEF4444, 0.32))
         } else {
@@ -683,11 +768,36 @@ pub(super) fn build_gaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     );
 
     b.group_title("TELEMETRY READOUTS");
-    b.switch_row("Show FPS", "Estimated frame pacing readout", cfg.gamer_show_fps, BoolField::GamerShowFps);
-    b.switch_row("Show CPU", "Real-time processor load percentage", cfg.gamer_show_cpu, BoolField::GamerShowCpu);
-    b.switch_row("Show GPU", "Graphics processor load readout", cfg.gamer_show_gpu, BoolField::GamerShowGpu);
-    b.switch_row("Show RAM", "Memory utilization readout", cfg.gamer_show_ram, BoolField::GamerShowRam);
-    b.switch_row("Show Network", "Live download/upload throughput", cfg.gamer_show_net, BoolField::GamerShowNet);
+    b.switch_row(
+        "Show FPS",
+        "Estimated frame pacing readout",
+        cfg.gamer_show_fps,
+        BoolField::GamerShowFps,
+    );
+    b.switch_row(
+        "Show CPU",
+        "Real-time processor load percentage",
+        cfg.gamer_show_cpu,
+        BoolField::GamerShowCpu,
+    );
+    b.switch_row(
+        "Show GPU",
+        "Graphics processor load readout",
+        cfg.gamer_show_gpu,
+        BoolField::GamerShowGpu,
+    );
+    b.switch_row(
+        "Show RAM",
+        "Memory utilization readout",
+        cfg.gamer_show_ram,
+        BoolField::GamerShowRam,
+    );
+    b.switch_row(
+        "Show Network",
+        "Live download/upload throughput",
+        cfg.gamer_show_net,
+        BoolField::GamerShowNet,
+    );
 }
 
 pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
@@ -723,7 +833,11 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
     b.action_row(
         "OBS WebSocket Status",
         &format!("127.0.0.1:{} — {}", cfg.obs_port, status_text),
-        if snap.obs_connected { "Connected · Retest" } else { "Test Connection" },
+        if snap.obs_connected {
+            "Connected · Retest"
+        } else {
+            "Test Connection"
+        },
         if snap.obs_connected {
             Some(Rgba::from_hex_alpha(0x10B981, 0.32))
         } else {
@@ -740,15 +854,33 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
         return;
     }
     let r = b.flat_row(h);
-    b.draw_row_labels(r, "OBS WebSocket Port", "Default OBS v5 port is 4455", 200.0 * s);
+    b.draw_row_labels(
+        r,
+        "OBS WebSocket Port",
+        "Default OBS v5 port is 4455",
+        200.0 * s,
+    );
     let btn_sz = 32.0 * s;
     let port_w = 80.0 * s;
     let cy = r.y + (h - btn_sz) * 0.5;
-    let minus_r = RectF::new(r.x + r.w - (btn_sz * 2.0 + port_w + 16.0 * s), cy, btn_sz, btn_sz);
+    let minus_r = RectF::new(
+        r.x + r.w - (btn_sz * 2.0 + port_w + 16.0 * s),
+        cy,
+        btn_sz,
+        btn_sz,
+    );
     let port_r = RectF::new(minus_r.x + btn_sz + 6.0 * s, cy, port_w, btn_sz);
     let plus_r = RectF::new(port_r.x + port_w + 6.0 * s, cy, btn_sz, btn_sz);
     b.draw_button(minus_r, "-", None, Action::AdjustObsPort(-1));
-    b.c.fill_rounded_rect(port_r.x, port_r.y, port_r.w, port_r.h, 7.0 * s, 7.0 * s, b.pal.bg_control);
+    b.c.fill_rounded_rect(
+        port_r.x,
+        port_r.y,
+        port_r.w,
+        port_r.h,
+        7.0 * s,
+        7.0 * s,
+        b.pal.bg_control,
+    );
     b.c.draw_text(
         &cfg.obs_port.to_string(),
         port_r.x,
@@ -768,7 +900,12 @@ pub(super) fn build_streaming(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
 pub(super) fn build_ai_agents(
     b: &mut UiBuilder<'_, '_>,
     snap: &SettingsSnapshot,
-    statuses: &[(&'static str, &'static str, &'static str, ai_agents::AgentHookStatus); 4],
+    statuses: &[(
+        &'static str,
+        &'static str,
+        &'static str,
+        ai_agents::AgentHookStatus,
+    ); 4],
 ) {
     let cfg = &snap.cfg;
     b.group_title("AI AGENT TRACKING");
@@ -787,7 +924,10 @@ pub(super) fn build_ai_agents(
 
     b.action_row(
         "Local Hook Server",
-        &format!("POST http://127.0.0.1:{}/agent (loopback only, {} active)", cfg.ai_hook_port, snap.agents_count),
+        &format!(
+            "POST http://127.0.0.1:{}/agent (loopback only, {} active)",
+            cfg.ai_hook_port, snap.agents_count
+        ),
         "Clear Sessions",
         None,
         Action::ClearAgentSessions,
@@ -806,18 +946,33 @@ pub(super) fn build_ai_agents(
                 "Connect",
                 Some(Rgba::from_hex_alpha(0x2563EB, 0.32)),
             ),
-            ai_agents::AgentHookStatus::NotFound => (
-                format!("Not found · {path_hint}"),
-                "Not Found",
-                None,
-            ),
+            ai_agents::AgentHookStatus::NotFound => {
+                (format!("Not found · {path_hint}"), "Not Found", None)
+            }
         };
-        b.action_row(name, &status_desc, btn_lbl, btn_bg, Action::ToggleAgentHook(id));
+        b.action_row(
+            name,
+            &status_desc,
+            btn_lbl,
+            btn_bg,
+            Action::ToggleAgentHook(id),
+        );
     }
 }
 
 pub(super) fn build_utilities(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot) {
     b.group_title("VORSSAINT QUICK TOOLS");
+    b.action_row(
+        "Keep Awake",
+        "Prevent display and system sleep while active",
+        if snap.cfg.keep_awake_enabled {
+            "Turn Off"
+        } else {
+            "Keep Awake"
+        },
+        None,
+        Action::ToolKeepAwake,
+    );
     b.action_row(
         "Screenshot Snip",
         "Launch Windows 11 native Snipping Tool overlay (Alt+Shift+X)",
@@ -829,7 +984,13 @@ pub(super) fn build_utilities(b: &mut UiBuilder<'_, '_>, snap: &SettingsSnapshot
         Some(hex) => format!("Last picked color: {hex} (copied to clipboard)"),
         None => "Sample pixel color under cursor as #RRGGBB (Alt+Shift+C)".to_string(),
     };
-    b.action_row("Color Picker", &color_sub, "Pick Color", None, Action::ToolColorPicker);
+    b.action_row(
+        "Color Picker",
+        &color_sub,
+        "Pick Color",
+        None,
+        Action::ToolColorPicker,
+    );
     b.action_row(
         "Windows Dark Mode",
         "Toggle Windows 11 Apps & System dark/light theme immediately",
@@ -873,7 +1034,18 @@ pub(super) fn build_about(b: &mut UiBuilder<'_, '_>) {
             Rgba::from_hex(0x2563EB),
             Rgba::from_hex(0x7C3AED),
         );
-        b.c.draw_text("N", r.x + 18.0 * s, r.y + 24.0 * s, logo_sz, logo_sz, b.font, 30.0 * s, true, Rgba::WHITE, TextAlign::Center);
+        b.c.draw_text(
+            "N",
+            r.x + 18.0 * s,
+            r.y + 24.0 * s,
+            logo_sz,
+            logo_sz,
+            b.font,
+            30.0 * s,
+            true,
+            Rgba::WHITE,
+            TextAlign::Center,
+        );
         b.c.draw_text(
             concat!("Win11Notch v", env!("CARGO_PKG_VERSION")),
             r.x + 96.0 * s,
@@ -913,4 +1085,3 @@ pub(super) fn build_about(b: &mut UiBuilder<'_, '_>) {
         Rgba::from_hex(0xA78BFA),
     );
 }
-

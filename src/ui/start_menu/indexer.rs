@@ -5,7 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+
 use crate::config::PinnedApp;
+use crate::services::{currency, snippets};
 use crate::ui::icons::IconId;
 use crate::win32::dpi::MonitorRect;
 
@@ -13,6 +17,8 @@ use super::{SearchCategory, SearchEntry, SearchTarget, ALL_QUICK_ACTIONS};
 
 const MAX_INDEX_DEPTH: usize = 4;
 const MAX_SEARCH_RESULTS: usize = 40;
+pub(super) const MIN_DPI_SCALE: f32 = 0.85;
+pub(super) const MAX_DPI_SCALE: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub(super) struct IndexedApp {
@@ -21,8 +27,27 @@ pub(super) struct IndexedApp {
     pub(super) path: String,
 }
 
-pub(super) fn resolution_scale(mon: &MonitorRect) -> f32 {
-    (mon.height() as f32 / 1080.0).clamp(0.82, 1.85)
+/// Convert an effective Windows DPI value into a clamped UI scale factor (`96 DPI = 1.0`).
+pub(super) fn scale_from_dpi(dpi: u32) -> f32 {
+    let effective = if dpi == 0 { 96.0 } else { dpi as f32 };
+    (effective / 96.0).clamp(MIN_DPI_SCALE, MAX_DPI_SCALE)
+}
+
+/// Per-monitor DPI scale sourced from `MonitorRect::dpi` (`GetDpiForMonitor`, fallback `96.0`).
+pub(super) fn dpi_scale_for_monitor(mon: &MonitorRect) -> f32 {
+    scale_from_dpi(mon.dpi)
+}
+
+/// Live per-monitor DPI scale for an existing window handle (`GetDpiForWindow` with
+/// `GetDpiForMonitor` / `96.0` fallback).
+pub(super) fn dpi_scale_for_window(hwnd: HWND, mon: &MonitorRect) -> f32 {
+    if !hwnd.0.is_null() {
+        let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+        if win_dpi > 0 {
+            return scale_from_dpi(win_dpi);
+        }
+    }
+    dpi_scale_for_monitor(mon)
 }
 
 pub(super) fn compute_anchored_position(
@@ -72,7 +97,11 @@ pub(super) fn monogram_for(name: &str) -> String {
 }
 
 pub(super) fn icon_for_app_name(name: &str, path: &str) -> Option<IconId> {
-    let combined = format!("{} {}", name.to_ascii_lowercase(), path.to_ascii_lowercase());
+    let combined = format!(
+        "{} {}",
+        name.to_ascii_lowercase(),
+        path.to_ascii_lowercase()
+    );
     if combined.contains("explorer") {
         Some(IconId::Folder)
     } else if combined.contains("terminal")
@@ -106,10 +135,72 @@ pub(super) fn build_search_results(
     pinned_apps: &[PinnedApp],
     indexed_apps: &[IndexedApp],
     files: &[super::files::FileEntry],
+    snippet_vault: &[snippets::Snippet],
 ) -> Vec<SearchEntry> {
-    let q_lower = query.trim().to_ascii_lowercase();
+    let trimmed = query.trim();
+    let q_lower = trimmed.to_ascii_lowercase();
     if q_lower.is_empty() {
         return Vec::new();
+    }
+
+    // 0a. Snippet / Prompt Vault mode (`:: <query>`)
+    if trimmed.starts_with("::") {
+        let matches = snippets::search_snippets(snippet_vault, trimmed);
+        let mut out = Vec::with_capacity(matches.len().min(MAX_SEARCH_RESULTS));
+        for (idx, snip) in matches.into_iter().take(MAX_SEARCH_RESULTS).enumerate() {
+            let title = if snip.trigger.trim().is_empty() {
+                snip.title.clone()
+            } else {
+                format!("{}  ·  {}", snip.trigger.trim(), snip.title)
+            };
+            let preview = single_line_preview(&snip.content, 64);
+            let subtitle = if snip.category.trim().is_empty() {
+                preview
+            } else if preview.is_empty() {
+                snip.category.clone()
+            } else {
+                format!("{} · {}", snip.category.trim(), preview)
+            };
+            out.push(SearchEntry {
+                title,
+                subtitle: if subtitle.is_empty() {
+                    None
+                } else {
+                    Some(subtitle)
+                },
+                category: SearchCategory::Snippet,
+                icon: Some(IconId::Clipboard),
+                target: SearchTarget::CopySnippet {
+                    title: snip.title.clone(),
+                    content: snip.content.clone(),
+                },
+                score: 60_000 - (idx as i32 * 10),
+            });
+        }
+        return out;
+    }
+
+    // 0b. Terminal command mode (`> <cmd>`)
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        let cmd = rest.trim();
+        if !cmd.is_empty() {
+            return vec![SearchEntry {
+                title: format!("> {cmd}"),
+                subtitle: Some("Run in Windows Terminal (PowerShell)".to_string()),
+                category: SearchCategory::Terminal,
+                icon: Some(IconId::Terminal),
+                target: SearchTarget::RunTerminalCommand(cmd.to_string()),
+                score: 65_000,
+            }];
+        }
+        return vec![SearchEntry {
+            title: "Windows Terminal".to_string(),
+            subtitle: Some("Type a command after > (e.g. > git status)".to_string()),
+            category: SearchCategory::Terminal,
+            icon: Some(IconId::Terminal),
+            target: SearchTarget::QuickAction(super::QuickActionId::WindowsTerminal),
+            score: 65_000,
+        }];
     }
 
     let mut seen_names: HashSet<String> = HashSet::with_capacity(64);
@@ -130,6 +221,7 @@ pub(super) fn build_search_results(
             seen_names.insert(title_lower);
             out.push(SearchEntry {
                 title: spec.title.to_string(),
+                subtitle: None,
                 category: SearchCategory::Action,
                 icon: Some(spec.icon),
                 target: SearchTarget::QuickAction(spec.id),
@@ -162,6 +254,7 @@ pub(super) fn build_search_results(
             seen_names.insert(name_lower);
             out.push(SearchEntry {
                 title: app.name.clone(),
+                subtitle: None,
                 category: SearchCategory::Pinned,
                 icon: icon_for_app_name(&app.name, &app.exe_path),
                 target: SearchTarget::LaunchPath {
@@ -180,6 +273,7 @@ pub(super) fn build_search_results(
         if let Some(sc) = fuzzy_score(&q_lower, &app.name_lower) {
             out.push(SearchEntry {
                 title: app.name.clone(),
+                subtitle: None,
                 category: SearchCategory::App,
                 icon: icon_for_app_name(&app.name, &app.path),
                 target: SearchTarget::LaunchPath {
@@ -201,21 +295,27 @@ pub(super) fn build_search_results(
                 } else {
                     format!("{}  ·  {}", f.name, parent)
                 },
+                subtitle: None,
                 category: if f.is_dir {
                     SearchCategory::Folder
                 } else {
                     SearchCategory::File
                 },
-                icon: Some(if f.is_dir { IconId::Folder } else { IconId::Note }),
+                icon: Some(if f.is_dir {
+                    IconId::Folder
+                } else {
+                    IconId::Note
+                }),
                 target: SearchTarget::LaunchPath {
                     path: f.path.clone(),
                 },
                 score: sc,
             });
         }
-        if query.trim().chars().count() >= 2 {
+        if trimmed.chars().count() >= 2 {
             out.push(SearchEntry {
-                title: format!("Search files for \"{}\" in Explorer", query.trim()),
+                title: format!("Search files for \"{}\" in Explorer", trimmed),
+                subtitle: None,
                 category: SearchCategory::Folder,
                 icon: Some(IconId::Search),
                 target: SearchTarget::LaunchPath {
@@ -226,16 +326,36 @@ pub(super) fn build_search_results(
         }
     }
 
-    // 5. Calculator, Windows Settings pages, web search fallback.
+    // 5. Calculator, currency conversion, Windows Settings pages, web search fallback.
     out.extend(smart_entries(query, &q_lower));
 
     out.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+        b.score.cmp(&a.score).then_with(|| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+        })
     });
     out.truncate(MAX_SEARCH_RESULTS);
     out
+}
+
+fn single_line_preview(content: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in content.chars() {
+        let c = if ch.is_whitespace() { ' ' } else { ch };
+        if c == ' ' && prev_space {
+            continue;
+        }
+        if out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        prev_space = c == ' ';
+    }
+    out.trim_end().to_string()
 }
 
 fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
@@ -469,31 +589,119 @@ fn scan_shortcuts_dir(
 
 /// Windows Settings pages reachable by name (title, extra keywords, URI).
 const SETTINGS_LINKS: &[(&str, &str, &str)] = &[
-    ("Bluetooth & devices", "bluetooth pair headphones mouse keyboard", "ms-settings:bluetooth"),
-    ("Wi-Fi", "wifi wireless network internet", "ms-settings:network-wifi"),
-    ("Network & internet", "ethernet network ip proxy", "ms-settings:network-status"),
+    (
+        "Bluetooth & devices",
+        "bluetooth pair headphones mouse keyboard",
+        "ms-settings:bluetooth",
+    ),
+    (
+        "Wi-Fi",
+        "wifi wireless network internet",
+        "ms-settings:network-wifi",
+    ),
+    (
+        "Network & internet",
+        "ethernet network ip proxy",
+        "ms-settings:network-status",
+    ),
     ("VPN", "vpn tunnel", "ms-settings:network-vpn"),
-    ("Display", "display screen resolution brightness scale hdr monitor", "ms-settings:display"),
-    ("Night light", "night light blue warm", "ms-settings:nightlight"),
-    ("Sound", "sound audio volume speakers microphone output input", "ms-settings:sound"),
-    ("Notifications", "notifications do not disturb focus", "ms-settings:notifications"),
-    ("Power & battery", "power battery sleep energy saver", "ms-settings:powersleep"),
-    ("Storage", "storage disk space cleanup", "ms-settings:storagesense"),
-    ("Apps & features", "apps installed uninstall programs", "ms-settings:appsfeatures"),
-    ("Default apps", "default apps browser", "ms-settings:defaultapps"),
-    ("Startup apps", "startup autostart boot", "ms-settings:startupapps"),
-    ("Personalization", "personalization wallpaper background colors theme", "ms-settings:personalization"),
+    (
+        "Display",
+        "display screen resolution brightness scale hdr monitor",
+        "ms-settings:display",
+    ),
+    (
+        "Night light",
+        "night light blue warm",
+        "ms-settings:nightlight",
+    ),
+    (
+        "Sound",
+        "sound audio volume speakers microphone output input",
+        "ms-settings:sound",
+    ),
+    (
+        "Notifications",
+        "notifications do not disturb focus",
+        "ms-settings:notifications",
+    ),
+    (
+        "Power & battery",
+        "power battery sleep energy saver",
+        "ms-settings:powersleep",
+    ),
+    (
+        "Storage",
+        "storage disk space cleanup",
+        "ms-settings:storagesense",
+    ),
+    (
+        "Apps & features",
+        "apps installed uninstall programs",
+        "ms-settings:appsfeatures",
+    ),
+    (
+        "Default apps",
+        "default apps browser",
+        "ms-settings:defaultapps",
+    ),
+    (
+        "Startup apps",
+        "startup autostart boot",
+        "ms-settings:startupapps",
+    ),
+    (
+        "Personalization",
+        "personalization wallpaper background colors theme",
+        "ms-settings:personalization",
+    ),
     ("Taskbar settings", "taskbar", "ms-settings:taskbar"),
-    ("Date & time", "date time clock timezone", "ms-settings:dateandtime"),
-    ("Language & region", "language region keyboard input", "ms-settings:regionlanguage"),
+    (
+        "Date & time",
+        "date time clock timezone",
+        "ms-settings:dateandtime",
+    ),
+    (
+        "Language & region",
+        "language region keyboard input",
+        "ms-settings:regionlanguage",
+    ),
     ("Mouse", "mouse pointer cursor", "ms-settings:mousetouchpad"),
-    ("Touchpad", "touchpad gestures scroll", "ms-settings:devices-touchpad"),
-    ("Printers & scanners", "printer scanner print", "ms-settings:printers"),
-    ("Windows Update", "update upgrade patch", "ms-settings:windowsupdate"),
-    ("Privacy & security", "privacy security permissions camera location", "ms-settings:privacy"),
-    ("Accounts", "account user sign-in password", "ms-settings:yourinfo"),
-    ("About this PC", "about pc specs system info rename", "ms-settings:about"),
-    ("Gaming", "game mode xbox capture", "ms-settings:gaming-gamemode"),
+    (
+        "Touchpad",
+        "touchpad gestures scroll",
+        "ms-settings:devices-touchpad",
+    ),
+    (
+        "Printers & scanners",
+        "printer scanner print",
+        "ms-settings:printers",
+    ),
+    (
+        "Windows Update",
+        "update upgrade patch",
+        "ms-settings:windowsupdate",
+    ),
+    (
+        "Privacy & security",
+        "privacy security permissions camera location",
+        "ms-settings:privacy",
+    ),
+    (
+        "Accounts",
+        "account user sign-in password",
+        "ms-settings:yourinfo",
+    ),
+    (
+        "About this PC",
+        "about pc specs system info rename",
+        "ms-settings:about",
+    ),
+    (
+        "Gaming",
+        "game mode xbox capture",
+        "ms-settings:gaming-gamemode",
+    ),
 ];
 
 /// Small recursive-descent evaluator: + - * / % ^, x (times), parentheses,
@@ -601,7 +809,9 @@ pub(super) fn eval_math(input: &str) -> Option<f64> {
             if start == self.i {
                 return None;
             }
-            let txt = std::str::from_utf8(&self.s[start..self.i]).ok()?.replace(',', ".");
+            let txt = std::str::from_utf8(&self.s[start..self.i])
+                .ok()?
+                .replace(',', ".");
             txt.parse::<f64>().ok()
         }
     }
@@ -618,10 +828,15 @@ pub(super) fn eval_math(input: &str) -> Option<f64> {
         .char_indices()
         .skip(1)
         .any(|(_, c)| matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | 'x' | 'X' | ':'));
-    if !explicit && (!has_op || !body.starts_with(|c: char| c.is_ascii_digit() || c == '(' || c == '-')) {
+    if !explicit
+        && (!has_op || !body.starts_with(|c: char| c.is_ascii_digit() || c == '(' || c == '-'))
+    {
         return None;
     }
-    let mut p = P { s: body.as_bytes(), i: 0 };
+    let mut p = P {
+        s: body.as_bytes(),
+        i: 0,
+    };
     let v = p.expr()?;
     if p.peek().is_some() || !v.is_finite() {
         return None;
@@ -643,7 +858,9 @@ fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -651,14 +868,27 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-/// Calculator result (top), matching Windows Settings pages, and a web search
-/// fallback (always last).
+/// Calculator result, currency conversion, matching Windows Settings pages, and
+/// a web search fallback (always last).
 pub(super) fn smart_entries(query: &str, q_lower: &str) -> Vec<SearchEntry> {
     let mut out = Vec::new();
+    if let Some(conv) = currency::try_convert(query) {
+        currency::refresh_rates_async();
+        let (primary, subtitle) = currency::format_conversion(&conv);
+        out.push(SearchEntry {
+            title: format!("= {primary}"),
+            subtitle: Some(subtitle),
+            category: SearchCategory::Currency,
+            icon: Some(IconId::Copy),
+            target: SearchTarget::CopyCurrency(primary),
+            score: 55_000,
+        });
+    }
     if let Some(v) = eval_math(query) {
         let result = format_number(v);
         out.push(SearchEntry {
             title: format!("= {result}   (Enter copies)"),
+            subtitle: None,
             category: SearchCategory::Calc,
             icon: Some(IconId::Copy),
             target: SearchTarget::CopyText(result),
@@ -673,9 +903,12 @@ pub(super) fn smart_entries(query: &str, q_lower: &str) -> Vec<SearchEntry> {
             if q_lower.len() >= 2 {
                 out.push(SearchEntry {
                     title: (*title).to_string(),
+                    subtitle: None,
                     category: SearchCategory::Setting,
                     icon: Some(IconId::Gear),
-                    target: SearchTarget::LaunchPath { path: (*uri).to_string() },
+                    target: SearchTarget::LaunchPath {
+                        path: (*uri).to_string(),
+                    },
                     score: sc + 150,
                 });
             }
@@ -685,13 +918,18 @@ pub(super) fn smart_entries(query: &str, q_lower: &str) -> Vec<SearchEntry> {
     if trimmed.chars().count() >= 2 {
         out.push(SearchEntry {
             title: format!("Search the web for \"{trimmed}\""),
+            subtitle: None,
             category: SearchCategory::Web,
             icon: Some(IconId::Globe),
             target: SearchTarget::LaunchPath {
                 path: format!("https://www.google.com/search?q={}", url_encode(trimmed)),
             },
             // '?' prefix forces web search to the top.
-            score: if query.trim_start().starts_with('?') { 60_000 } else { -1_000_000 },
+            score: if query.trim_start().starts_with('?') {
+                60_000
+            } else {
+                -1_000_000
+            },
         });
     }
     out
@@ -707,9 +945,18 @@ mod apps_folder_tests {
             "Calculator",
             "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
         ));
-        assert!(!is_useful_apps_folder_entry("Uninstall Foo", "shell:AppsFolder\\x"));
-        assert!(!is_useful_apps_folder_entry("Docs", "shell:AppsFolder\\https://x.y"));
-        assert!(!is_useful_apps_folder_entry("Read me", "shell:AppsFolder\\C:\\a\\readme.txt"));
+        assert!(!is_useful_apps_folder_entry(
+            "Uninstall Foo",
+            "shell:AppsFolder\\x"
+        ));
+        assert!(!is_useful_apps_folder_entry(
+            "Docs",
+            "shell:AppsFolder\\https://x.y"
+        ));
+        assert!(!is_useful_apps_folder_entry(
+            "Read me",
+            "shell:AppsFolder\\C:\\a\\readme.txt"
+        ));
         let _com = crate::services::ComGuard::init_mta();
         let apps = crate::win32::taskbar_ctrl::enumerate_apps_folder();
         let store = apps.iter().filter(|(_, p)| p.contains('!')).count();
@@ -772,18 +1019,76 @@ pub mod tests {
             },
         ];
 
-        let set_results = build_search_results("set", &pinned, &indexed, &[]);
+        let set_results = build_search_results("set", &pinned, &indexed, &[], &[]);
         assert!(!set_results.is_empty());
         assert_eq!(set_results[0].title, "Settings");
         assert_eq!(set_results[0].category, SearchCategory::Action);
 
-        let vsc_results = build_search_results("vsc", &pinned, &indexed, &[]);
+        let vsc_results = build_search_results("vsc", &pinned, &indexed, &[], &[]);
         assert_eq!(vsc_results[0].title, "Visual Studio Code");
         // The web-search fallback is always present and always last.
-        assert_eq!(vsc_results.last().map(|r| r.category), Some(SearchCategory::Web));
+        assert_eq!(
+            vsc_results.last().map(|r| r.category),
+            Some(SearchCategory::Web)
+        );
 
-        let term_results = build_search_results("term", &pinned, &indexed, &[]);
+        let term_results = build_search_results("term", &pinned, &indexed, &[], &[]);
         assert!(term_results.iter().any(|r| r.title == "Terminal"));
+    }
+
+    #[test]
+    fn smart_search_supports_currency_terminal_and_snippets() {
+        let snips = snippets::default_snippets();
+
+        let fx = build_search_results("100 usd in mdl", &[], &[], &[], &snips);
+        assert!(!fx.is_empty());
+        assert_eq!(fx[0].category, SearchCategory::Currency);
+        assert!(fx[0].title.contains("MDL"));
+        assert!(fx[0].subtitle.as_deref().unwrap_or("").contains("100 USD"));
+        assert!(matches!(&fx[0].target, SearchTarget::CopyCurrency(v) if v.contains("MDL")));
+
+        let fx_sym = build_search_results("$25 in mdl", &[], &[], &[], &snips);
+        assert_eq!(fx_sym[0].category, SearchCategory::Currency);
+
+        let fx_ron = build_search_results("50 eur to ron", &[], &[], &[], &snips);
+        assert_eq!(fx_ron[0].category, SearchCategory::Currency);
+
+        let term = build_search_results("> git status", &[], &[], &[], &snips);
+        assert_eq!(term.len(), 1);
+        assert_eq!(term[0].category, SearchCategory::Terminal);
+        assert!(
+            matches!(&term[0].target, SearchTarget::RunTerminalCommand(c) if c == "git status")
+        );
+
+        let bare_term = build_search_results(">", &[], &[], &[], &snips);
+        assert_eq!(bare_term.len(), 1);
+        assert_eq!(bare_term[0].category, SearchCategory::Terminal);
+
+        let vault_all = build_search_results("::", &[], &[], &[], &snips);
+        assert_eq!(vault_all.len(), snips.len());
+        assert!(vault_all
+            .iter()
+            .all(|e| e.category == SearchCategory::Snippet));
+
+        let vault_rev = build_search_results(":: review", &[], &[], &[], &snips);
+        assert!(!vault_rev.is_empty());
+        assert_eq!(vault_rev[0].category, SearchCategory::Snippet);
+        assert!(matches!(
+            &vault_rev[0].target,
+            SearchTarget::CopySnippet { title, content }
+            if title == "Code Review" && !content.is_empty()
+        ));
+    }
+
+    #[test]
+    fn dpi_scale_clamps_and_falls_back_to_96() {
+        assert!((scale_from_dpi(0) - 1.0).abs() < 1e-6);
+        assert!((scale_from_dpi(96) - 1.0).abs() < 1e-6);
+        assert!((scale_from_dpi(120) - 1.25).abs() < 1e-6);
+        assert!((scale_from_dpi(144) - 1.5).abs() < 1e-6);
+        assert!((scale_from_dpi(192) - 2.0).abs() < 1e-6);
+        assert!((scale_from_dpi(300) - MAX_DPI_SCALE).abs() < 1e-6);
+        assert!((scale_from_dpi(48) - MIN_DPI_SCALE).abs() < 1e-6);
     }
 
     #[test]

@@ -3,23 +3,24 @@ use crate::theme::{resolve_font_family, Rgba, SurfacePalette};
 use crate::ui::icons::{draw_icon, IconId};
 use crate::win32::d2d::{Canvas, TextAlign};
 use crate::win32::dpi;
+use crate::win32::jumplist::ResumeItem;
 
-use super::indexer::{icon_for_app_name, monogram_for, resolution_scale};
+use super::indexer::{dpi_scale_for_window, icon_for_app_name, monogram_for, scale_from_dpi};
 use super::recent::{relative_age, RecentItem};
 use super::{
-    stats_signature, HitAction, HitRegion, QuickActionId, RectF, RenderConfigSig, SearchEntry, SearchTarget,
-    StartMenuInner,
+    stats_signature, HitAction, HitRegion, HomeFocus, QuickActionId, RectF, RenderConfigSig,
+    SearchEntry, SearchTarget, StartMenuInner, PINNED_COLS,
 };
 
 type Rgba32 = Option<(u32, u32, Vec<u8>)>;
 
 #[derive(Debug, Clone)]
-struct HomeTile {
-    name: String,
-    icon: Option<IconId>,
+pub(super) struct HomeTile {
+    pub(super) name: String,
+    pub(super) icon: Option<IconId>,
     /// Path the shell icon is extracted from (empty for built-in tiles).
-    icon_path: String,
-    action: HitAction,
+    pub(super) icon_path: String,
+    pub(super) action: HitAction,
 }
 
 /// Values shown in the system glance strip.
@@ -31,7 +32,7 @@ struct Glance {
     uptime_secs: u64,
 }
 
-fn build_home_tiles(pinned: &[PinnedApp]) -> Vec<HomeTile> {
+pub(super) fn build_home_tiles(pinned: &[PinnedApp]) -> Vec<HomeTile> {
     let mut tiles: Vec<HomeTile> = pinned
         .iter()
         .take(8)
@@ -84,10 +85,16 @@ impl StartMenuInner {
             keep_awake,
             pinned_len: cfg.taskbar_pinned_apps.len(),
             stats_sig,
+            dpi: self.current_dpi,
+            resume_len: self.resume_items.len(),
         });
 
         let mon = dpi::monitor_from_point(self.win_x + (self.win_w as i32 / 2), self.win_y);
-        let s = resolution_scale(&mon);
+        let s = if self.current_dpi > 0 {
+            scale_from_dpi(self.current_dpi)
+        } else {
+            dpi_scale_for_window(self.hwnd, &mon)
+        };
 
         if self.surface.resize(self.win_w, self.win_h).is_err() {
             return false;
@@ -105,6 +112,8 @@ impl StartMenuInner {
         let scroll_offset = self.scroll_offset;
         let cursor_on = self.cursor_on;
         let hover_pos = self.hover_pos;
+        let home_focus = self.home_focus;
+        let home_idx = self.home_idx;
         let results_snapshot = if is_search {
             self.cached_results.clone()
         } else {
@@ -128,7 +137,9 @@ impl StartMenuInner {
             .iter()
             .enumerate()
             .map(|(i, e)| match &e.target {
-                SearchTarget::LaunchPath { path } if i < scroll_offset + 16 => self.cached_icon(path),
+                SearchTarget::LaunchPath { path } if i < scroll_offset + 16 => {
+                    self.cached_icon(path)
+                }
                 _ => None,
             })
             .collect();
@@ -136,17 +147,44 @@ impl StartMenuInner {
         let recent_icons: Vec<Rgba32> = if is_search {
             Vec::new()
         } else {
-            recent.iter().map(|r| self.cached_type_icon(&r.name)).collect()
+            recent
+                .iter()
+                .map(|r| self.cached_type_icon(&r.name))
+                .collect()
+        };
+        let resume = self.resume_items.clone();
+        let resume_icons: Vec<Rgba32> = if is_search {
+            Vec::new()
+        } else {
+            resume
+                .iter()
+                .map(|r| {
+                    if r.is_folder || r.path.is_empty() {
+                        None
+                    } else {
+                        self.cached_icon(&r.path)
+                    }
+                })
+                .collect()
         };
         let power_armed = self.power_armed.map(|(id, _)| id);
         let _ = keep_awake;
 
-        let mut regions = Vec::with_capacity(32);
+        let mut regions = Vec::with_capacity(40);
         let mut computed_vis_rows = self.visible_search_rows;
+        let drawn_pinned = tiles.len();
+        let mut drawn_recent = 0usize;
+        let mut drawn_resume = 0usize;
 
         let win_w = self.win_w as f32;
         let win_h = self.win_h as f32;
         let engine = self.engine.clone();
+
+        let search_focused = is_search || home_focus == HomeFocus::Search;
+        let pinned_focus = (!is_search && home_focus == HomeFocus::Pinned).then_some(home_idx);
+        let recent_focus = (!is_search && home_focus == HomeFocus::Recent).then_some(home_idx);
+        let resume_focus = (!is_search && home_focus == HomeFocus::Resume).then_some(home_idx);
+        let footer_focus = (!is_search && home_focus == HomeFocus::Footer).then_some(home_idx);
 
         let draw_res = self.surface.draw(&engine, |c| {
             c.clear(Rgba::TRANSPARENT);
@@ -184,6 +222,7 @@ impl StartMenuInner {
                 font,
                 &query_str,
                 is_search,
+                search_focused,
                 cursor_on,
                 hover_pos,
                 &mut regions,
@@ -192,10 +231,10 @@ impl StartMenuInner {
             // --- Footer Geometry (anchored to bottom of card) ---
             let footer_h = 34.0 * s;
             let footer_y = cy + ch - 12.0 * s - footer_h;
-            let body_top = top_y + search_h + 12.0 * s;
+            let body_top = top_y + search_h + 10.0 * s;
             let body_bottom = footer_y - 10.0 * s;
 
-            // --- 2. Body: Default Home Grid + Quick Actions OR Live Search Results ---
+            // --- 2. Body: Default Home Grid + Glance + Recent + Resume OR Live Search Results ---
             if !is_search {
                 let next_y = draw_pinned_grid(
                     c,
@@ -207,26 +246,89 @@ impl StartMenuInner {
                     font,
                     &tiles,
                     &tile_icons,
+                    pinned_focus,
                     hover_pos,
                     &mut regions,
                 );
                 let next_y = draw_glance_strip(
-                    c, inset_x, next_y, inner_w, s, &palette, font, glance, hover_pos, &mut regions,
-                );
-                draw_recent_files(
                     c,
                     inset_x,
                     next_y,
                     inner_w,
-                    body_bottom,
                     s,
                     &palette,
                     font,
-                    &recent,
-                    &recent_icons,
+                    glance,
                     hover_pos,
                     &mut regions,
                 );
+
+                if resume.is_empty() {
+                    let (_, r_count) = draw_recent_files(
+                        c,
+                        inset_x,
+                        next_y,
+                        inner_w,
+                        body_bottom,
+                        s,
+                        &palette,
+                        font,
+                        &recent,
+                        &recent_icons,
+                        recent.len(),
+                        recent_focus,
+                        hover_pos,
+                        &mut regions,
+                    );
+                    drawn_recent = r_count;
+                } else {
+                    let resume_desired = resume.len().min(4);
+                    let resume_ideal_h = 18.0 * s + resume_desired as f32 * 34.0 * s + 8.0 * s;
+                    let after_recent_y = if recent.is_empty() {
+                        next_y
+                    } else {
+                        let left_for_recent = (body_bottom - next_y - resume_ideal_h).max(0.0);
+                        let cap =
+                            ((left_for_recent - 18.0 * s) / (28.0 * s)).floor().max(0.0) as usize;
+                        let recent_cap = cap.clamp(1, 3).min(recent.len());
+                        let recent_limit_y =
+                            (next_y + 18.0 * s + recent_cap as f32 * 28.0 * s).min(body_bottom);
+                        let (end_y, r_count) = draw_recent_files(
+                            c,
+                            inset_x,
+                            next_y,
+                            inner_w,
+                            recent_limit_y,
+                            s,
+                            &palette,
+                            font,
+                            &recent,
+                            &recent_icons,
+                            recent_cap,
+                            recent_focus,
+                            hover_pos,
+                            &mut regions,
+                        );
+                        drawn_recent = r_count;
+                        end_y + 8.0 * s
+                    };
+
+                    drawn_resume = draw_resume_section(
+                        c,
+                        inset_x,
+                        after_recent_y,
+                        inner_w,
+                        body_bottom,
+                        s,
+                        &palette,
+                        font,
+                        &resume,
+                        &resume_icons,
+                        resume_focus,
+                        hover_pos,
+                        &mut regions,
+                    );
+                }
             } else {
                 computed_vis_rows = draw_search_results(
                     c,
@@ -257,12 +359,23 @@ impl StartMenuInner {
                 &palette,
                 font,
                 power_armed,
+                footer_focus,
                 hover_pos,
                 &mut regions,
             );
         });
 
         self.visible_search_rows = computed_vis_rows;
+        self.rendered_pinned_count = drawn_pinned;
+        self.rendered_recent_count = drawn_recent;
+        self.rendered_resume_count = drawn_resume;
+        let focused_len = self.home_section_counts().count_for(self.home_focus);
+        if focused_len == 0 {
+            self.home_focus = HomeFocus::Search;
+            self.home_idx = 0;
+        } else if self.home_idx >= focused_len {
+            self.home_idx = focused_len - 1;
+        }
         self.hit_regions = regions;
 
         if draw_res.is_err() {
@@ -286,14 +399,28 @@ fn draw_search_bar(
     font: &str,
     query_str: &str,
     is_search: bool,
+    search_focused: bool,
     cursor_on: bool,
     hover_pos: Option<(f32, f32)>,
     regions: &mut Vec<HitRegion>,
 ) {
     let search_r = 11.0 * s;
     let search_bg = palette.card.with_alpha((palette.card.a + 0.10).min(0.95));
-    let search_border = palette.border.with_alpha((palette.border.a + 0.08).min(0.45));
-    c.fill_rounded_rect(inset_x, top_y, inner_w, search_h, search_r, search_r, search_bg);
+    let search_border = if search_focused {
+        palette.accent.with_alpha(0.65)
+    } else {
+        palette
+            .border
+            .with_alpha((palette.border.a + 0.08).min(0.45))
+    };
+    let border_w = if search_focused {
+        1.35 * s.max(1.0)
+    } else {
+        1.0
+    };
+    c.fill_rounded_rect(
+        inset_x, top_y, inner_w, search_h, search_r, search_r, search_bg,
+    );
     c.stroke_rounded_rect(
         inset_x,
         top_y,
@@ -301,7 +428,7 @@ fn draw_search_bar(
         search_h,
         search_r,
         search_r,
-        1.0,
+        border_w,
         search_border,
     );
 
@@ -313,7 +440,7 @@ fn draw_search_bar(
         icon_cx,
         icon_cy,
         14.5 * s,
-        if is_search {
+        if is_search || search_focused {
             palette.text_primary
         } else {
             palette.text_secondary
@@ -327,18 +454,18 @@ fn draw_search_bar(
     let font_sz = 13.0 * s;
 
     if query_str.is_empty() {
-        if cursor_on {
+        if cursor_on && search_focused {
             let cur_h = 16.0 * s;
             c.draw_rounded_bar(
                 text_x,
                 icon_cy - cur_h * 0.5,
                 1.6 * s.max(1.0),
                 cur_h,
-                palette.text_primary.with_alpha(0.92),
+                palette.accent,
             );
         }
         c.draw_text(
-            "Search apps, settings · =12*7 · ?web",
+            "Apps, files · =12*7 · >cmd · ::snip",
             text_x + 4.0 * s,
             top_y,
             text_w - 4.0 * s,
@@ -426,6 +553,7 @@ fn draw_pinned_grid(
     font: &str,
     tiles: &[HomeTile],
     tile_icons: &[Rgba32],
+    focused_idx: Option<usize>,
     hover_pos: Option<(f32, f32)>,
     regions: &mut Vec<HitRegion>,
 ) -> f32 {
@@ -440,16 +568,20 @@ fn draw_pinned_grid(
         font,
         10.0 * s,
         true,
-        palette.text_muted,
+        if focused_idx.is_some() {
+            palette.accent
+        } else {
+            palette.text_muted
+        },
         TextAlign::Left,
     );
-    cur_y += 18.0 * s;
+    cur_y += 17.0 * s;
 
-    let cols = 4usize;
+    let cols = PINNED_COLS;
     let tile_gap = 8.0 * s;
     let tile_w = (inner_w - tile_gap * (cols as f32 - 1.0)) / cols as f32;
     let rows = ((tiles.len() + cols - 1) / cols).max(1);
-    let tile_h = if rows > 1 { 53.0 * s } else { 64.0 * s };
+    let tile_h = if rows > 1 { 51.0 * s } else { 62.0 * s };
 
     for (i, tile) in tiles.iter().enumerate() {
         let col = i % cols;
@@ -457,18 +589,20 @@ fn draw_pinned_grid(
         let tx = inset_x + col as f32 * (tile_w + tile_gap);
         let ty = cur_y + row as f32 * (tile_h + tile_gap * 0.75);
         let rect = RectF::new(tx, ty, tile_w, tile_h);
-        let hovered = hover_pos
-            .map(|(x, y)| rect.contains(x, y))
-            .unwrap_or(false);
+        let hovered = hover_pos.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+        let focused = focused_idx == Some(i);
+        let active = hovered || focused;
 
-        let fill = if hovered {
+        let fill = if focused {
+            palette.card_hover.lerp(palette.accent, 0.14)
+        } else if hovered {
             palette.card_hover
         } else {
             palette.card
         };
         let tr = 11.0 * s;
         c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, tr, tr, fill);
-        if hovered {
+        if focused {
             c.stroke_rounded_rect(
                 rect.x,
                 rect.y,
@@ -476,21 +610,23 @@ fn draw_pinned_grid(
                 rect.h,
                 tr,
                 tr,
-                1.0,
-                palette.border,
+                1.75 * s.max(1.0),
+                palette.accent,
             );
+        } else if hovered {
+            c.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, tr, tr, 1.0, palette.border);
         }
 
-        let badge_sz = if rows > 1 { 24.0 * s } else { 28.0 * s };
+        let badge_sz = if rows > 1 { 23.0 * s } else { 27.0 * s };
         let badge_x = rect.x + (rect.w - badge_sz) * 0.5;
-        let badge_y = rect.y + if rows > 1 { 6.0 * s } else { 9.0 * s };
+        let badge_y = rect.y + if rows > 1 { 6.0 * s } else { 8.0 * s };
         let badge_r = 7.5 * s;
-        let badge_bg = if hovered {
+        let badge_bg = if active {
             palette.text_primary.with_alpha(0.14)
         } else {
             palette.text_primary.with_alpha(0.08)
         };
-        let icon_col = if hovered {
+        let icon_col = if active {
             palette.text_primary
         } else {
             palette.text_secondary
@@ -499,7 +635,16 @@ fn draw_pinned_grid(
             // Real application icon (shell), slightly larger than the glyph badge.
             let isz = badge_sz * 1.08;
             let ix = rect.x + (rect.w - isz) * 0.5;
-            c.draw_rgba_bitmap(rgba, *iw, *ih, ix, badge_y - (isz - badge_sz) * 0.5, isz, isz, 0.0);
+            c.draw_rgba_bitmap(
+                rgba,
+                *iw,
+                *ih,
+                ix,
+                badge_y - (isz - badge_sz) * 0.5,
+                isz,
+                isz,
+                0.0,
+            );
         } else if let Some(icon_id) = tile.icon {
             c.fill_rounded_rect(
                 badge_x, badge_y, badge_sz, badge_sz, badge_r, badge_r, badge_bg,
@@ -542,8 +687,8 @@ fn draw_pinned_grid(
             label_h,
             font,
             10.5 * s,
-            false,
-            if hovered {
+            focused,
+            if active {
                 palette.text_primary
             } else {
                 palette.text_secondary
@@ -557,10 +702,7 @@ fn draw_pinned_grid(
         });
     }
 
-    cur_y
-        + rows as f32 * tile_h
-        + (rows.saturating_sub(1) as f32) * (tile_gap * 0.75)
-        + 12.0 * s
+    cur_y + rows as f32 * tile_h + (rows.saturating_sub(1) as f32) * (tile_gap * 0.75) + 10.0 * s
 }
 
 fn gauge_color(palette: &SurfacePalette, pct: f32) -> Rgba {
@@ -602,7 +744,9 @@ fn draw_glance_strip(
 ) -> f32 {
     let h = 34.0 * s;
     let strip = RectF::new(inset_x, start_y, inner_w, h);
-    let hovered = hover_pos.map(|(x, y)| strip.contains(x, y)).unwrap_or(false);
+    let hovered = hover_pos
+        .map(|(x, y)| strip.contains(x, y))
+        .unwrap_or(false);
     let r = 10.0 * s;
     c.fill_rounded_rect(
         strip.x,
@@ -611,7 +755,11 @@ fn draw_glance_strip(
         strip.h,
         r,
         r,
-        if hovered { palette.card_hover } else { palette.card },
+        if hovered {
+            palette.card_hover
+        } else {
+            palette.card
+        },
     );
 
     let cells: [(&str, String, Option<f32>); 4] = [
@@ -624,7 +772,13 @@ fn draw_glance_strip(
     for (i, (label, value, pct)) in cells.iter().enumerate() {
         let cx = strip.x + i as f32 * cell_w;
         if i > 0 {
-            c.fill_rect(cx, strip.y + 8.0 * s, 1.0, strip.h - 16.0 * s, palette.border);
+            c.fill_rect(
+                cx,
+                strip.y + 8.0 * s,
+                1.0,
+                strip.h - 16.0 * s,
+                palette.border,
+            );
         }
         c.draw_text(
             label,
@@ -654,19 +808,36 @@ fn draw_glance_strip(
             let bw = (cell_w - 20.0 * s).max(10.0);
             let by = strip.y + strip.h - 5.5 * s;
             let bh = 2.4 * s;
-            c.fill_rounded_rect(cx + 10.0 * s, by, bw, bh, bh * 0.5, bh * 0.5, palette.text_primary.with_alpha(0.10));
+            c.fill_rounded_rect(
+                cx + 10.0 * s,
+                by,
+                bw,
+                bh,
+                bh * 0.5,
+                bh * 0.5,
+                palette.text_primary.with_alpha(0.10),
+            );
             let fw = bw * (p / 100.0).clamp(0.0, 1.0);
-            c.fill_rounded_rect(cx + 10.0 * s, by, fw, bh, bh * 0.5, bh * 0.5, gauge_color(palette, *p));
+            c.fill_rounded_rect(
+                cx + 10.0 * s,
+                by,
+                fw,
+                bh,
+                bh * 0.5,
+                bh * 0.5,
+                gauge_color(palette, *p),
+            );
         }
     }
     regions.push(HitRegion {
         rect: strip,
         action: HitAction::QuickAction(QuickActionId::TaskManager),
     });
-    start_y + h + 12.0 * s
+    start_y + h + 10.0 * s
 }
 
 /// Recently used files from the shell Recent folder (newest first).
+/// Returns `(next_y, drawn_count)`.
 #[allow(clippy::too_many_arguments)]
 fn draw_recent_files(
     c: &Canvas<'_>,
@@ -679,9 +850,11 @@ fn draw_recent_files(
     font: &str,
     items: &[RecentItem],
     icons: &[Rgba32],
+    max_rows_cap: usize,
+    focused_idx: Option<usize>,
     hover_pos: Option<(f32, f32)>,
     regions: &mut Vec<HitRegion>,
-) {
+) -> (f32, usize) {
     let mut cur_y = start_y;
     c.draw_text(
         "RECENT FILES",
@@ -692,7 +865,11 @@ fn draw_recent_files(
         font,
         10.0 * s,
         true,
-        palette.text_muted,
+        if focused_idx.is_some() {
+            palette.accent
+        } else {
+            palette.text_muted
+        },
         TextAlign::Left,
     );
     // "Show all" opens the shell Recent folder in Explorer.
@@ -708,7 +885,11 @@ fn draw_recent_files(
         font,
         10.0 * s,
         all_hov,
-        if all_hov { palette.text_primary } else { palette.text_muted },
+        if all_hov {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        },
         TextAlign::Right,
     );
     draw_icon(
@@ -717,7 +898,11 @@ fn draw_recent_files(
         all.x + all.w - 5.0 * s,
         all.y + all.h * 0.5,
         9.0 * s,
-        if all_hov { palette.text_primary } else { palette.text_muted },
+        if all_hov {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        },
         1.3,
     );
     regions.push(HitRegion {
@@ -727,35 +912,69 @@ fn draw_recent_files(
     cur_y += 18.0 * s;
 
     if items.is_empty() {
+        let empty_h = (body_bottom - cur_y).clamp(20.0 * s, 50.0 * s);
         c.draw_text(
             "Files you open will show up here",
             inset_x,
             cur_y,
             inner_w,
-            (body_bottom - cur_y).clamp(20.0 * s, 60.0 * s),
+            empty_h,
             font,
             11.0 * s,
             false,
             palette.text_muted,
             TextAlign::Center,
         );
-        return;
+        return (cur_y + empty_h, 0);
     }
 
-    let row_h = 31.0 * s;
-    let max_rows = ((body_bottom - cur_y) / row_h).floor().max(0.0) as usize;
+    let row_h = 28.0 * s;
+    let fit_rows = ((body_bottom - cur_y) / row_h).floor().max(0.0) as usize;
+    let take_rows = fit_rows.min(max_rows_cap).min(items.len());
     let now = std::time::SystemTime::now();
-    for (i, item) in items.iter().take(max_rows).enumerate() {
+    for (i, item) in items.iter().take(take_rows).enumerate() {
         let rect = RectF::new(inset_x, cur_y + i as f32 * row_h, inner_w, row_h);
         let hovered = hover_pos.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
-        if hovered {
-            c.fill_rounded_rect(rect.x, rect.y + 1.0, rect.w, rect.h - 2.0, 8.0 * s, 8.0 * s, palette.card_hover);
+        let focused = focused_idx == Some(i);
+        let r = 8.0 * s;
+        if focused {
+            let fill = palette.card_hover.lerp(palette.accent, 0.12);
+            c.fill_rounded_rect(rect.x, rect.y + 1.0, rect.w, rect.h - 2.0, r, r, fill);
+            c.stroke_rounded_rect(
+                rect.x,
+                rect.y + 1.0,
+                rect.w,
+                rect.h - 2.0,
+                r,
+                r,
+                1.5 * s.max(1.0),
+                palette.accent,
+            );
+            c.draw_rounded_bar(
+                rect.x + 3.0 * s,
+                rect.y + 6.0 * s,
+                2.6 * s.max(2.0),
+                rect.h - 12.0 * s,
+                palette.accent,
+            );
+        } else if hovered {
+            c.fill_rounded_rect(
+                rect.x,
+                rect.y + 1.0,
+                rect.w,
+                rect.h - 2.0,
+                r,
+                r,
+                palette.card_hover,
+            );
         }
-        let icon_sz = 18.0 * s;
-        let ix = rect.x + 8.0 * s;
+        let icon_sz = 17.0 * s;
+        let ix = rect.x + 10.0 * s;
         let iy = rect.y + (rect.h - icon_sz) * 0.5;
         match icons.get(i).and_then(|o| o.as_ref()) {
-            Some((iw, ih, rgba)) => c.draw_rgba_bitmap(rgba, *iw, *ih, ix, iy, icon_sz, icon_sz, 0.0),
+            Some((iw, ih, rgba)) => {
+                c.draw_rgba_bitmap(rgba, *iw, *ih, ix, iy, icon_sz, icon_sz, 0.0)
+            }
             None => draw_icon(
                 c,
                 IconId::Note,
@@ -767,16 +986,16 @@ fn draw_recent_files(
             ),
         }
         let age = relative_age(item.modified, now);
-        let age_w = 66.0 * s;
+        let age_w = 64.0 * s;
         c.draw_text(
             &item.name,
             ix + icon_sz + 9.0 * s,
             rect.y,
-            rect.w - icon_sz - age_w - 26.0 * s,
+            rect.w - icon_sz - age_w - 28.0 * s,
             rect.h,
             font,
             11.5 * s,
-            hovered,
+            hovered || focused,
             palette.text_primary,
             TextAlign::Left,
         );
@@ -789,7 +1008,11 @@ fn draw_recent_files(
             font,
             10.0 * s,
             false,
-            palette.text_muted,
+            if focused {
+                palette.text_secondary
+            } else {
+                palette.text_muted
+            },
             TextAlign::Right,
         );
         regions.push(HitRegion {
@@ -797,6 +1020,179 @@ fn draw_recent_files(
             action: HitAction::OpenRecent(item.path.clone()),
         });
     }
+    (cur_y + take_rows as f32 * row_h, take_rows)
+}
+
+/// "Continuă de unde ai rămas" (recent Explorer folders + Jump List items).
+/// Returns number of rendered items.
+#[allow(clippy::too_many_arguments)]
+fn draw_resume_section(
+    c: &Canvas<'_>,
+    inset_x: f32,
+    start_y: f32,
+    inner_w: f32,
+    body_bottom: f32,
+    s: f32,
+    palette: &SurfacePalette,
+    font: &str,
+    items: &[ResumeItem],
+    icons: &[Rgba32],
+    focused_idx: Option<usize>,
+    hover_pos: Option<(f32, f32)>,
+    regions: &mut Vec<HitRegion>,
+) -> usize {
+    if items.is_empty() || body_bottom - start_y < 42.0 * s {
+        return 0;
+    }
+
+    let mut cur_y = start_y;
+    c.draw_text(
+        "CONTINUĂ DE UNDE AI RĂMAS",
+        inset_x + 2.0 * s,
+        cur_y,
+        inner_w,
+        14.0 * s,
+        font,
+        10.0 * s,
+        true,
+        if focused_idx.is_some() {
+            palette.accent
+        } else {
+            palette.text_muted
+        },
+        TextAlign::Left,
+    );
+    cur_y += 18.0 * s;
+
+    let row_h = 34.0 * s;
+    let max_rows = ((body_bottom - cur_y) / row_h).floor().max(0.0) as usize;
+    let take_rows = max_rows.min(4).min(items.len());
+
+    for (i, item) in items.iter().take(take_rows).enumerate() {
+        let rect = RectF::new(inset_x, cur_y + i as f32 * row_h, inner_w, row_h);
+        let hovered = hover_pos.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+        let focused = focused_idx == Some(i);
+        let active = hovered || focused;
+        let r = 8.5 * s;
+
+        if focused {
+            let fill = palette.card_hover.lerp(palette.accent, 0.12);
+            c.fill_rounded_rect(rect.x, rect.y + 1.0, rect.w, rect.h - 2.0, r, r, fill);
+            c.stroke_rounded_rect(
+                rect.x,
+                rect.y + 1.0,
+                rect.w,
+                rect.h - 2.0,
+                r,
+                r,
+                1.5 * s.max(1.0),
+                palette.accent,
+            );
+            c.draw_rounded_bar(
+                rect.x + 3.0 * s,
+                rect.y + 7.0 * s,
+                2.6 * s.max(2.0),
+                rect.h - 14.0 * s,
+                palette.accent,
+            );
+        } else if hovered {
+            c.fill_rounded_rect(
+                rect.x,
+                rect.y + 1.0,
+                rect.w,
+                rect.h - 2.0,
+                r,
+                r,
+                palette.card_hover,
+            );
+        }
+
+        let badge_sz = 22.0 * s;
+        let bx = rect.x + 10.0 * s;
+        let by = rect.y + (rect.h - badge_sz) * 0.5;
+        let real_icon = icons.get(i).and_then(|o| o.as_ref());
+        if let Some((iw, ih, rgba)) = real_icon {
+            c.draw_rgba_bitmap(rgba, *iw, *ih, bx, by, badge_sz, badge_sz, 0.0);
+        } else {
+            let badge_bg = if active {
+                palette.text_primary.with_alpha(0.14)
+            } else {
+                palette.text_primary.with_alpha(0.08)
+            };
+            c.fill_rounded_rect(bx, by, badge_sz, badge_sz, 6.0 * s, 6.0 * s, badge_bg);
+            let icon_id = if item.is_folder {
+                IconId::Folder
+            } else {
+                icon_for_app_name(&item.subtitle, &item.path).unwrap_or(IconId::Clock)
+            };
+            draw_icon(
+                c,
+                icon_id,
+                bx + badge_sz * 0.5,
+                by + badge_sz * 0.5,
+                badge_sz * 0.58,
+                if active {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                },
+                1.4,
+            );
+        }
+
+        let text_x = bx + badge_sz + 9.0 * s;
+        let text_w = (rect.x + rect.w - text_x - 10.0 * s).max(40.0);
+        if item.subtitle.trim().is_empty() {
+            c.draw_text(
+                &item.title,
+                text_x,
+                rect.y,
+                text_w,
+                rect.h,
+                font,
+                11.5 * s,
+                active,
+                palette.text_primary,
+                TextAlign::Left,
+            );
+        } else {
+            c.draw_text(
+                &item.title,
+                text_x,
+                rect.y + 3.0 * s,
+                text_w,
+                15.0 * s,
+                font,
+                11.5 * s,
+                active,
+                palette.text_primary,
+                TextAlign::Left,
+            );
+            c.draw_text(
+                &item.subtitle,
+                text_x,
+                rect.y + 17.5 * s,
+                text_w,
+                13.0 * s,
+                font,
+                9.5 * s,
+                false,
+                if focused {
+                    palette.text_secondary
+                } else {
+                    palette.text_muted
+                },
+                TextAlign::Left,
+            );
+        }
+
+        regions.push(HitRegion {
+            rect,
+            action: HitAction::OpenResume(i),
+        });
+    }
+
+    take_rows
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -895,9 +1291,7 @@ fn draw_search_results(
             let ry = list_y + slot as f32 * stride;
             let rect = RectF::new(inset_x, ry, row_w, row_h);
             let is_selected = local_i == selected_idx;
-            let hovered = hover_pos
-                .map(|(x, y)| rect.contains(x, y))
-                .unwrap_or(false);
+            let hovered = hover_pos.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
 
             let r = 9.0 * s;
             if is_selected {
@@ -911,7 +1305,9 @@ fn draw_search_results(
                     r,
                     r,
                     1.0,
-                    palette.border.with_alpha((palette.border.a + 0.12).min(0.45)),
+                    palette
+                        .border
+                        .with_alpha((palette.border.a + 0.12).min(0.45)),
                 );
                 // Crisp left selection indicator bar
                 c.draw_rounded_bar(
@@ -975,20 +1371,51 @@ fn draw_search_results(
             }
 
             let title_x = badge_x + badge_sz + 10.0 * s;
-            let tag_w = 54.0 * s;
+            let tag_w = 58.0 * s;
             let title_w = (rect.x + rect.w - title_x - tag_w - 8.0 * s).max(40.0);
-            c.draw_text(
-                &entry.title,
-                title_x,
-                rect.y,
-                title_w,
-                rect.h,
-                font,
-                12.5 * s,
-                is_selected,
-                palette.text_primary,
-                TextAlign::Left,
-            );
+            if let Some(sub) = entry.subtitle.as_deref() {
+                c.draw_text(
+                    &entry.title,
+                    title_x,
+                    rect.y + 4.0 * s,
+                    title_w,
+                    16.0 * s,
+                    font,
+                    12.0 * s,
+                    is_selected,
+                    palette.text_primary,
+                    TextAlign::Left,
+                );
+                c.draw_text(
+                    sub,
+                    title_x,
+                    rect.y + 20.0 * s,
+                    title_w,
+                    14.0 * s,
+                    font,
+                    10.0 * s,
+                    false,
+                    if is_selected {
+                        palette.text_secondary
+                    } else {
+                        palette.text_muted
+                    },
+                    TextAlign::Left,
+                );
+            } else {
+                c.draw_text(
+                    &entry.title,
+                    title_x,
+                    rect.y,
+                    title_w,
+                    rect.h,
+                    font,
+                    12.5 * s,
+                    is_selected,
+                    palette.text_primary,
+                    TextAlign::Left,
+                );
+            }
 
             c.draw_text(
                 entry.category.label(),
@@ -1044,6 +1471,7 @@ fn draw_footer_bar(
     palette: &SurfacePalette,
     font: &str,
     power_armed: Option<QuickActionId>,
+    focused_idx: Option<usize>,
     hover_pos: Option<(f32, f32)>,
     regions: &mut Vec<HitRegion>,
 ) {
@@ -1054,10 +1482,13 @@ fn draw_footer_bar(
         inset_x + inner_w,
         footer_div_y,
         1.0,
-        palette.border.with_alpha((palette.border.a * 0.6).max(0.06)),
+        palette
+            .border
+            .with_alpha((palette.border.a * 0.6).max(0.06)),
     );
 
-    // Right: icon-only power row. Restart / Shut down arm on the first click.
+    // Right: icon-only power row (footer keyboard indices 1..=4).
+    // Restart / Shut down arm on the first click or Enter.
     let power: [(QuickActionId, IconId, &str); 4] = [
         (QuickActionId::LockPc, IconId::Lock, "Lock"),
         (QuickActionId::Sleep, IconId::Moon, "Sleep"),
@@ -1069,21 +1500,36 @@ fn draw_footer_bar(
     let row_w = btn * power.len() as f32 + gap * (power.len() as f32 - 1.0);
     let mut bx = inset_x + inner_w - row_w;
     let mut armed_label: Option<&str> = None;
-    for (id, icon, label) in power {
+    for (p_idx, (id, icon, label)) in power.iter().copied().enumerate() {
         let rect = RectF::new(bx, footer_y, btn, btn);
         let hov = hover_pos.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+        let focused = focused_idx == Some(p_idx + 1);
         let armed = power_armed == Some(id);
         if armed {
             armed_label = Some(label);
         }
         let fill = if armed {
             palette.danger.with_alpha(0.85)
+        } else if focused {
+            palette.card_hover.lerp(palette.accent, 0.14)
         } else if hov {
             palette.card_hover
         } else {
             palette.card
         };
         c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 9.0 * s, 9.0 * s, fill);
+        if focused {
+            c.stroke_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                9.0 * s,
+                9.0 * s,
+                1.75 * s.max(1.0),
+                palette.accent,
+            );
+        }
         draw_icon(
             c,
             icon,
@@ -1092,7 +1538,7 @@ fn draw_footer_bar(
             14.0 * s,
             if armed {
                 Rgba::WHITE
-            } else if hov {
+            } else if hov || focused {
                 palette.text_primary
             } else {
                 palette.text_secondary
@@ -1106,10 +1552,23 @@ fn draw_footer_bar(
         bx += btn + gap;
     }
 
-    // Left: Windows' own Start / All apps, or the confirmation prompt while armed.
+    // Left: Windows' own Start / All apps (footer keyboard index 0), or confirmation prompt while armed.
     let left_w = (inner_w - row_w - 10.0 * s).max(60.0 * s);
     let win_btn = RectF::new(inset_x, footer_y, left_w, footer_h);
+    let win_focused = focused_idx == Some(0);
     if let Some(label) = armed_label {
+        if win_focused {
+            c.stroke_rounded_rect(
+                win_btn.x,
+                win_btn.y,
+                win_btn.w,
+                win_btn.h,
+                9.0 * s,
+                9.0 * s,
+                1.5 * s.max(1.0),
+                palette.accent,
+            );
+        }
         c.draw_text(
             &format!("Click {label} again to confirm"),
             win_btn.x + 4.0 * s,
@@ -1124,7 +1583,16 @@ fn draw_footer_bar(
         );
         return;
     }
-    let win_hov = hover_pos.map(|(x, y)| win_btn.contains(x, y)).unwrap_or(false);
+    let win_hov = hover_pos
+        .map(|(x, y)| win_btn.contains(x, y))
+        .unwrap_or(false);
+    let win_fill = if win_focused {
+        palette.card_hover.lerp(palette.accent, 0.14)
+    } else if win_hov {
+        palette.card_hover
+    } else {
+        palette.card
+    };
     c.fill_rounded_rect(
         win_btn.x,
         win_btn.y,
@@ -1132,10 +1600,34 @@ fn draw_footer_bar(
         win_btn.h,
         9.0 * s,
         9.0 * s,
-        if win_hov { palette.card_hover } else { palette.card },
+        win_fill,
     );
-    let fg = if win_hov { palette.text_primary } else { palette.text_secondary };
-    draw_icon(c, IconId::StartGrid, win_btn.x + 15.0 * s, win_btn.y + win_btn.h * 0.5, 12.5 * s, fg, 1.4);
+    if win_focused {
+        c.stroke_rounded_rect(
+            win_btn.x,
+            win_btn.y,
+            win_btn.w,
+            win_btn.h,
+            9.0 * s,
+            9.0 * s,
+            1.75 * s.max(1.0),
+            palette.accent,
+        );
+    }
+    let fg = if win_hov || win_focused {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    draw_icon(
+        c,
+        IconId::StartGrid,
+        win_btn.x + 15.0 * s,
+        win_btn.y + win_btn.h * 0.5,
+        12.5 * s,
+        fg,
+        1.4,
+    );
     c.draw_text(
         "All apps",
         win_btn.x + 28.0 * s,
@@ -1144,7 +1636,7 @@ fn draw_footer_bar(
         win_btn.h,
         font,
         11.5 * s,
-        false,
+        win_focused,
         fg,
         TextAlign::Left,
     );

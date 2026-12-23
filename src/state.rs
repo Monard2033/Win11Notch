@@ -784,6 +784,18 @@ pub struct SharedState {
     pub send_to_phone_url: Option<String>,
     pub color_picker_result: Option<String>,
     pub keep_awake_active: bool,
+    /// Focus / Do Not Disturb mode (suppresses non-critical Island toast popups).
+    pub dnd_active: bool,
+    /// Optional upcoming local calendar meeting within the next ~15 min: `(title, minutes_until)`.
+    pub upcoming_meeting: Option<(String, i64)>,
+    /// Daily Pomodoro/focus stats (persisted by `services::timer`).
+    pub focus_sessions_today: u32,
+    pub focus_minutes_today: u32,
+    /// 20-20-20 eye-care state.
+    pub eye_care_elapsed_sec: u32,
+    pub eye_care_break_remaining_sec: u32,
+    /// Live search query for Clipboard Pro history filtering.
+    pub clipboard_search: String,
     pub vpn_entries: Vec<VpnEntry>,
     pub network: NetworkStatus,
     pub privacy: PrivacyState,
@@ -795,6 +807,7 @@ pub struct SharedState {
 impl SharedState {
     pub fn new(config: AppConfig) -> Self {
         let keep_awake_active = config.keep_awake_enabled;
+        let dnd_active = config.dnd_active;
         Self {
             config,
             active_tab: IslandTab::Music,
@@ -848,6 +861,13 @@ impl SharedState {
             send_to_phone_url: None,
             color_picker_result: None,
             keep_awake_active,
+            dnd_active,
+            upcoming_meeting: None,
+            focus_sessions_today: 0,
+            focus_minutes_today: 0,
+            eye_care_elapsed_sec: 0,
+            eye_care_break_remaining_sec: 0,
+            clipboard_search: String::new(),
             vpn_entries: Vec::new(),
             network: NetworkStatus::default(),
             privacy: PrivacyState::default(),
@@ -933,7 +953,8 @@ impl SharedState {
         {
             entry.1 = expanded;
         } else {
-            self.island_expanded_by_monitor.push((monitor_key, expanded));
+            self.island_expanded_by_monitor
+                .push((monitor_key, expanded));
         }
         self.island_expanded = self
             .island_expanded_by_monitor
@@ -1125,7 +1146,7 @@ impl SharedState {
             self.notifications.truncate(60);
         }
 
-        if self.config.mirror_notifications {
+        if self.config.mirror_notifications && !self.dnd_active {
             let sub = if body_str.is_empty() {
                 app_str.clone()
             } else {
@@ -1209,8 +1230,7 @@ impl SharedState {
     pub fn expire_notice_if_needed(&mut self) -> bool {
         if let Some(ref notice) = self.active_notice {
             if notice.kind == NoticeKind::Notification
-                && (self.island_hovered
-                    || self.island_hovered_by_monitor.iter().any(|(_, h)| *h))
+                && (self.island_hovered || self.island_hovered_by_monitor.iter().any(|(_, h)| *h))
             {
                 return false;
             }
@@ -1373,7 +1393,11 @@ impl SharedState {
     /// Add a file or folder path to the Files shelf.
     pub fn add_shelf_file(&mut self, path: impl Into<String>) {
         let path_str = path.into();
-        if self.shelf_files.iter().any(|f| f.path.eq_ignore_ascii_case(&path_str)) {
+        if self
+            .shelf_files
+            .iter()
+            .any(|f| f.path.eq_ignore_ascii_case(&path_str))
+        {
             return;
         }
         let p = Path::new(&path_str);
@@ -1415,8 +1439,9 @@ impl SharedState {
         crate::services::files_shelf::save_shelf(&self.shelf_files);
     }
 
-    /// Insert or update an AI Agent live session by `source`, keeping the most recently
-    /// active session at index `0`.
+    /// Insert or update an AI Agent live session keyed by `(source, workspace_hint)` when a
+    /// workspace path is present in `detail`, so parallel instances on different projects remain
+    /// separate cards. Always keeps the most recently active session at index `0`.
     pub fn upsert_agent_session(
         &mut self,
         source: String,
@@ -1426,11 +1451,17 @@ impl SharedState {
         needs_attention: bool,
     ) {
         let now = Instant::now();
-        if let Some(pos) = self
-            .agents
-            .iter()
-            .position(|a| a.source.eq_ignore_ascii_case(&source))
-        {
+        let ws_hint = extract_workspace_hint(&detail);
+        let pos = self.agents.iter().position(|a| {
+            if !a.source.eq_ignore_ascii_case(&source) {
+                return false;
+            }
+            match (&ws_hint, extract_workspace_hint(&a.detail)) {
+                (Some(new_ws), Some(old_ws)) => new_ws.eq_ignore_ascii_case(&old_ws),
+                _ => true,
+            }
+        });
+        if let Some(pos) = pos {
             let mut existing = self.agents.remove(pos);
             existing.status = status.clone();
             existing.detail = detail.clone();
@@ -1450,9 +1481,13 @@ impl SharedState {
                     needs_attention,
                 },
             );
+            if self.agents.len() > 24 {
+                self.agents.truncate(24);
+            }
         }
 
         if self.config.ai_notify_on_finish
+            && !self.dnd_active
             && (needs_attention
                 || status.eq_ignore_ascii_case("finished")
                 || status.eq_ignore_ascii_case("done")
@@ -1466,6 +1501,18 @@ impl SharedState {
         }
         self.dirty_island = true;
         self.dirty_taskbar = true;
+    }
+
+    /// Remove all `finished` / `error` AI agent sessions, keeping active `running` / `waiting` ones.
+    pub fn clear_finished_agents(&mut self) {
+        let before = self.agents.len();
+        self.agents.retain(|a| {
+            a.status.eq_ignore_ascii_case("running") || a.status.eq_ignore_ascii_case("waiting")
+        });
+        if self.agents.len() != before {
+            self.dirty_island = true;
+            self.dirty_taskbar = true;
+        }
     }
 
     /// Auto-transition stale `running` / `waiting` agent sessions to `finished` when no
@@ -1490,6 +1537,27 @@ impl SharedState {
             self.dirty_island = true;
         }
     }
+}
+
+fn extract_workspace_hint(detail: &str) -> Option<String> {
+    for raw in detail.split(|c: char| matches!(c, '|' | ';' | '\n' | '\r' | ',')) {
+        let s = raw.trim().trim_matches('"');
+        let bytes = s.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            let p = Path::new(s);
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                let n = name.trim();
+                if !n.is_empty() {
+                    return Some(n.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn detect_hex_color(s: &str) -> Option<String> {
@@ -1587,8 +1655,14 @@ mod tests {
     fn normalizes_chat_previews_and_dot_runs() {
         assert_eq!(normalize_notification_text("joc-ul....."), "joc-ul");
         assert_eq!(normalize_notification_text("a...b"), "a…b");
-        assert_eq!(normalize_notification_text("line1\r\nline2"), "line1\nline2");
-        assert_eq!(normalize_notification_text("too    many   spaces"), "too many spaces");
+        assert_eq!(
+            normalize_notification_text("line1\r\nline2"),
+            "line1\nline2"
+        );
+        assert_eq!(
+            normalize_notification_text("too    many   spaces"),
+            "too many spaces"
+        );
         assert_eq!(normalize_notification_text("end…"), "end");
     }
 
@@ -1632,7 +1706,12 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let mut s = SharedState::new(AppConfig::default());
-        s.push_notification("Telegram", "Team Chat", "Long message body", NoticeKind::Notification);
+        s.push_notification(
+            "Telegram",
+            "Team Chat",
+            "Long message body",
+            NoticeKind::Notification,
+        );
         assert!(s.active_notice.is_some());
 
         // Force notice past its expiration deadline
@@ -1675,7 +1754,10 @@ mod tests {
             make_item("Antigravity", "Build", "Release ready", "09:42"),
         ]);
 
-        assert!(s.active_notice.is_none(), "seeding history must NOT pop active_notice");
+        assert!(
+            s.active_notice.is_none(),
+            "seeding history must NOT pop active_notice"
+        );
         assert!(s.dirty_island);
         assert_eq!(s.notifications.len(), 2);
         assert_eq!(s.notifications[0].app, "Telegram");

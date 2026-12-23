@@ -1,4 +1,4 @@
-## Win11Notch v0.6.0
+## Win11Notch v0.7.0
 
 Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,23 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ---
 
-### What's New in v0.6.0
+### What's New in v0.7.0
+
+- **Taffy Flexbox / CSS Grid Layout Engine (`src/ui/layout.rs`, `Cargo.toml`):**
+  - Added pure-Rust `taffy = "0.7"` CSS Flexbox & Grid layout bridge over Direct2D for crisp, overlap-free UI layout across Island tabs and controls.
+- **New Productivity Services (`src/services/`):**
+  - **Calendar (`calendar.rs`):** ICS event parsing (timed & all-day events, upcoming window filtering) integrated with the taskbar calendar popup grid.
+  - **Smart Clipboard (`clipboard_smart.rs`):** Auto-detection and transforms for Base64, URL encoding, JSON, HEX colors, URLs/emails, Unix timestamps, and file path separators.
+  - **Currency Converter (`currency.rs`):** Fast currency conversion directly in Start Menu smart search (supports symbols and compact queries).
+  - **Git Context (`git_context.rs`):** Repository branch/status detection and agent context prompt builder.
+  - **Snippets (`snippets.rs`):** Persistent trigger-ranked text snippets with smart search support.
+  - **Virtual Desktops (`virtual_desktop.rs`):** Live Windows virtual desktop indexing and sliding taskbar range indicator.
+  - **Window Snap (`window_snap.rs`):** Left/right half, center focus, and maximize layout calculations clamped to the live work area.
+- **Island, Taskbar, Start Menu & Jump List Upgrades (`src/ui/`, `src/win32/jumplist.rs`):**
+  - Refreshed icons, Island primary/secondary tabs, Settings sections, gamer overlay, Start Menu keyboard/touchpad navigation (`Tab`, arrow keys, horizontal wheel), taskbar pinned-app drag reordering, network speed formatting, and Jump List recent-item deduplication.
+  - Expanded unit test suite to **111 passing tests**.
+
+### Previous Highlights (v0.6.0)
 
 - **Live Call Pill & Notifications Call Strip (`src/services/privacy.rs`, `src/ui/island/`):**
   - Known calling apps (Telegram, Viber, Teams, Skype, WhatsApp, Discord, Zoom, etc.) actively capturing the microphone now display a live call pill with elapsed duration in the collapsed notch.

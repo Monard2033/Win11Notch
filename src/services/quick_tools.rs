@@ -79,7 +79,12 @@ pub fn pick_color_and_notify(state: &AppState) -> Option<String> {
     if let Ok(mut s) = state.lock() {
         s.color_picker_result = Some(hex.clone());
         s.add_clipboard_item(hex.clone(), false);
-        s.push_notice("Color Picked", format!("{hex} copied"), None, NoticeKind::Clipboard);
+        s.push_notice(
+            "Color Picked",
+            format!("{hex} copied"),
+            None,
+            NoticeKind::Clipboard,
+        );
         s.dirty_island = true;
     }
     Some(hex)
@@ -92,6 +97,134 @@ pub fn trigger_screenshot_snip() {
             HWND::default(),
             w!("open"),
             w!("ms-screenclip:"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Toggle native Windows screen recording (Xbox Game Bar `Win+Alt+R`).
+pub fn trigger_screen_recorder() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VK_LMENU, VK_LWIN,
+    };
+    const VK_R: u16 = 0x52;
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_LWIN.0, false),
+        key(VK_LMENU.0, false),
+        key(VK_R, false),
+        key(VK_R, true),
+        key(VK_LMENU.0, true),
+        key(VK_LWIN.0, true),
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Toggle Windows Mobile Hotspot in the background if supported, otherwise open its Settings page.
+pub fn toggle_mobile_hotspot() {
+    std::thread::spawn(|| {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = r#"
+try {
+    $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+    if (-not $profile) { exit 2 }
+    $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
+    if ($mgr.TetheringOperationalState -eq 'On') {
+        $null = $mgr.StopTetheringAsync()
+    } else {
+        $null = $mgr.StartTetheringAsync()
+    }
+    exit 0
+} catch {
+    exit 1
+}
+"#;
+        let ok = Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            unsafe {
+                let _ = ShellExecuteW(
+                    HWND::default(),
+                    w!("open"),
+                    w!("ms-settings:network-mobilehotspot"),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        }
+    });
+}
+
+/// Archive a file or directory into a `.zip` file placed right beside it.
+/// Returns the created zip path on success.
+pub fn archive_path_to_zip(source_path: &str) -> Result<String, String> {
+    let src = Path::new(source_path);
+    if !src.exists() {
+        return Err("Source file or folder does not exist".to_string());
+    }
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src
+        .file_stem()
+        .or_else(|| src.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let mut dest = parent.join(format!("{stem}.zip"));
+    let mut n = 1u32;
+    while dest.exists() && n < 100 {
+        dest = parent.join(format!("{stem}_{n}.zip"));
+        n += 1;
+    }
+    let src_esc = source_path.replace('\'', "''");
+    let dest_str = dest.to_string_lossy().into_owned();
+    let dest_esc = dest_str.replace('\'', "''");
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let cmd = format!(
+        "Compress-Archive -LiteralPath '{src_esc}' -DestinationPath '{dest_esc}' -CompressionLevel Optimal -Force"
+    );
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Failed to invoke archiver: {e}"))?;
+    if status.success() {
+        Ok(dest_str)
+    } else {
+        Err("Compress-Archive failed".to_string())
+    }
+}
+
+/// Open a URL or `mailto:` URI using the default Windows handler.
+pub fn open_shell_uri(uri: &str) {
+    let w: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(w.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
@@ -245,8 +378,7 @@ pub fn probe_obs_websocket(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
-const RUN_SUBKEY: windows::core::PCWSTR =
-    w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_SUBKEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: windows::core::PCWSTR = w!("Win11Notch");
 const LEGACY_RUN_VALUE_NAME: windows::core::PCWSTR = w!("NotchMonard");
 const STARTUP_TASK_NAME: &str = "Win11Notch";

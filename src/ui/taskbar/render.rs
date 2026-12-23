@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::ops::Range;
 
+use chrono::{Datelike, NaiveDate, TimeDelta};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -10,6 +12,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::PrintWindow;
 
 use crate::config::{AppConfig, IslandAlignment, IslandShape, TaskbarLayout, TaskbarPosition};
+use crate::services::calendar::CalendarEvent;
+use crate::services::virtual_desktop::VirtualDesktopInfo;
 use crate::state::{BackgroundApp, InputLang, NetworkKind, NetworkStatus};
 use crate::theme::{Rgba, SurfacePalette};
 use crate::ui::icons::{draw_icon, IconId};
@@ -17,9 +21,11 @@ use crate::win32::d2d::{Canvas, NotchEdge, TextAlign};
 
 use super::geometry::{
     bar_corner_radius, taskbar_res_scale, HorizDockMetrics, VertDockMetrics, APPS_PANEL_CELL,
-    APPS_PANEL_COLS, APPS_PANEL_GAP, APPS_PANEL_MAX,
+    APPS_PANEL_COLS, APPS_PANEL_GAP, APPS_PANEL_MAX, MAX_VDESKTOP_PILLS,
 };
-use super::{DisplayApp, HitRegion, HitTarget, RectF, SPLIT_GAP_W};
+use super::{
+    CalendarHitRegion, CalendarHitTarget, DisplayApp, HitRegion, HitTarget, RectF, SPLIT_GAP_W,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_top_bar(
@@ -42,6 +48,8 @@ pub(super) fn draw_top_bar(
     time_str: &str,
     date_str: &str,
     island_w: f32,
+    vdesktop: VirtualDesktopInfo,
+    pinned_drag_src: Option<usize>,
     apps_panel_open: bool,
     hover_pos: Option<(f32, f32)>,
     snap_preview: Option<TaskbarPosition>,
@@ -82,8 +90,28 @@ pub(super) fn draw_top_bar(
         let pill_r = (10.0 * s).min(bar.h * 0.5);
         if cfg.taskbar_style == IslandShape::Notch {
             let sh_r = (8.0 * s).min(bar.h * 0.3);
-            c.fill_notch_path(lw.x, lw.y, lw.w, lw.h, sh_r, pill_r, NotchEdge::Top, p.bg, Some((1.0, border_col)));
-            c.fill_notch_path(rw.x, rw.y, rw.w, rw.h, sh_r, pill_r, NotchEdge::Top, p.bg, Some((1.0, border_col)));
+            c.fill_notch_path(
+                lw.x,
+                lw.y,
+                lw.w,
+                lw.h,
+                sh_r,
+                pill_r,
+                NotchEdge::Top,
+                p.bg,
+                Some((1.0, border_col)),
+            );
+            c.fill_notch_path(
+                rw.x,
+                rw.y,
+                rw.w,
+                rw.h,
+                sh_r,
+                pill_r,
+                NotchEdge::Top,
+                p.bg,
+                Some((1.0, border_col)),
+            );
         } else {
             c.fill_rounded_rect(lw.x, lw.y, lw.w, lw.h, pill_r, pill_r, p.bg);
             c.stroke_rounded_rect(
@@ -159,11 +187,6 @@ pub(super) fn draw_top_bar(
     });
     x += btn_sz + 6.0;
 
-    // Subtle divider
-    let div_h = (bar.h * 0.56).clamp(18.0, 48.0);
-    c.fill_rect(x, cy - div_h * 0.5, 1.0, div_h, p.border);
-    x += 9.0;
-
     let clock_w = if bar.h >= 40.0 {
         m.clock_w
     } else {
@@ -189,6 +212,28 @@ pub(super) fn draw_top_bar(
     } else {
         bar.x + bar.w - right_reserve
     };
+
+    // Virtual Desktop pills (`1 · 2 · 3`) when multiple desktops exist
+    if vdesktop.count > 1 {
+        x = draw_vdesktop_pills(
+            c,
+            p,
+            font,
+            x,
+            cy,
+            &m,
+            max_app_right,
+            vdesktop,
+            hover_pos,
+            regions,
+        );
+    }
+
+    // Subtle divider
+    let div_h = (bar.h * 0.56).clamp(18.0, 48.0);
+    c.fill_rect(x, cy - div_h * 0.5, 1.0, div_h, p.border);
+    x += 9.0;
+
     let slot_sz = m.slot_sz;
     let slot_pitch = m.slot_pitch;
     for app in apps {
@@ -196,9 +241,20 @@ pub(super) fn draw_top_bar(
             break;
         }
         let slot = RectF::new(x, cy - slot_sz * 0.5, slot_sz, slot_sz);
-        draw_app_slot(c, p, font, slot, app, is_hovered(hover_pos, slot), false, true);
+        let is_drag_src = app.pinned_idx.is_some() && app.pinned_idx == pinned_drag_src;
+        draw_app_slot(
+            c,
+            p,
+            font,
+            slot,
+            app,
+            is_hovered(hover_pos, slot),
+            false,
+            true,
+            is_drag_src,
+        );
         let tip = if app.is_pinned {
-            format!("{} (Right-click: Jump List)", app.title)
+            format!("{} (Drag: reorder · Right-click: Jump List)", app.title)
         } else {
             format!("{} (Right-click: Jump List)", app.title)
         };
@@ -209,6 +265,7 @@ pub(super) fn draw_top_bar(
                 exe_path: app.exe_path.clone(),
                 name: app.name.clone(),
                 is_pinned: app.is_pinned,
+                pinned_idx: app.pinned_idx,
                 group: app.group.clone(),
             },
             tooltip: Some(tip),
@@ -227,13 +284,7 @@ pub(super) fn draw_top_bar(
             right_wing.h,
         );
         if is_hovered(hover_pos, strip) {
-            c.fill_rect(
-                strip.x,
-                strip.y,
-                strip.w,
-                strip.h,
-                p.ink(0.12),
-            );
+            c.fill_rect(strip.x, strip.y, strip.w, strip.h, p.ink(0.12));
         }
         c.fill_rect(
             strip.x,
@@ -296,7 +347,7 @@ pub(super) fn draw_top_bar(
         regions.push(HitRegion {
             rect: clock_rect,
             target: HitTarget::ClockDate,
-            tooltip: Some("Clock & Timer (Right-click: Calendar)".to_string()),
+            tooltip: Some("Calendar & Events (Right-click: Action Center)".to_string()),
         });
         rx -= clock_w + 6.0;
     }
@@ -320,7 +371,15 @@ pub(super) fn draw_top_bar(
         let bw = battery_width(c, font, &m);
         let bat_rect = RectF::new(rx - bw, cy - btn_sz * 0.5, bw, btn_sz);
         if bat_rect.x >= min_right_x {
-            draw_battery_button(c, p, font, bat_rect, pct, charging, is_hovered(hover_pos, bat_rect));
+            draw_battery_button(
+                c,
+                p,
+                font,
+                bat_rect,
+                pct,
+                charging,
+                is_hovered(hover_pos, bat_rect),
+            );
             regions.push(HitRegion {
                 rect: bat_rect,
                 target: HitTarget::Battery,
@@ -351,13 +410,24 @@ pub(super) fn draw_top_bar(
         let lw = lang_width(c, font, &m, &extras.lang);
         let lang_rect = RectF::new(rx - lw, cy - btn_sz * 0.5, lw, btn_sz);
         if lang_rect.x >= min_right_x {
-            draw_lang_button(c, p, font, lang_rect, &extras.lang, is_hovered(hover_pos, lang_rect));
+            draw_lang_button(
+                c,
+                p,
+                font,
+                lang_rect,
+                &extras.lang,
+                is_hovered(hover_pos, lang_rect),
+            );
             regions.push(HitRegion {
                 rect: lang_rect,
                 target: HitTarget::InputLang,
                 tooltip: Some(format!(
                     "{} (Click: switch layout · Win+Space)",
-                    if extras.lang.name.is_empty() { &extras.lang.code } else { &extras.lang.name }
+                    if extras.lang.name.is_empty() {
+                        &extras.lang.code
+                    } else {
+                        &extras.lang.name
+                    }
                 )),
             });
             rx -= lw + 4.0;
@@ -367,7 +437,13 @@ pub(super) fn draw_top_bar(
     // 6. Expandable open-apps panel (with the Windows Settings shortcut)
     let apps_btn = RectF::new(rx - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
     if apps_btn.x >= min_right_x {
-        draw_apps_button(c, p, apps_btn, apps_panel_open, is_hovered(hover_pos, apps_btn));
+        draw_apps_button(
+            c,
+            p,
+            apps_btn,
+            apps_panel_open,
+            is_hovered(hover_pos, apps_btn),
+        );
         regions.push(HitRegion {
             rect: apps_btn,
             target: HitTarget::ToggleAppsPanel,
@@ -395,6 +471,8 @@ pub(super) fn draw_horizontal_dock(
     net: &NetworkStatus,
     time_str: &str,
     date_str: &str,
+    vdesktop: VirtualDesktopInfo,
+    pinned_drag_src: Option<usize>,
     apps_panel_open: bool,
     hover_pos: Option<(f32, f32)>,
     snap_preview: Option<TaskbarPosition>,
@@ -472,11 +550,7 @@ pub(super) fn draw_horizontal_dock(
     });
     x += m.btn_sz + 6.0;
 
-    let div_h = (bar.h * 0.56).clamp(18.0, 48.0);
-    c.fill_rect(x, cy - div_h * 0.5, 1.0, div_h, p.border);
-    x += 8.0;
-
-    // Reserve right side controls first so we know exact space for apps
+    // Reserve right side controls first so we know exact space for pills + apps
     let mut right_needed = m.bell_w
         + 4.0
         + m.clock_w
@@ -497,12 +571,42 @@ pub(super) fn draw_horizontal_dock(
     }
     let max_app_right = (bar.x + bar.w - right_needed).max(x + m.slot_pitch);
 
+    if vdesktop.count > 1 {
+        x = draw_vdesktop_pills(
+            c,
+            p,
+            font,
+            x,
+            cy,
+            &m,
+            max_app_right,
+            vdesktop,
+            hover_pos,
+            regions,
+        );
+    }
+
+    let div_h = (bar.h * 0.56).clamp(18.0, 48.0);
+    c.fill_rect(x, cy - div_h * 0.5, 1.0, div_h, p.border);
+    x += 8.0;
+
     for app in apps {
         if x + m.slot_sz > max_app_right {
             break;
         }
         let slot = RectF::new(x, cy - m.slot_sz * 0.5, m.slot_sz, m.slot_sz);
-        draw_app_slot(c, p, font, slot, app, is_hovered(hover_pos, slot), false, false);
+        let is_drag_src = app.pinned_idx.is_some() && app.pinned_idx == pinned_drag_src;
+        draw_app_slot(
+            c,
+            p,
+            font,
+            slot,
+            app,
+            is_hovered(hover_pos, slot),
+            false,
+            false,
+            is_drag_src,
+        );
         regions.push(HitRegion {
             rect: slot,
             target: HitTarget::AppItem {
@@ -510,6 +614,7 @@ pub(super) fn draw_horizontal_dock(
                 exe_path: app.exe_path.clone(),
                 name: app.name.clone(),
                 is_pinned: app.is_pinned,
+                pinned_idx: app.pinned_idx,
                 group: app.group.clone(),
             },
             tooltip: Some(app.title.clone()),
@@ -523,13 +628,7 @@ pub(super) fn draw_horizontal_dock(
         let strip_w = m.strip_w;
         let strip = RectF::new(bar.x + bar.w - strip_w, bar.y, strip_w, bar.h);
         if is_hovered(hover_pos, strip) {
-            c.fill_rect(
-                strip.x,
-                strip.y,
-                strip.w,
-                strip.h,
-                p.ink(0.12),
-            );
+            c.fill_rect(strip.x, strip.y, strip.w, strip.h, p.ink(0.12));
         }
         c.fill_rect(
             strip.x,
@@ -581,7 +680,7 @@ pub(super) fn draw_horizontal_dock(
         regions.push(HitRegion {
             rect: clock,
             target: HitTarget::ClockDate,
-            tooltip: Some("Clock & Timer".to_string()),
+            tooltip: Some("Calendar & Events (Right-click: Action Center)".to_string()),
         });
         rx -= m.clock_w + 6.0;
     }
@@ -625,7 +724,13 @@ pub(super) fn draw_horizontal_dock(
 
     let apps_btn = RectF::new(rx - m.btn_sz, cy - m.btn_sz * 0.5, m.btn_sz, m.btn_sz);
     if apps_btn.x >= min_rx {
-        draw_apps_button(c, p, apps_btn, apps_panel_open, is_hovered(hover_pos, apps_btn));
+        draw_apps_button(
+            c,
+            p,
+            apps_btn,
+            apps_panel_open,
+            is_hovered(hover_pos, apps_btn),
+        );
         regions.push(HitRegion {
             rect: apps_btn,
             target: HitTarget::ToggleAppsPanel,
@@ -696,6 +801,7 @@ pub(super) fn draw_vertical_dock(
     net: &NetworkStatus,
     time_str: &str,
     date_str: &str,
+    pinned_drag_src: Option<usize>,
     hover_pos: Option<(f32, f32)>,
     snap_preview: Option<TaskbarPosition>,
     regions: &mut Vec<HitRegion>,
@@ -802,7 +908,18 @@ pub(super) fn draw_vertical_dock(
             break;
         }
         let slot = RectF::new(cx - m.slot_sz * 0.5, y, m.slot_sz, m.slot_sz);
-        draw_app_slot(c, p, font, slot, app, is_hovered(hover_pos, slot), true, !is_right);
+        let is_drag_src = app.pinned_idx.is_some() && app.pinned_idx == pinned_drag_src;
+        draw_app_slot(
+            c,
+            p,
+            font,
+            slot,
+            app,
+            is_hovered(hover_pos, slot),
+            true,
+            !is_right,
+            is_drag_src,
+        );
         regions.push(HitRegion {
             rect: slot,
             target: HitTarget::AppItem {
@@ -810,6 +927,7 @@ pub(super) fn draw_vertical_dock(
                 exe_path: app.exe_path.clone(),
                 name: app.name.clone(),
                 is_pinned: app.is_pinned,
+                pinned_idx: app.pinned_idx,
                 group: app.group.clone(),
             },
             tooltip: Some(app.title.clone()),
@@ -823,13 +941,7 @@ pub(super) fn draw_vertical_dock(
         let strip_h = m.strip_h;
         let strip = RectF::new(bar.x, bar.y + bar.h - strip_h, bar.w, strip_h);
         if is_hovered(hover_pos, strip) {
-            c.fill_rect(
-                strip.x,
-                strip.y,
-                strip.w,
-                strip.h,
-                p.ink(0.12),
-            );
+            c.fill_rect(strip.x, strip.y, strip.w, strip.h, p.ink(0.12));
         }
         c.fill_rect(
             strip.x + 6.0,
@@ -869,15 +981,7 @@ pub(super) fn draw_vertical_dock(
     let clock = RectF::new(cx - m.clock_w * 0.5, by - m.clock_h, m.clock_w, m.clock_h);
     if clock.y >= min_by {
         if is_hovered(hover_pos, clock) {
-            c.fill_rounded_rect(
-                clock.x,
-                clock.y,
-                clock.w,
-                clock.h,
-                8.0,
-                8.0,
-                p.card_hover,
-            );
+            c.fill_rounded_rect(clock.x, clock.y, clock.w, clock.h, 8.0, 8.0, p.card_hover);
         }
         let time_fs = (m.clock_w * 0.25).clamp(9.5, 19.0);
         let date_fs = (m.clock_w * 0.19).clamp(8.0, 15.5);
@@ -910,7 +1014,7 @@ pub(super) fn draw_vertical_dock(
         regions.push(HitRegion {
             rect: clock,
             target: HitTarget::ClockDate,
-            tooltip: Some("Clock & Timer".to_string()),
+            tooltip: Some("Calendar & Events (Right-click: Action Center)".to_string()),
         });
         by -= m.clock_h + 4.0;
     }
@@ -1086,7 +1190,11 @@ fn draw_drag_grip(
     if hovered {
         c.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0, 6.0, p.card_hover);
     }
-    let col = if hovered { p.text_primary } else { p.text_muted };
+    let col = if hovered {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
     let icon_sz = (r.w.min(r.h) * 0.65).clamp(12.0, 26.0);
@@ -1101,7 +1209,11 @@ fn draw_start_button(c: &Canvas<'_>, p: &SurfacePalette, r: RectF, hovered: bool
         p.card.with_alpha(p.card.a * 0.65)
     };
     c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, bg);
-    let col = if hovered && !p.is_light { Rgba::WHITE } else { p.text_primary };
+    let col = if hovered && !p.is_light {
+        Rgba::WHITE
+    } else {
+        p.text_primary
+    };
     let icon_sz = (r.w.min(r.h) * 0.58).clamp(14.0, 36.0);
     draw_icon(
         c,
@@ -1124,19 +1236,24 @@ fn draw_app_slot(
     hovered: bool,
     vertical: bool,
     indicator_on_inner: bool,
+    drag_source: bool,
 ) {
     let slot_min = r.w.min(r.h);
     let rad = (slot_min * 0.26).clamp(6.0, 14.0);
-    if app.is_active {
-        c.fill_rounded_rect(
-            r.x,
-            r.y,
-            r.w,
-            r.h,
+    if drag_source {
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.accent.with_alpha(0.18));
+        c.stroke_rounded_rect(
+            r.x + 0.75,
+            r.y + 0.75,
+            r.w - 1.5,
+            r.h - 1.5,
             rad,
             rad,
-            p.ink(0.12),
+            1.4,
+            p.accent.with_alpha(0.85),
         );
+    } else if app.is_active {
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.ink(0.12));
         c.stroke_rounded_rect(
             r.x + 0.5,
             r.y + 0.5,
@@ -1148,15 +1265,7 @@ fn draw_app_slot(
             p.ink(0.18),
         );
     } else if hovered {
-        c.fill_rounded_rect(
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            rad,
-            rad,
-            p.ink(0.16),
-        );
+        c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.ink(0.16));
         c.stroke_rounded_rect(
             r.x + 0.5,
             r.y + 0.5,
@@ -1179,7 +1288,11 @@ fn draw_app_slot(
     let mut ix = r.x + (r.w - icon_size) * 0.5;
     let mut iy = r.y + (r.h - icon_size) * 0.5;
     if vertical {
-        ix += if indicator_on_inner { pill_nudge } else { -pill_nudge };
+        ix += if indicator_on_inner {
+            pill_nudge
+        } else {
+            -pill_nudge
+        };
     } else {
         iy -= pill_nudge;
     }
@@ -1189,14 +1302,12 @@ fn draw_app_slot(
         c.draw_rgba_bitmap(rgba, iw, ih, ix, iy, icon_size, icon_size, 0.0);
     } else {
         // Fallback crisp monochrome monogram pill
-        let badge_col = if app.is_active {
-            p.ink(0.18)
-        } else {
-            p.card
-        };
+        let badge_col = if app.is_active { p.ink(0.18) } else { p.card };
         let badge_r = (icon_size * 0.24).clamp(4.0, 12.0);
         c.fill_rounded_rect(ix, iy, icon_size, icon_size, badge_r, badge_r, badge_col);
-        c.stroke_rounded_rect(ix, iy, icon_size, icon_size, badge_r, badge_r, 1.0, p.border);
+        c.stroke_rounded_rect(
+            ix, iy, icon_size, icon_size, badge_r, badge_r, 1.0, p.border,
+        );
         let initial: String = app
             .name
             .chars()
@@ -1228,9 +1339,28 @@ fn draw_app_slot(
         let bw = if label.len() > 1 { bh * 1.45 } else { bh };
         let bx = (ix + icon_size - bw * 0.62).min(r.x + r.w - bw);
         let by = (iy - bh * 0.30).max(r.y);
-        c.fill_rounded_rect(bx - 1.2, by - 1.2, bw + 2.4, bh + 2.4, (bh + 2.4) * 0.5, (bh + 2.4) * 0.5, p.bg);
+        c.fill_rounded_rect(
+            bx - 1.2,
+            by - 1.2,
+            bw + 2.4,
+            bh + 2.4,
+            (bh + 2.4) * 0.5,
+            (bh + 2.4) * 0.5,
+            p.bg,
+        );
         c.fill_rounded_rect(bx, by, bw, bh, bh * 0.5, bh * 0.5, p.accent);
-        c.draw_text(&label, bx, by, bw, bh, font, (bh * 0.66).clamp(8.0, 12.0), true, Rgba::WHITE, TextAlign::Center);
+        c.draw_text(
+            &label,
+            bx,
+            by,
+            bw,
+            bh,
+            font,
+            (bh * 0.66).clamp(8.0, 12.0),
+            true,
+            Rgba::WHITE,
+            TextAlign::Center,
+        );
     }
 
     // NotchPixel-style pill indicator: bright white for active foreground, soft dim grey for running background
@@ -1523,7 +1653,15 @@ pub(super) fn draw_apps_panel(
     );
     let close_hov = is_hovered(hover_pos, close);
     if close_hov {
-        c.fill_rounded_rect(close.x, close.y, close.w, close.h, 6.0 * s, 6.0 * s, p.card_hover);
+        c.fill_rounded_rect(
+            close.x,
+            close.y,
+            close.w,
+            close.h,
+            6.0 * s,
+            6.0 * s,
+            p.card_hover,
+        );
     }
     draw_icon(
         c,
@@ -1531,7 +1669,11 @@ pub(super) fn draw_apps_panel(
         close.x + close.w * 0.5,
         close.y + close.h * 0.5,
         10.0 * s,
-        if close_hov { p.text_primary } else { p.text_muted },
+        if close_hov {
+            p.text_primary
+        } else {
+            p.text_muted
+        },
         1.5,
     );
     regions.push(HitRegion {
@@ -1570,7 +1712,15 @@ pub(super) fn draw_apps_panel(
         );
         let hov = is_hovered(hover_pos, cell);
         if hov {
-            c.fill_rounded_rect(cell.x, cell.y, cell.w, cell.h, 9.0 * s, 9.0 * s, p.card_hover);
+            c.fill_rounded_rect(
+                cell.x,
+                cell.y,
+                cell.w,
+                cell.h,
+                9.0 * s,
+                9.0 * s,
+                p.card_hover,
+            );
         }
         let icon_sz = 22.0 * s;
         let ix = cell.x + (cell.w - icon_sz) * 0.5;
@@ -1626,16 +1776,7 @@ pub(super) fn draw_apps_panel(
         8.0 * s,
         if hov { p.card_hover } else { p.card },
     );
-    c.stroke_rounded_rect(
-        btn.x,
-        btn.y,
-        btn.w,
-        btn.h,
-        8.0 * s,
-        8.0 * s,
-        1.0,
-        p.border,
-    );
+    c.stroke_rounded_rect(btn.x, btn.y, btn.w, btn.h, 8.0 * s, 8.0 * s, 1.0, p.border);
     draw_icon(
         c,
         IconId::Gear,
@@ -1707,7 +1848,7 @@ fn draw_rotate_button(
 
 fn network_tooltip(net: &NetworkStatus) -> String {
     format!(
-        "{} (Click: Networks · Right-click: Network settings)",
+        "{} (Click: Networks · Right-click: Menu & VPN)",
         crate::services::network::describe(net)
     )
 }
@@ -1726,7 +1867,11 @@ fn draw_network_button(
     if hovered {
         c.fill_rounded_rect(r.x, r.y, r.w, r.h, rad, rad, p.card_hover);
     }
-    let on = if hovered { p.text_primary } else { p.text_secondary };
+    let on = if hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
     let off = on.with_alpha(0.25);
     let sz = tray_icon_px(r);
     let stroke = (sz * 0.095).clamp(1.25, 2.2);
@@ -2101,16 +2246,7 @@ pub(super) fn draw_window_preview_card(
         let t_w = card_w - 12.0 * s;
         let t_h = card_h - hdr_h - 8.0 * s;
         c.draw_rgba_bitmap(rgba, *tw, *th, tx, ty, t_w, t_h, 6.0 * s);
-        c.stroke_rounded_rect(
-            tx,
-            ty,
-            t_w,
-            t_h,
-            6.0 * s,
-            6.0 * s,
-            0.8,
-            p.ink(0.12),
-        );
+        c.stroke_rounded_rect(tx, ty, t_w, t_h, 6.0 * s, 6.0 * s, 0.8, p.ink(0.12));
     }
 
     c.set_alpha_mul(1.0);
@@ -2348,7 +2484,11 @@ fn draw_lang_button(
         font,
         size,
         true,
-        if hovered { p.text_primary } else { p.text_secondary },
+        if hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        },
         TextAlign::Center,
     );
 }
@@ -2393,16 +2533,49 @@ fn draw_battery_button(
     );
     let inset = stroke + 1.2;
     let fill_w = ((body_w - inset * 2.0) * level).max(1.5);
-    c.fill_rounded_rect(bx + inset, by + inset, fill_w, body_h - inset * 2.0, 1.2, 1.2, col);
+    c.fill_rounded_rect(
+        bx + inset,
+        by + inset,
+        fill_w,
+        body_h - inset * 2.0,
+        1.2,
+        1.2,
+        col,
+    );
     if charging {
         // Small bolt over the cell.
         let cx = bx + body_w * 0.5;
         let cy = by + body_h * 0.5;
         let s = body_h * 0.42;
-        let bolt_col = if p.is_light { Rgba::WHITE } else { Rgba::new(0.0, 0.0, 0.0, 0.85) };
-        c.draw_line(cx + s * 0.25, cy - s, cx - s * 0.35, cy + s * 0.1, 1.4, bolt_col);
-        c.draw_line(cx - s * 0.35, cy + s * 0.1, cx + s * 0.35, cy - s * 0.1, 1.4, bolt_col);
-        c.draw_line(cx + s * 0.35, cy - s * 0.1, cx - s * 0.25, cy + s, 1.4, bolt_col);
+        let bolt_col = if p.is_light {
+            Rgba::WHITE
+        } else {
+            Rgba::new(0.0, 0.0, 0.0, 0.85)
+        };
+        c.draw_line(
+            cx + s * 0.25,
+            cy - s,
+            cx - s * 0.35,
+            cy + s * 0.1,
+            1.4,
+            bolt_col,
+        );
+        c.draw_line(
+            cx - s * 0.35,
+            cy + s * 0.1,
+            cx + s * 0.35,
+            cy - s * 0.1,
+            1.4,
+            bolt_col,
+        );
+        c.draw_line(
+            cx + s * 0.35,
+            cy - s * 0.1,
+            cx - s * 0.25,
+            cy + s,
+            1.4,
+            bolt_col,
+        );
     }
     let text_x = bx + body_w + 5.0;
     let size = (icon * 0.70).clamp(10.0, 17.0);
@@ -2415,7 +2588,11 @@ fn draw_battery_button(
         font,
         size,
         false,
-        if hovered { p.text_primary } else { p.text_secondary },
+        if hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        },
         TextAlign::Left,
     );
 }
@@ -2442,7 +2619,11 @@ fn icon_font() -> &'static str {
     static FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        if std::path::Path::new(&windir).join("Fonts").join("SegoeIcons.ttf").exists() {
+        if std::path::Path::new(&windir)
+            .join("Fonts")
+            .join("SegoeIcons.ttf")
+            .exists()
+        {
             "Segoe Fluent Icons"
         } else {
             "Segoe MDL2 Assets"
@@ -2466,4 +2647,638 @@ fn draw_glyph(c: &Canvas<'_>, glyph: char, cx: f32, cy: f32, size: f32, color: R
         color,
         TextAlign::Center,
     );
+}
+
+#[inline]
+fn contrast_on_accent(accent: Rgba) -> Rgba {
+    let lum = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b;
+    if lum > 0.62 {
+        Rgba::from_hex(0x0A0B0F)
+    } else {
+        Rgba::WHITE
+    }
+}
+
+/// Compute the 0-based visible desktop range (capped at `MAX_VDESKTOP_PILLS`),
+/// sliding smoothly around `current_index` when more than 6 desktops exist.
+pub(super) fn vdesktop_visible_range(count: usize, current_index: usize) -> Range<usize> {
+    if count <= MAX_VDESKTOP_PILLS {
+        return 0..count;
+    }
+    let start = current_index
+        .saturating_sub(2)
+        .min(count.saturating_sub(MAX_VDESKTOP_PILLS));
+    start..(start + MAX_VDESKTOP_PILLS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vdesktop_pills(
+    c: &Canvas<'_>,
+    p: &SurfacePalette,
+    font: &str,
+    mut x: f32,
+    cy: f32,
+    m: &HorizDockMetrics,
+    max_right: f32,
+    info: VirtualDesktopInfo,
+    hover_pos: Option<(f32, f32)>,
+    regions: &mut Vec<HitRegion>,
+) -> f32 {
+    let range = vdesktop_visible_range(info.count, info.current_index);
+    let pill_h = (m.btn_sz * 0.78).clamp(20.0, 36.0);
+    let base_w = (pill_h * 0.96).clamp(20.0, 34.0);
+    let rad = (pill_h * 0.34).clamp(5.0, 10.0);
+    let fs = (pill_h * 0.48).clamp(10.0, 16.0);
+    let gap = 3.0;
+    let mut drew_any = false;
+
+    for idx in range {
+        let label = (idx + 1).to_string();
+        let pill_w = if label.len() > 1 {
+            base_w + 5.0
+        } else {
+            base_w
+        };
+        if x + pill_w + 10.0 > max_right {
+            break;
+        }
+        let rect = RectF::new(x, cy - pill_h * 0.5, pill_w, pill_h);
+        let active = idx == info.current_index;
+        let hov = is_hovered(hover_pos, rect);
+
+        if active {
+            c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, rad, rad, p.accent);
+        } else {
+            let bg = if hov { p.card_hover } else { p.card };
+            c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, rad, rad, bg);
+            c.stroke_rounded_rect(
+                rect.x + 0.5,
+                rect.y + 0.5,
+                rect.w - 1.0,
+                rect.h - 1.0,
+                rad,
+                rad,
+                0.85,
+                if hov { p.ink(0.26) } else { p.border },
+            );
+        }
+
+        let fg = if active {
+            contrast_on_accent(p.accent)
+        } else if hov {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        c.draw_text(
+            &label,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            font,
+            fs,
+            active,
+            fg,
+            TextAlign::Center,
+        );
+        regions.push(HitRegion {
+            rect,
+            target: HitTarget::VirtualDesktopPill(idx),
+            tooltip: Some(format!(
+                "Desktop {} of {} (Click: switch · Scroll: step)",
+                idx + 1,
+                info.count
+            )),
+        });
+        x += pill_w + gap;
+        drew_any = true;
+    }
+
+    if drew_any {
+        x += 3.0;
+    }
+    x
+}
+
+/// Crisp accent insertion bar shown while drag-reordering pinned taskbar apps.
+pub(super) fn draw_pinned_drag_indicator(
+    c: &Canvas<'_>,
+    p: &SurfacePalette,
+    ind: RectF,
+    vertical: bool,
+) {
+    // Soft glow halo
+    c.fill_rounded_rect(
+        ind.x - 1.5,
+        ind.y - 1.5,
+        ind.w + 3.0,
+        ind.h + 3.0,
+        3.0,
+        3.0,
+        p.accent.with_alpha(0.32),
+    );
+    // Core crisp bar
+    c.fill_rounded_rect(ind.x, ind.y, ind.w, ind.h, 1.5, 1.5, p.accent);
+    // End-cap dots for clear visual anchoring
+    let cap_r = 2.6;
+    if vertical {
+        let cy = ind.y + ind.h * 0.5;
+        c.fill_circle(ind.x, cy, cap_r, p.accent);
+        c.fill_circle(ind.x + ind.w, cy, cap_r, p.accent);
+    } else {
+        let cx = ind.x + ind.w * 0.5;
+        c.fill_circle(cx, ind.y, cap_r, p.accent);
+        c.fill_circle(cx, ind.y + ind.h, cap_r, p.accent);
+    }
+}
+
+/// Build the 42-cell (6 weeks × 7 days, Monday-first) calendar grid for `(year, month)`.
+pub(super) fn calendar_grid_cells(year: i32, month: u32) -> [NaiveDate; 42] {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+    let offset = first.weekday().num_days_from_monday() as i64;
+    let start = first - TimeDelta::days(offset);
+    let mut out = [first; 42];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = start + TimeDelta::days(i as i64);
+    }
+    out
+}
+
+/// Compute scaled `(width, height)` for the floating Calendar + Selected Day Events popup.
+pub(super) fn calendar_popup_size(day_event_count: usize, s: f32) -> (u32, u32) {
+    let w = (296.0 * s).round().max(240.0) as u32;
+    let shown_rows = day_event_count.clamp(1, 4) as f32;
+    let extra_more = if day_event_count > 4 { 18.0 } else { 0.0 };
+    // Top pad 14 + header 30 + gap 8 + weekday 20 + 6*32 grid (192) + gap 8 + div 1 + gap 10
+    // + date subheader 20 + gap 6 + rows*(36+5) + extra_more + bottom pad 14
+    let h_logical = 14.0
+        + 30.0
+        + 8.0
+        + 20.0
+        + 192.0
+        + 8.0
+        + 1.0
+        + 10.0
+        + 20.0
+        + 6.0
+        + shown_rows * 41.0
+        + extra_more
+        + 12.0;
+    let h = (h_logical * s).round().max(320.0) as u32;
+    (w, h)
+}
+
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
+/// Render the interactive Calendar + Selected Day Events popup onto its dedicated `LayeredSurface`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_calendar_popup(
+    c: &Canvas<'_>,
+    p: &SurfacePalette,
+    font: &str,
+    w: f32,
+    h: f32,
+    s: f32,
+    view_year: i32,
+    view_month: u32,
+    today: NaiveDate,
+    selected: NaiveDate,
+    event_days: &[bool; 32],
+    day_events: &[CalendarEvent],
+    hover_pos: Option<(f32, f32)>,
+    regions: &mut Vec<CalendarHitRegion>,
+) {
+    let radius = 14.0 * s;
+    let card_x = 2.0 * s;
+    let card_y = 2.0 * s;
+    let card_w = (w - 4.0 * s).max(120.0);
+    let card_h = (h - 6.0 * s).max(160.0);
+
+    // Subtle elevation shadow + themed card body
+    c.fill_rounded_rect(
+        card_x,
+        card_y + 2.5 * s,
+        card_w,
+        card_h,
+        radius,
+        radius,
+        Rgba::from_hex_alpha(0x000000, if p.is_light { 0.16 } else { 0.42 }),
+    );
+    c.fill_rounded_rect(card_x, card_y, card_w, card_h, radius, radius, p.bg);
+    c.stroke_rounded_rect(
+        card_x + 0.5,
+        card_y + 0.5,
+        card_w - 1.0,
+        card_h - 1.0,
+        radius,
+        radius,
+        1.0,
+        p.border,
+    );
+
+    let pad = 14.0 * s;
+    let inner_x = card_x + pad;
+    let inner_w = card_w - pad * 2.0;
+    let mut y = card_y + 12.0 * s;
+
+    // --- Header: Month YYYY + optional "Today" jump pill + < > nav buttons ---
+    let hdr_h = 28.0 * s;
+    let nav_sz = 26.0 * s;
+    let next_rect = RectF::new(
+        inner_x + inner_w - nav_sz,
+        y + (hdr_h - nav_sz) * 0.5,
+        nav_sz,
+        nav_sz,
+    );
+    let prev_rect = RectF::new(next_rect.x - nav_sz - 4.0 * s, next_rect.y, nav_sz, nav_sz);
+
+    let show_today_pill =
+        view_year != today.year() || view_month != today.month() || selected != today;
+    let today_pill_w = if show_today_pill { 46.0 * s } else { 0.0 };
+    let title_max_w = (prev_rect.x - inner_x - today_pill_w - 10.0 * s).max(80.0 * s);
+
+    let title = format!("{} {}", month_name(view_month), view_year);
+    c.draw_text(
+        &title,
+        inner_x,
+        y,
+        title_max_w,
+        hdr_h,
+        font,
+        13.5 * s,
+        true,
+        p.text_primary,
+        TextAlign::Left,
+    );
+
+    if show_today_pill {
+        let pill_h = 21.0 * s;
+        let pill_rect = RectF::new(
+            prev_rect.x - today_pill_w - 6.0 * s,
+            y + (hdr_h - pill_h) * 0.5,
+            today_pill_w,
+            pill_h,
+        );
+        let hov = is_hovered(hover_pos, pill_rect);
+        c.fill_rounded_rect(
+            pill_rect.x,
+            pill_rect.y,
+            pill_rect.w,
+            pill_rect.h,
+            pill_h * 0.5,
+            pill_h * 0.5,
+            if hov {
+                p.accent.with_alpha(0.28)
+            } else {
+                p.card
+            },
+        );
+        c.stroke_rounded_rect(
+            pill_rect.x + 0.5,
+            pill_rect.y + 0.5,
+            pill_rect.w - 1.0,
+            pill_rect.h - 1.0,
+            pill_h * 0.5,
+            pill_h * 0.5,
+            0.85,
+            if hov { p.accent } else { p.border },
+        );
+        c.draw_text(
+            "Today",
+            pill_rect.x,
+            pill_rect.y,
+            pill_rect.w,
+            pill_rect.h,
+            font,
+            10.0 * s,
+            true,
+            if hov { p.accent } else { p.text_secondary },
+            TextAlign::Center,
+        );
+        regions.push(CalendarHitRegion {
+            rect: pill_rect,
+            target: CalendarHitTarget::JumpToday,
+        });
+    }
+
+    for (rect, icon, target) in [
+        (prev_rect, IconId::ChevronLeft, CalendarHitTarget::PrevMonth),
+        (
+            next_rect,
+            IconId::ChevronRight,
+            CalendarHitTarget::NextMonth,
+        ),
+    ] {
+        let hov = is_hovered(hover_pos, rect);
+        if hov {
+            c.fill_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                7.0 * s,
+                7.0 * s,
+                p.card_hover,
+            );
+        }
+        draw_icon(
+            c,
+            icon,
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            11.5 * s,
+            if hov {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
+            1.6,
+        );
+        regions.push(CalendarHitRegion { rect, target });
+    }
+
+    y += hdr_h + 6.0 * s;
+
+    // --- Weekday headers: Mon..Sun ---
+    let cell_w = inner_w / 7.0;
+    let wd_h = 20.0 * s;
+    const WEEKDAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+    for (col, wd) in WEEKDAYS.iter().enumerate() {
+        let col_x = inner_x + col as f32 * cell_w;
+        let col_fg = if col >= 5 {
+            p.text_muted.with_alpha(0.75)
+        } else {
+            p.text_muted
+        };
+        c.draw_text(
+            wd,
+            col_x,
+            y,
+            cell_w,
+            wd_h,
+            font,
+            10.5 * s,
+            true,
+            col_fg,
+            TextAlign::Center,
+        );
+    }
+    y += wd_h;
+
+    // --- 6×7 Day grid ---
+    let cells = calendar_grid_cells(view_year, view_month);
+    let cell_h = 32.0 * s;
+    let accent_fg = contrast_on_accent(p.accent);
+    for (i, date) in cells.iter().enumerate() {
+        let col = (i % 7) as f32;
+        let row = (i / 7) as f32;
+        let rect = RectF::new(inner_x + col * cell_w, y + row * cell_h, cell_w, cell_h);
+        let in_month = date.year() == view_year && date.month() == view_month;
+        let is_today = *date == today;
+        let is_selected = *date == selected;
+        let hov = is_hovered(hover_pos, rect);
+        let has_event = in_month && event_days[date.day().min(31) as usize];
+
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.46;
+        let circle_r = (cell_w.min(cell_h) * 0.42).clamp(11.0 * s, 15.0 * s);
+
+        if is_today {
+            c.fill_circle(cx, cy, circle_r, p.accent);
+            if is_selected {
+                c.stroke_circle(
+                    cx,
+                    cy,
+                    circle_r + 1.6 * s,
+                    1.2 * s,
+                    p.accent.with_alpha(0.65),
+                );
+            }
+        } else if is_selected {
+            c.fill_rounded_rect(
+                rect.x + 2.0 * s,
+                rect.y + 1.5 * s,
+                rect.w - 4.0 * s,
+                rect.h - 3.0 * s,
+                8.0 * s,
+                8.0 * s,
+                p.card_hover,
+            );
+            c.stroke_rounded_rect(
+                rect.x + 2.5 * s,
+                rect.y + 2.0 * s,
+                rect.w - 5.0 * s,
+                rect.h - 4.0 * s,
+                8.0 * s,
+                8.0 * s,
+                1.15 * s,
+                p.accent.with_alpha(0.75),
+            );
+        } else if hov {
+            c.fill_rounded_rect(
+                rect.x + 2.0 * s,
+                rect.y + 1.5 * s,
+                rect.w - 4.0 * s,
+                rect.h - 3.0 * s,
+                8.0 * s,
+                8.0 * s,
+                p.card,
+            );
+        }
+
+        let fg = if is_today {
+            accent_fg
+        } else if !in_month {
+            p.text_muted.with_alpha(0.38)
+        } else if is_selected || hov {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+
+        let day_txt = date.day().to_string();
+        c.draw_text(
+            &day_txt,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h * 0.92,
+            font,
+            11.5 * s,
+            is_today || is_selected,
+            fg,
+            TextAlign::Center,
+        );
+
+        if has_event {
+            let dot_col = if is_today {
+                accent_fg.with_alpha(0.92)
+            } else {
+                p.accent
+            };
+            c.fill_circle(cx, rect.y + rect.h - 4.0 * s, 2.0 * s, dot_col);
+        }
+
+        regions.push(CalendarHitRegion {
+            rect,
+            target: CalendarHitTarget::DayCell(*date),
+        });
+    }
+
+    y += 6.0 * cell_h + 7.0 * s;
+
+    // --- Hairline divider ---
+    c.fill_rect(inner_x, y, inner_w, 1.0, p.border);
+    y += 9.0 * s;
+
+    // --- Selected day subheader ---
+    let sub_h = 18.0 * s;
+    let day_header = if selected == today {
+        format!("Today · {}", selected.format("%a, %d %b"))
+    } else {
+        selected.format("%a, %d %b %Y").to_string()
+    };
+    c.draw_text(
+        &day_header,
+        inner_x,
+        y,
+        inner_w - 48.0 * s,
+        sub_h,
+        font,
+        11.0 * s,
+        true,
+        p.text_secondary,
+        TextAlign::Left,
+    );
+    if !day_events.is_empty() {
+        let cnt_txt = format!(
+            "{} {}",
+            day_events.len(),
+            if day_events.len() == 1 {
+                "event"
+            } else {
+                "events"
+            }
+        );
+        c.draw_text(
+            &cnt_txt,
+            inner_x + inner_w - 58.0 * s,
+            y,
+            58.0 * s,
+            sub_h,
+            font,
+            10.0 * s,
+            false,
+            p.text_muted,
+            TextAlign::Right,
+        );
+    }
+    y += sub_h + 6.0 * s;
+
+    // --- Events list (up to 4 events) ---
+    let row_h = 36.0 * s;
+    let row_gap = 5.0 * s;
+    if day_events.is_empty() {
+        c.fill_rounded_rect(inner_x, y, inner_w, row_h, 8.0 * s, 8.0 * s, p.card);
+        c.draw_text(
+            "No events scheduled",
+            inner_x + 10.0 * s,
+            y,
+            inner_w - 20.0 * s,
+            row_h,
+            font,
+            11.0 * s,
+            false,
+            p.text_muted,
+            TextAlign::Center,
+        );
+    } else {
+        for ev in day_events.iter().take(4) {
+            c.fill_rounded_rect(inner_x, y, inner_w, row_h, 8.0 * s, 8.0 * s, p.card);
+            // Left accent stripe
+            c.fill_rounded_rect(
+                inner_x + 4.0 * s,
+                y + 6.0 * s,
+                3.0 * s,
+                row_h - 12.0 * s,
+                1.5 * s,
+                1.5 * s,
+                p.accent,
+            );
+            let tx = inner_x + 13.0 * s;
+            let tw = (inner_w - 20.0 * s).max(40.0);
+            c.draw_text(
+                &ev.title,
+                tx,
+                y + 3.0 * s,
+                tw,
+                16.5 * s,
+                font,
+                11.5 * s,
+                true,
+                p.text_primary,
+                TextAlign::Left,
+            );
+            let time_part = if ev.all_day {
+                "All day".to_string()
+            } else {
+                format!(
+                    "{} – {}",
+                    ev.start_local.format("%H:%M"),
+                    ev.end_local.format("%H:%M")
+                )
+            };
+            let meta = if ev.location.is_empty() {
+                time_part
+            } else {
+                format!("{time_part} · {}", ev.location)
+            };
+            c.draw_text(
+                &meta,
+                tx,
+                y + 19.0 * s,
+                tw,
+                14.0 * s,
+                font,
+                9.8 * s,
+                false,
+                p.text_muted,
+                TextAlign::Left,
+            );
+            y += row_h + row_gap;
+        }
+        if day_events.len() > 4 {
+            let more = format!("+{} more", day_events.len() - 4);
+            c.draw_text(
+                &more,
+                inner_x,
+                y - 1.0 * s,
+                inner_w,
+                15.0 * s,
+                font,
+                10.0 * s,
+                false,
+                p.text_muted,
+                TextAlign::Center,
+            );
+        }
+    }
 }

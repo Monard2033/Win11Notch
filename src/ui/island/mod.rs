@@ -13,26 +13,32 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, INPUT, INPUT_0,
+    INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT,
+    VIRTUAL_KEY, VK_CONTROL,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClassNameW, GetWindow,
+    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDPREV, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenu, EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
+    GWL_EXSTYLE, GW_HWNDPREV, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE,
+    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{
@@ -41,8 +47,10 @@ use crate::config::{
     TaskbarPosition,
 };
 use crate::services::{
-    ai_agents, brightness, clipboard, downloads, files_shelf, notifications, pet, quick_tools,
-    scratchpad, system_monitor, vpn, wpn_activate,
+    ai_agents, brightness, clipboard, clipboard_smart, downloads, files_shelf, git_context,
+    notifications, pet, quick_tools, scratchpad, snippets, system_monitor, vpn,
+    window_snap::{self, SnapLayout},
+    wpn_activate,
 };
 use crate::state::{
     ActiveNotice, AgentSession, AppState, AudioCommand, AudioState, ClipboardItem, DownloadItem,
@@ -66,6 +74,7 @@ static REGISTER_ISLAND_CLASS: Once = Once::new();
 static ISLAND_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
 static SHELL_TRAY_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
 const WM_APP_FG_SWITCH: u32 = WM_APP + 201;
+const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
 
 fn diag_log(event: &str) {
     let flag = std::env::temp_dir().join("win11notch_diag.flag");
@@ -240,8 +249,7 @@ pub(super) enum HitAction {
     ToggleLyrics,
     ToggleMusicBackground,
     SetPowerPlan(u8),
-    // Controls
-    #[allow(dead_code)]
+    // Controls / Tools
     ToggleKeepAwake,
     TriggerSnip,
     PickColor,
@@ -251,6 +259,10 @@ pub(super) enum HitAction {
     OpenVpnSettings,
     EmptyRecycleBin,
     LockScreen,
+    ToggleDnd,
+    TriggerScreenRecord,
+    ToggleHotspot,
+    SnapWindow(SnapLayout),
     // Notifications
     OpenNotification {
         app: String,
@@ -265,6 +277,9 @@ pub(super) enum HitAction {
     OpenShelfFile(usize),
     RevealShelfFile(usize),
     RemoveShelfFile(usize),
+    CopyShelfFilePath(usize),
+    ZipShelfFile(usize),
+    SendShelfFileToPhone(usize),
     ToggleSendToPhoneQr,
     CopySendToPhoneUrl,
     ClearShelfFiles,
@@ -274,21 +289,29 @@ pub(super) enum HitAction {
     ClearClipboard,
     SetClipboardFilter(ClipboardFilter),
     ToggleClipboardViewMode,
+    FocusClipboardSearch,
+    ClearClipboardSearch,
     // Timer
     TimerSetMode(TimerMode),
     TimerToggle,
     TimerReset,
     TimerPreset(u32),
+    ToggleEyeCare,
     // System
     SysSelectSubTab(SysSubTab),
     KillProcess(u32),
-    // Scratchpad
+    OpenLocalPort(u16),
+    // Scratchpad & Snippets Vault
+    SetNotesMode(bool),
     SelectScratchTab(usize),
     AddScratchTab,
     ScratchPasteClip,
     ScratchCopy,
     ScratchClear,
     ScratchSave,
+    CopySnippet(u64),
+    AddSnippetFromClip,
+    DeleteSnippet(u64),
     /// Bring the live call's window (or its app) forward.
     FocusCall {
         window: isize,
@@ -301,6 +324,15 @@ pub(super) enum HitAction {
         detail: String,
     },
     ClearAgents,
+    ClearFinishedAgents,
+    AgentCopyContext {
+        source: String,
+        status: String,
+        last_event: String,
+        detail: String,
+    },
+    AgentOpenTerminal(String),
+    AgentOpenEditor(String),
     OpenAgentSettings,
     // Mixer
     SessionVolumeBar(u32),
@@ -373,6 +405,10 @@ pub(super) struct LocalUiView<'a> {
     pub(super) clip_scroll_y: f32,
     pub(super) clip_max_scroll_y: &'a Cell<f32>,
     pub(super) clip_filter: ClipboardFilter,
+    pub(super) clip_search_focused: bool,
+    pub(super) notes_view_snippets: bool,
+    pub(super) snippets: &'a [snippets::Snippet],
+    pub(super) snippets_offset: usize,
     pub(super) sys_offset: usize,
     pub(super) agents_offset: usize,
     pub(super) mixer_offset: usize,
@@ -408,6 +444,13 @@ pub(super) struct RenderSnapshot {
     pub(super) send_to_phone_url: Option<String>,
     pub(super) color_picker_result: Option<String>,
     pub(super) keep_awake_active: bool,
+    pub(super) dnd_active: bool,
+    pub(super) upcoming_meeting: Option<(String, i64)>,
+    pub(super) focus_sessions_today: u32,
+    pub(super) focus_minutes_today: u32,
+    pub(super) eye_care_elapsed_sec: u32,
+    pub(super) eye_care_break_remaining_sec: u32,
+    pub(super) clipboard_search: String,
     pub(super) vpn_entries: Vec<VpnEntry>,
     pub(super) privacy: crate::state::PrivacyState,
     pub(super) fullscreen_detected: bool,
@@ -435,6 +478,13 @@ impl RenderSnapshot {
             send_to_phone_url: s.send_to_phone_url.clone(),
             color_picker_result: s.color_picker_result.clone(),
             keep_awake_active: s.keep_awake_active,
+            dnd_active: s.dnd_active,
+            upcoming_meeting: s.upcoming_meeting.clone(),
+            focus_sessions_today: s.focus_sessions_today,
+            focus_minutes_today: s.focus_minutes_today,
+            eye_care_elapsed_sec: s.eye_care_elapsed_sec,
+            eye_care_break_remaining_sec: s.eye_care_break_remaining_sec,
+            clipboard_search: s.clipboard_search.clone(),
             vpn_entries: s.vpn_entries.clone(),
             privacy: s.privacy.clone(),
             fullscreen_detected: mon_st.fullscreen,
@@ -567,12 +617,19 @@ struct IslandInner {
     list_wheel_at: Option<Instant>,
     clip_max_scroll_y: Cell<f32>,
     clip_filter: ClipboardFilter,
+    clip_search_focused: bool,
+    notes_view_snippets: bool,
+    snippets_cache: Vec<snippets::Snippet>,
+    snippets_loaded: bool,
+    snippets_offset: usize,
     sys_offset: usize,
     agents_offset: usize,
     mixer_offset: usize,
     downloads_offset: usize,
     vpn_offset: usize,
     scroll_accum: i32,
+    hscroll_accum: i32,
+    hscroll_at: Option<Instant>,
     last_tab_scroll_at: Option<Instant>,
 
     // Idle-CPU throttling & change tracking
@@ -720,12 +777,19 @@ impl IslandWindow {
             list_wheel_at: None,
             clip_max_scroll_y: Cell::new(0.0),
             clip_filter: ClipboardFilter::All,
+            clip_search_focused: false,
+            notes_view_snippets: false,
+            snippets_cache: Vec::new(),
+            snippets_loaded: false,
+            snippets_offset: 0,
             sys_offset: 0,
             agents_offset: 0,
             mixer_offset: 0,
             downloads_offset: 0,
             vpn_offset: 0,
             scroll_accum: 0,
+            hscroll_accum: 0,
+            hscroll_at: None,
             last_tab_scroll_at: None,
             local_dirty: true,
             needs_topmost_reassert: true,
@@ -756,12 +820,9 @@ impl IslandWindow {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_userdata as isize);
         }
-        ISLAND_HWND_GLOBAL.compare_exchange(
-            0,
-            hwnd.0 as isize,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ).ok();
+        ISLAND_HWND_GLOBAL
+            .compare_exchange(0, hwnd.0 as isize, Ordering::Relaxed, Ordering::Relaxed)
+            .ok();
         let fg_hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -777,12 +838,14 @@ impl IslandWindow {
         unsafe {
             if let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
                 if !tray_hwnd.0.is_null() {
-                    SHELL_TRAY_HWND_GLOBAL.compare_exchange(
-                        0,
-                        tray_hwnd.0 as isize,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ).ok();
+                    SHELL_TRAY_HWND_GLOBAL
+                        .compare_exchange(
+                            0,
+                            tray_hwnd.0 as isize,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .ok();
                     let mut tray_pid = 0u32;
                     let tray_tid = GetWindowThreadProcessId(tray_hwnd, Some(&mut tray_pid));
                     if tray_pid != 0 && tray_tid != 0 {
@@ -980,9 +1043,16 @@ impl IslandInner {
         // Fast sample fingerprint so we never recompute dominant color every frame
         let len = rgba.len();
         let mut sig = len as u64;
-        for &idx in &[0usize, len / 4, len / 2, (len * 3) / 4, len.saturating_sub(4)] {
+        for &idx in &[
+            0usize,
+            len / 4,
+            len / 2,
+            (len * 3) / 4,
+            len.saturating_sub(4),
+        ] {
             if idx + 3 < len {
-                let word = u32::from_le_bytes([rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]);
+                let word =
+                    u32::from_le_bytes([rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]);
                 sig = sig.rotate_left(13) ^ (word as u64);
             }
         }
@@ -1072,6 +1142,9 @@ impl IslandInner {
     }
 
     fn set_expanded(&mut self, expand: bool, pin: bool) {
+        if !expand && self.clip_search_focused {
+            self.set_clip_search_focus(false);
+        }
         if self.expanded != expand || self.pinned_open != pin {
             self.expanded = expand;
             self.pinned_open = expand && pin;
@@ -1124,37 +1197,300 @@ impl IslandInner {
         }
     }
 
-    /// Clipboard card context menu: copy, pin, OCR (images), reveal (files), delete.
+    fn ensure_snippets_loaded(&mut self) {
+        if !self.snippets_loaded {
+            self.snippets_cache = snippets::load_snippets();
+            self.snippets_loaded = true;
+        }
+    }
+
+    /// Temporarily allow keyboard focus on the Island window while typing in the Clipboard search bar,
+    /// then restore `WS_EX_NOACTIVATE` immediately when unfocused so normal Island clicks never steal focus.
+    fn set_clip_search_focus(&mut self, focused: bool) {
+        if self.clip_search_focused == focused {
+            if focused {
+                unsafe {
+                    let _ = SetFocus(self.hwnd);
+                }
+            }
+            return;
+        }
+        self.clip_search_focused = focused;
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let noact = WS_EX_NOACTIVATE.0 as isize;
+            if focused {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !noact);
+                let _ = BringWindowToTop(self.hwnd);
+                if !SetForegroundWindow(self.hwnd).as_bool() {
+                    let fg = GetForegroundWindow();
+                    if !fg.0.is_null() && fg != self.hwnd {
+                        let fg_tid = GetWindowThreadProcessId(fg, None);
+                        let cur_tid = GetCurrentThreadId();
+                        if fg_tid != 0 && fg_tid != cur_tid {
+                            let attached = AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+                            let _ = BringWindowToTop(self.hwnd);
+                            let _ = SetForegroundWindow(self.hwnd);
+                            if attached {
+                                let _ = AttachThreadInput(fg_tid, cur_tid, false);
+                            }
+                        }
+                    }
+                }
+                let _ = SetFocus(self.hwnd);
+            } else {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | noact);
+            }
+        }
+        self.local_dirty = true;
+    }
+
+    fn handle_key_down(&mut self, vk: u16) -> bool {
+        if !self.clip_search_focused {
+            return false;
+        }
+        const VK_BACK: u16 = 0x08;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_A: u16 = 0x41;
+
+        match vk {
+            VK_ESCAPE => {
+                let had_text = self
+                    .state
+                    .lock()
+                    .ok()
+                    .map(|mut s| {
+                        let had = !s.clipboard_search.is_empty();
+                        if had {
+                            s.clipboard_search.clear();
+                            s.dirty_island = true;
+                        }
+                        had
+                    })
+                    .unwrap_or(false);
+                if had_text {
+                    self.reset_clip_scroll();
+                } else {
+                    self.set_clip_search_focus(false);
+                }
+                self.snap_cache = None;
+                self.local_dirty = true;
+                true
+            }
+            VK_RETURN => {
+                self.set_clip_search_focus(false);
+                true
+            }
+            VK_BACK => {
+                let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                if let Ok(mut s) = self.state.lock() {
+                    if !s.clipboard_search.is_empty() {
+                        if ctrl {
+                            while s.clipboard_search.ends_with(' ') {
+                                s.clipboard_search.pop();
+                            }
+                            while let Some(c) = s.clipboard_search.chars().next_back() {
+                                if c == ' ' {
+                                    break;
+                                }
+                                s.clipboard_search.pop();
+                            }
+                        } else {
+                            s.clipboard_search.pop();
+                        }
+                        s.dirty_island = true;
+                    }
+                }
+                self.reset_clip_scroll();
+                self.snap_cache = None;
+                self.local_dirty = true;
+                true
+            }
+            VK_A => {
+                let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                if ctrl {
+                    // Quick Ctrl+A + next key or Backspace convenience: clear on Ctrl+A? Better leave text intact; ignore.
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_char(&mut self, code: u32) -> bool {
+        if !self.clip_search_focused {
+            return false;
+        }
+        // Ignore control chars (Backspace/Enter/Escape handled in WM_KEYDOWN)
+        if code < 0x20 || code == 0x7F {
+            return true;
+        }
+        let Some(ch) = char::from_u32(code) else {
+            return false;
+        };
+        if let Ok(mut s) = self.state.lock() {
+            if s.clipboard_search.chars().count() < 64 {
+                s.clipboard_search.push(ch);
+                s.dirty_island = true;
+            }
+        }
+        self.reset_clip_scroll();
+        self.snap_cache = None;
+        self.local_dirty = true;
+        true
+    }
+
+    /// Clipboard card context menu: Copy, Paste as plain text, Pin, OCR (images), reveal (files),
+    /// dynamic Smart Actions (`clipboard_smart::actions_for`), and Delete.
     fn show_clipboard_item_menu(&mut self, idx: usize) {
-        let Some(item) = self.state.lock().ok().and_then(|s| s.clipboard.get(idx).cloned()) else {
+        let Some(item) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.clipboard.get(idx).cloned())
+        else {
             return;
         };
         let is_image = item.image_png.is_some();
         let is_file = item.is_file_list;
-        let Some(action) = crate::win32::tray::show_clipboard_item_menu(
-            self.hwnd,
-            item.pinned,
-            is_image,
-            is_file,
-        ) else {
-            return;
+        let smart_actions = if !is_image {
+            clipboard_smart::actions_for(&item.text)
+        } else {
+            Vec::new()
         };
-        use crate::win32::tray::ClipboardItemAction as A;
+
+        const CMD_COPY: u32 = 3001;
+        const CMD_PASTE_PLAIN: u32 = 3002;
+        const CMD_PIN: u32 = 3003;
+        const CMD_OCR: u32 = 3004;
+        const CMD_FOLDER: u32 = 3005;
+        const CMD_DELETE: u32 = 3006;
+        const CMD_SMART_BASE: u32 = 3100;
+
+        let to_wide =
+            |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+
+        let cmd = unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(menu, MF_STRING, CMD_COPY as usize, w!("Copy"));
+            if !is_image {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_PASTE_PLAIN as usize,
+                    w!("Paste as plain text"),
+                );
+            }
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_PIN as usize,
+                if item.pinned {
+                    w!("Unpin")
+                } else {
+                    w!("Pin (keep on Clear)")
+                },
+            );
+            if is_image {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_OCR as usize, w!("Extract text (OCR)"));
+            }
+            if is_file {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_FOLDER as usize,
+                    w!("Open file location"),
+                );
+            }
+            if !smart_actions.is_empty() {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                for (i, sa) in smart_actions.iter().enumerate() {
+                    let preview_short: String = if sa.result_preview.chars().count() > 28 {
+                        let mut p: String = sa.result_preview.chars().take(27).collect();
+                        p.push('…');
+                        p
+                    } else {
+                        sa.result_preview.clone()
+                    };
+                    let label = format!("{}  —  {}", sa.label, preview_short);
+                    let wide = to_wide(&label);
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        (CMD_SMART_BASE + i as u32) as usize,
+                        PCWSTR(wide.as_ptr()),
+                    );
+                }
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_DELETE as usize,
+                w!("Delete from history"),
+            );
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            picked.0 as u32
+        };
+
+        if cmd == 0 {
+            return;
+        }
+
         // Indices can shift while the modal menu was open (new copies arrive at the
         // front), so re-resolve the item by its stable id before mutating.
         let find = |s: &crate::state::SharedState| s.clipboard.iter().position(|c| c.id == item.id);
-        match action {
-            A::Copy => {
+        match cmd {
+            CMD_COPY => {
                 if let Some(i) = self.state.lock().ok().and_then(|s| find(&s)) {
                     self.execute_action(HitAction::CopyClipboardItem(i));
                 }
             }
-            A::TogglePin => {
+            CMD_PASTE_PLAIN => {
+                let plain = normalize_plain_text(&item.text);
+                if clipboard::set_clipboard_text(&plain).is_ok() {
+                    if let Ok(mut s) = self.state.lock() {
+                        if let Some(i) = find(&s) {
+                            let _ = s.promote_clipboard_item(i);
+                        }
+                        s.push_notice(
+                            "Plain Text",
+                            "Pasting without formatting",
+                            None,
+                            NoticeKind::Clipboard,
+                        );
+                    }
+                    self.set_expanded(false, false);
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(75));
+                        send_ctrl_v();
+                    });
+                }
+            }
+            CMD_PIN => {
                 if let Some(i) = self.state.lock().ok().and_then(|s| find(&s)) {
                     self.execute_action(HitAction::TogglePinClipboard(i));
                 }
             }
-            A::Delete => {
+            CMD_DELETE => {
                 if let Ok(mut s) = self.state.lock() {
                     if let Some(i) = find(&s) {
                         s.clipboard.remove(i);
@@ -1163,12 +1499,12 @@ impl IslandInner {
                 }
                 self.local_dirty = true;
             }
-            A::OpenFileLocation => {
+            CMD_FOLDER => {
                 if let Some(first) = item.text.lines().map(str::trim).find(|l| !l.is_empty()) {
                     crate::win32::taskbar_ctrl::open_file_location(first);
                 }
             }
-            A::ExtractText => {
+            CMD_OCR => {
                 let Some(png) = item.image_png.clone() else {
                     return;
                 };
@@ -1196,6 +1532,38 @@ impl IslandInner {
                         }
                     });
             }
+            smart_id if smart_id >= CMD_SMART_BASE => {
+                let sa_idx = (smart_id - CMD_SMART_BASE) as usize;
+                if let Some(sa) = smart_actions.get(sa_idx) {
+                    if let Some(result) = clipboard_smart::apply_action(&item.text, sa.id) {
+                        if matches!(sa.id, "open_url" | "mailto") {
+                            quick_tools::open_shell_uri(&result);
+                            notifications::push_toast(
+                                &self.state,
+                                sa.label,
+                                sa.result_preview.clone(),
+                                None,
+                                NoticeKind::Info,
+                            );
+                        } else {
+                            let _ = clipboard::set_clipboard_text(&result);
+                            if let Ok(mut s) = self.state.lock() {
+                                s.add_clipboard_item(result, false);
+                                s.push_notice(
+                                    sa.label,
+                                    sa.result_preview.clone(),
+                                    None,
+                                    NoticeKind::Clipboard,
+                                );
+                            }
+                            self.reset_clip_scroll();
+                            self.snap_cache = None;
+                            self.local_dirty = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1214,6 +1582,8 @@ impl IslandInner {
             has_app_notif,
             app_notif_text,
             timer_running,
+            eye_break_active,
+            upcoming_meeting_active,
             active_agent_recent,
             active_agent_urgent,
             media_playing,
@@ -1279,6 +1649,8 @@ impl IslandInner {
                     is_app_notif,
                     app_notif_text,
                     s.timer.running,
+                    s.eye_care_break_remaining_sec > 0,
+                    s.upcoming_meeting.is_some(),
                     agent_recent,
                     agent_urgent,
                     s.media.is_playing,
@@ -1418,6 +1790,16 @@ impl IslandInner {
         } else {
             timer_running
         };
+        let eff_eye_break = if force_stealth && !self.expanded {
+            false
+        } else {
+            eye_break_active
+        };
+        let eff_upcoming_meeting = if force_stealth && !self.expanded {
+            false
+        } else {
+            upcoming_meeting_active
+        };
         let eff_agent_recent = if force_stealth && !self.expanded {
             false
         } else {
@@ -1442,10 +1824,17 @@ impl IslandInner {
         let has_live_pill = self.call_active
             || eff_has_notice
             || eff_timer_running
+            || eff_eye_break
             || eff_agent_recent
-            || eff_media_playing;
-        let stealth_mode =
-            should_stealth_collapse(&cfg, mon_st.fullscreen, mon_st.maximized, self.expanded, has_live_pill);
+            || eff_media_playing
+            || eff_upcoming_meeting;
+        let stealth_mode = should_stealth_collapse(
+            &cfg,
+            mon_st.fullscreen,
+            mon_st.maximized,
+            self.expanded,
+            has_live_pill,
+        );
         let stealth_hidden = stealth_mode && self.openness.value < STEALTH_SWITCH_OPENNESS;
 
         // Cursor hover detection in screen coordinates (reliable even with transparent shadow margins)
@@ -1519,7 +1908,7 @@ impl IslandInner {
             if self.pinned_open && in_trigger {
                 self.pinned_open = false;
             }
-        } else if !self.pinned_open {
+        } else if !self.pinned_open && !self.clip_search_focused {
             self.hover_close_timer += dt;
             let close_delay_s = (cfg.hover_close_delay_ms as f32 / 1000.0).clamp(0.08, 1.0);
             if self.hover_close_timer >= close_delay_s {
@@ -1533,8 +1922,12 @@ impl IslandInner {
             dpi_scale,
             eff_has_notice,
             eff_has_app_notif,
-            app_notif_text.as_ref().map(|(t, s)| (t.as_str(), s.as_str())),
+            app_notif_text
+                .as_ref()
+                .map(|(t, s)| (t.as_str(), s.as_str())),
             eff_timer_running,
+            eff_eye_break,
+            eff_upcoming_meeting,
             eff_agent_recent,
             eff_agent_urgent,
             eff_media_playing,
@@ -1559,8 +1952,7 @@ impl IslandInner {
             // Keep collapsed/utility Notch extending cleanly below the Top Bar
             // inside the (bar_h + open zone) AppBar strip. Both terms are in
             // physical pixels, so the overhang stays identical on every DPI.
-            let max_top_h = (cfg.taskbar_horizontal_height.clamp(35, 60) as f32 + 8.0)
-                * dpi_scale;
+            let max_top_h = (cfg.taskbar_horizontal_height.clamp(35, 60) as f32 + 8.0) * dpi_scale;
             target_h = target_h.min(max_top_h);
         }
 
@@ -1577,7 +1969,8 @@ impl IslandInner {
         } else {
             self.cur_w.set_target(target_w);
             self.cur_h.set_target(target_h);
-            self.openness.set_target(if self.expanded { 1.0 } else { 0.0 });
+            self.openness
+                .set_target(if self.expanded { 1.0 } else { 0.0 });
         }
 
         let moved_o = step_liquid_drop_spring(
@@ -1688,8 +2081,10 @@ impl IslandInner {
         }
 
         // Resting Pet low-CPU animation (~16 Hz only when pet is actually visible)
-        let pet_visible =
-            self.openness.value < 0.08 && !has_live_pill && !stealth_mode && cfg.resting_mode == RestingMode::Pet;
+        let pet_visible = self.openness.value < 0.08
+            && !has_live_pill
+            && !stealth_mode
+            && cfg.resting_mode == RestingMode::Pet;
         if pet_visible {
             self.pet_accum += dt;
             if self.pet_accum >= 0.06 {
@@ -1714,7 +2109,9 @@ impl IslandInner {
                     | MusicProgressStyle::Pixels
                     | MusicProgressStyle::Comet
             );
-        if (!stealth_mode && (eff_agent_recent || eff_timer_running)) || music_anim_scrubber {
+        if (!stealth_mode && (eff_agent_recent || eff_timer_running || eff_eye_break))
+            || music_anim_scrubber
+        {
             self.pulse_phase = (self.pulse_phase + dt * 4.2) % (std::f32::consts::TAU * 8.0);
             self.pulse_accum += dt;
             let step_thresh = if music_anim_scrubber { 0.033 } else { 0.10 };
@@ -1743,14 +2140,9 @@ impl IslandInner {
     }
 
     fn render_if_needed(&mut self) {
-        let dirty = self
-            .state
-            .lock()
-            .map(|s| s.dirty_island)
-            .unwrap_or(false);
-        let animating = !self.openness.is_settled()
-            || !self.cur_w.is_settled()
-            || !self.cur_h.is_settled();
+        let dirty = self.state.lock().map(|s| s.dirty_island).unwrap_or(false);
+        let animating =
+            !self.openness.is_settled() || !self.cur_w.is_settled() || !self.cur_h.is_settled();
         if dirty || animating || self.local_dirty || !self.visible {
             self.render_now();
         }
@@ -1765,6 +2157,8 @@ impl IslandInner {
         has_app_notif: bool,
         app_notif_text: Option<(&str, &str)>,
         timer_running: bool,
+        eye_break_active: bool,
+        upcoming_meeting_active: bool,
         active_agent_recent: bool,
         active_agent_urgent: bool,
         media_playing: bool,
@@ -1805,7 +2199,8 @@ impl IslandInner {
                         IslandShape::Notch => (13.0 + 8.0) * dpi_scale,
                         IslandShape::Island => 10.0 * dpi_scale,
                     };
-                    let inner_w_px = (target_w_px - side_inset_px * 2.0 - 8.0 * dpi_scale).max(120.0);
+                    let inner_w_px =
+                        (target_w_px - side_inset_px * 2.0 - 8.0 * dpi_scale).max(120.0);
                     let font = crate::theme::resolve_font_family(cfg.font_family);
                     let (title, subtitle) = app_notif_text.unwrap_or(("", ""));
                     let bh = measure_hovered_notif_banner_height(
@@ -1835,13 +2230,21 @@ impl IslandInner {
                 } else {
                     (192.0, if top_docked { 39.0 } else { 34.0 })
                 }
+            } else if eye_break_active {
+                (218.0, if top_docked { 39.0 } else { 34.0 })
             } else if active_agent_urgent {
                 (248.0, if top_docked { 40.0 } else { 34.0 })
             } else if media_playing {
-                let mw = if cfg.show_song_title_closed { 304.0 } else { 142.0 };
+                let mw = if cfg.show_song_title_closed {
+                    304.0
+                } else {
+                    142.0
+                };
                 (mw, if top_docked { 40.0 } else { 36.0 })
             } else if active_agent_recent {
                 (248.0, if top_docked { 40.0 } else { 34.0 })
+            } else if upcoming_meeting_active {
+                (236.0, if top_docked { 39.0 } else { 34.0 })
             } else {
                 match cfg.resting_mode {
                     RestingMode::Nothing => (154.0, 32.0),
@@ -1921,10 +2324,13 @@ impl IslandInner {
             None
         };
 
-        let force_stealth = is_force_stealth(cfg, snap.fullscreen_detected, snap.maximized_detected);
+        let force_stealth =
+            is_force_stealth(cfg, snap.fullscreen_detected, snap.maximized_detected);
         let has_live_pill = !(force_stealth && !self.expanded)
             && (snap.active_notice.is_some()
                 || snap.timer.running
+                || snap.eye_care_break_remaining_sec > 0
+                || snap.upcoming_meeting.is_some()
                 || (cfg.ai_agents_enabled
                     && snap
                         .agents
@@ -2019,6 +2425,10 @@ impl IslandInner {
             clip_scroll_y: self.clip_scroll_y,
             clip_max_scroll_y: &self.clip_max_scroll_y,
             clip_filter: self.clip_filter,
+            clip_search_focused: self.clip_search_focused,
+            notes_view_snippets: self.notes_view_snippets,
+            snippets: self.snippets_cache.as_slice(),
+            snippets_offset: self.snippets_offset,
             sys_offset: self.sys_offset,
             agents_offset: self.agents_offset,
             mixer_offset: self.mixer_offset,
@@ -2048,14 +2458,7 @@ impl IslandInner {
             canvas.clear(Rgba::TRANSPARENT);
             if stealth_hidden {
                 draw_stealth_trigger(
-                    canvas,
-                    pad_x,
-                    pad_top,
-                    body_w,
-                    body_h,
-                    dpi_scale,
-                    cfg,
-                    &mut hits,
+                    canvas, pad_x, pad_top, body_w, body_h, dpi_scale, cfg, &mut hits,
                 );
             } else {
                 render_island_surface(
@@ -2075,7 +2478,9 @@ impl IslandInner {
             }
         });
 
-        let draw_ms = t_draw.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
+        let draw_ms = t_draw
+            .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
         self.hit_regions = hits;
         let max_notif_scroll = self.notif_max_scroll_y.get().max(0.0);
         self.notif_scroll_y = if self.notif_scroll_y.is_finite() {
@@ -2096,7 +2501,9 @@ impl IslandInner {
                 .is_ok();
 
         if let Some(now) = frame_now {
-            let present_ms = t_pres.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
+            let present_ms = t_pres
+                .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+                .unwrap_or(0.0);
             let interval_ms = self
                 .last_frame_at
                 .map(|prev| now.duration_since(prev).as_secs_f32() * 1000.0)
@@ -2140,7 +2547,11 @@ impl IslandInner {
             if self.needs_topmost_reassert
                 || self.last_topmost_at.elapsed() >= Duration::from_millis(2000)
             {
-                self.reassert_topmost(if geom_changed { "geom_changed" } else { "render" });
+                self.reassert_topmost(if geom_changed {
+                    "geom_changed"
+                } else {
+                    "render"
+                });
             }
         }
     }
@@ -2165,9 +2576,9 @@ impl IslandInner {
             return;
         }
 
-        let prev_hover_idx = self.hover_pos.and_then(|(px, py)| {
-            self.hit_regions.iter().rposition(|r| r.contains(px, py))
-        });
+        let prev_hover_idx = self
+            .hover_pos
+            .and_then(|(px, py)| self.hit_regions.iter().rposition(|r| r.contains(px, py)));
         let next_hover_idx = self.hit_regions.iter().rposition(|r| r.contains(x, y));
         self.hover_pos = Some((x, y));
 
@@ -2194,11 +2605,23 @@ impl IslandInner {
             .cloned();
 
         let Some(region) = hit else {
+            if self.clip_search_focused {
+                self.set_clip_search_focus(false);
+            }
             if !self.expanded {
                 self.set_expanded(true, false);
             }
             return;
         };
+
+        if self.clip_search_focused
+            && !matches!(
+                region.action,
+                HitAction::FocusClipboardSearch | HitAction::ClearClipboardSearch
+            )
+        {
+            self.set_clip_search_focus(false);
+        }
 
         match region.action {
             HitAction::MediaSeekBar => {
@@ -2363,12 +2786,7 @@ impl IslandInner {
 
         let dpi_scale = self.cached_mon.scale();
         let div_y = tab_strip_divider_y(self.body_local_y, dpi_scale, open_size_percent);
-        let zone = classify_wheel_zone(
-            self.hover_pos,
-            self.body_local_x,
-            self.body_local_w,
-            div_y,
-        );
+        let zone = classify_wheel_zone(self.hover_pos, self.body_local_x, self.body_local_w, div_y);
 
         let vol_dir: i32 = if delta > 0 { 1 } else { -1 };
         let hovered_hit = self.hover_pos.and_then(|(hx, hy)| {
@@ -2431,7 +2849,10 @@ impl IslandInner {
                             let dir = if reverse_scroll { 1.0 } else { -1.0 };
                             let base = self.notif_scroll_target.unwrap_or(self.notif_scroll_y);
                             let next = (base + notches * dir * step)
-                                .clamp(self.notif_scroll_y - lead_cap, self.notif_scroll_y + lead_cap)
+                                .clamp(
+                                    self.notif_scroll_y - lead_cap,
+                                    self.notif_scroll_y + lead_cap,
+                                )
                                 .clamp(0.0, max_s);
                             if (next - base).abs() > 0.05 {
                                 self.notif_scroll_target = Some(next);
@@ -2480,9 +2901,14 @@ impl IslandInner {
                             SysSubTab::Processes => proc_len,
                             SysSubTab::Ports => port_len,
                         };
-                        if let Some(next) =
-                            scroll_list_offset(self.sys_offset, total, 5, list_delta, reverse_scroll, 1)
-                        {
+                        if let Some(next) = scroll_list_offset(
+                            self.sys_offset,
+                            total,
+                            5,
+                            list_delta,
+                            reverse_scroll,
+                            1,
+                        ) {
                             self.sys_offset = next;
                             self.local_dirty = true;
                         }
@@ -2526,6 +2952,20 @@ impl IslandInner {
                             self.local_dirty = true;
                         }
                     }
+                    IslandTab::Scratchpad if self.notes_view_snippets => {
+                        let snip_len = self.snippets_cache.len();
+                        if let Some(next) = scroll_list_offset(
+                            self.snippets_offset,
+                            snip_len,
+                            4,
+                            list_delta,
+                            reverse_scroll,
+                            1,
+                        ) {
+                            self.snippets_offset = next;
+                            self.local_dirty = true;
+                        }
+                    }
                     _ => {}
                 }
                 return;
@@ -2564,6 +3004,60 @@ impl IslandInner {
         }
     }
 
+    fn handle_mouse_hwheel(&mut self, delta: i16) {
+        if delta == 0 {
+            return;
+        }
+        if !self.expanded {
+            self.set_expanded(true, false);
+            self.local_dirty = true;
+            return;
+        }
+        let (reverse_scroll, tab_scroll_delay_ms) = match self.state.lock() {
+            Ok(s) => (s.config.reverse_scroll, s.config.tab_scroll_delay_ms),
+            Err(_) => return,
+        };
+        let hold_ms = tab_scroll_delay_ms.clamp(50, 180) as u64;
+        if self
+            .last_tab_scroll_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(hold_ms))
+        {
+            return;
+        }
+        let now = Instant::now();
+        let stale = self
+            .hscroll_at
+            .is_none_or(|t| now.duration_since(t) > Duration::from_millis(350));
+        if stale {
+            self.hscroll_accum = 0;
+        }
+        self.hscroll_at = Some(now);
+
+        let Some(dir) = compute_hwheel_tab_step(&mut self.hscroll_accum, delta, reverse_scroll)
+        else {
+            return;
+        };
+        self.last_tab_scroll_at = Some(now);
+        let next_tab = if dir > 0 {
+            self.local_tab.next()
+        } else {
+            self.local_tab.prev()
+        };
+        if self.clip_search_focused && next_tab != IslandTab::Clipboard {
+            self.set_clip_search_focus(false);
+        }
+        if next_tab == IslandTab::Scratchpad && self.notes_view_snippets {
+            self.ensure_snippets_loaded();
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.active_tab = next_tab;
+            s.dirty_island = true;
+        }
+        self.local_tab = next_tab;
+        self.snap_cache = None;
+        self.local_dirty = true;
+    }
+
     fn adjust_master_volume(&mut self, delta_vol: f32) {
         if let Ok(mut s) = self.state.lock() {
             let next = (s.audio.master_volume + delta_vol).clamp(0.0, 1.0);
@@ -2579,7 +3073,8 @@ impl IslandInner {
             if let Some(sess) = s.audio.sessions.iter_mut().find(|a| a.pid == pid) {
                 let next = (sess.volume + delta_vol).clamp(0.0, 1.0);
                 sess.volume = next;
-                s.audio.push_command(AudioCommand::SetSessionVolume(pid, next));
+                s.audio
+                    .push_command(AudioCommand::SetSessionVolume(pid, next));
                 s.dirty_island = true;
             }
         }
@@ -2738,6 +3233,12 @@ impl IslandInner {
                 self.set_expanded(true, true);
             }
             HitAction::SelectTab(tab) => {
+                if self.clip_search_focused && tab != IslandTab::Clipboard {
+                    self.set_clip_search_focus(false);
+                }
+                if tab == IslandTab::Scratchpad && self.notes_view_snippets {
+                    self.ensure_snippets_loaded();
+                }
                 if let Ok(mut s) = self.state.lock() {
                     s.active_tab = tab;
                     s.dirty_island = true;
@@ -2819,7 +3320,11 @@ impl IslandInner {
                     let _ = s.config.save();
                     s.push_notice(
                         "Keep Awake",
-                        if v { "Display sleep prevented" } else { "Normal sleep restored" },
+                        if v {
+                            "Display sleep prevented"
+                        } else {
+                            "Normal sleep restored"
+                        },
                         None,
                         NoticeKind::Power,
                     );
@@ -2850,7 +3355,11 @@ impl IslandInner {
                         Ok(is_dark) => {
                             s.push_notice(
                                 "Windows Theme",
-                                if is_dark { "Dark Mode enabled" } else { "Light Mode enabled" },
+                                if is_dark {
+                                    "Dark Mode enabled"
+                                } else {
+                                    "Light Mode enabled"
+                                },
                                 None,
                                 NoticeKind::Info,
                             );
@@ -2875,7 +3384,11 @@ impl IslandInner {
                     s.audio.push_command(AudioCommand::ToggleMicMute);
                     s.push_notice(
                         "Microphone",
-                        if next_muted { "Mic muted" } else { "Mic unmuted" },
+                        if next_muted {
+                            "Mic muted"
+                        } else {
+                            "Mic unmuted"
+                        },
                         None,
                         NoticeKind::Info,
                     );
@@ -2886,11 +3399,65 @@ impl IslandInner {
                 let st = self.state.clone();
                 let _ = std::thread::spawn(move || {
                     quick_tools::empty_recycle_bin();
-                    notifications::push_toast(&st, "Recycle Bin", "Emptied", None, NoticeKind::Success);
+                    notifications::push_toast(
+                        &st,
+                        "Recycle Bin",
+                        "Emptied",
+                        None,
+                        NoticeKind::Success,
+                    );
                 });
             }
             HitAction::LockScreen => {
                 quick_tools::lock_workstation();
+            }
+            HitAction::ToggleDnd => {
+                if let Ok(mut s) = self.state.lock() {
+                    let next = !s.dnd_active;
+                    s.dnd_active = next;
+                    s.config.dnd_active = next;
+                    let _ = s.config.save();
+                    s.push_notice(
+                        "Focus / DND",
+                        if next {
+                            "Notifications silenced"
+                        } else {
+                            "Notifications restored"
+                        },
+                        None,
+                        NoticeKind::Info,
+                    );
+                    s.mark_all_dirty();
+                }
+                self.snap_cache = None;
+                self.local_dirty = true;
+            }
+            HitAction::TriggerScreenRecord => {
+                self.set_expanded(false, false);
+                quick_tools::trigger_screen_recorder();
+            }
+            HitAction::ToggleHotspot => {
+                quick_tools::toggle_mobile_hotspot();
+                notifications::push_toast(
+                    &self.state,
+                    "Mobile Hotspot",
+                    "Toggling hotspot...",
+                    None,
+                    NoticeKind::Info,
+                );
+            }
+            HitAction::SnapWindow(layout) => {
+                let my_key = self.monitor_key();
+                let ok = window_snap::snap_target_window(layout, my_key);
+                if !ok {
+                    notifications::push_toast(
+                        &self.state,
+                        "Window Snap",
+                        "No eligible window to snap",
+                        None,
+                        NoticeKind::Info,
+                    );
+                }
             }
             HitAction::OpenNotification {
                 app,
@@ -2923,7 +3490,7 @@ impl IslandInner {
                 if self.notif_app_filter != app {
                     self.notif_app_filter = app;
                     self.notif_scroll_y = 0.0;
-                self.notif_scroll_target = None;
+                    self.notif_scroll_target = None;
                     self.local_dirty = true;
                 }
             }
@@ -2961,6 +3528,70 @@ impl IslandInner {
                 if let Ok(mut s) = self.state.lock() {
                     s.remove_shelf_file(idx);
                 }
+            }
+            HitAction::CopyShelfFilePath(idx) => {
+                let path = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.shelf_files.get(idx).map(|f| f.path.clone()));
+                if let Some(p) = path {
+                    let _ = clipboard::set_clipboard_text(&p);
+                    notifications::push_toast(
+                        &self.state,
+                        "Path Copied",
+                        p,
+                        None,
+                        NoticeKind::Clipboard,
+                    );
+                }
+            }
+            HitAction::ZipShelfFile(idx) => {
+                let path = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.shelf_files.get(idx).map(|f| f.path.clone()));
+                if let Some(p) = path {
+                    let st = self.state.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("nm-zip".into())
+                        .spawn(move || match quick_tools::archive_path_to_zip(&p) {
+                            Ok(zip_path) => {
+                                let name = Path::new(&zip_path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| zip_path.clone());
+                                if let Ok(mut s) = st.lock() {
+                                    s.add_shelf_file(zip_path);
+                                    s.push_notice("Archived", name, None, NoticeKind::Success);
+                                }
+                            }
+                            Err(err) => {
+                                notifications::push_toast(
+                                    &st,
+                                    "Zip Failed",
+                                    err,
+                                    None,
+                                    NoticeKind::Warning,
+                                );
+                            }
+                        });
+                }
+            }
+            HitAction::SendShelfFileToPhone(_idx) => {
+                self.show_qr = true;
+                let url = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.send_to_phone_url.clone());
+                if let Some(u) = url {
+                    if let Some(matrix) = files_shelf::qr_matrix_for_url(&u) {
+                        self.qr_cache = Some((u, matrix));
+                    }
+                }
+                self.local_dirty = true;
             }
             HitAction::ToggleSendToPhoneQr => {
                 self.show_qr = !self.show_qr;
@@ -3055,6 +3686,18 @@ impl IslandInner {
                 }
                 self.local_dirty = true;
             }
+            HitAction::FocusClipboardSearch => {
+                self.set_clip_search_focus(true);
+            }
+            HitAction::ClearClipboardSearch => {
+                if let Ok(mut s) = self.state.lock() {
+                    s.clipboard_search.clear();
+                    s.dirty_island = true;
+                }
+                self.reset_clip_scroll();
+                self.snap_cache = None;
+                self.local_dirty = true;
+            }
             HitAction::TimerSetMode(mode) => {
                 if let Ok(mut s) = self.state.lock() {
                     s.timer.set_mode(mode);
@@ -3083,6 +3726,31 @@ impl IslandInner {
                     s.dirty_taskbar = true;
                 }
             }
+            HitAction::ToggleEyeCare => {
+                if let Ok(mut s) = self.state.lock() {
+                    let next = !s.config.eye_care_enabled;
+                    s.config.eye_care_enabled = next;
+                    if !next {
+                        s.eye_care_elapsed_sec = 0;
+                        s.eye_care_break_remaining_sec = 0;
+                    }
+                    let interval_min = s.config.eye_care_interval_min.max(5);
+                    let _ = s.config.save();
+                    s.push_notice(
+                        "20-20-20 Eye Care",
+                        if next {
+                            format!("Enabled · every {interval_min}m")
+                        } else {
+                            "Disabled".to_string()
+                        },
+                        None,
+                        NoticeKind::Timer,
+                    );
+                    s.mark_all_dirty();
+                }
+                self.snap_cache = None;
+                self.local_dirty = true;
+            }
             HitAction::SysSelectSubTab(sub) => {
                 self.sys_sub_tab = sub;
                 self.sys_offset = 0;
@@ -3109,6 +3777,94 @@ impl IslandInner {
                         );
                     }
                 }
+            }
+            HitAction::OpenLocalPort(port) => {
+                system_monitor::open_localhost_port(port);
+                notifications::push_toast(
+                    &self.state,
+                    "Localhost",
+                    format!("Opening http://localhost:{port}"),
+                    None,
+                    NoticeKind::Info,
+                );
+            }
+            HitAction::SetNotesMode(show_snippets) => {
+                self.notes_view_snippets = show_snippets;
+                if show_snippets {
+                    self.ensure_snippets_loaded();
+                }
+                self.local_dirty = true;
+            }
+            HitAction::CopySnippet(id) => {
+                self.ensure_snippets_loaded();
+                if let Some(snip) = self.snippets_cache.iter().find(|s| s.id == id).cloned() {
+                    let _ = clipboard::set_clipboard_text(&snip.content);
+                    notifications::push_toast(
+                        &self.state,
+                        "Snippet copied",
+                        format!("{} · {}", snip.trigger, snip.title),
+                        None,
+                        NoticeKind::Clipboard,
+                    );
+                }
+            }
+            HitAction::AddSnippetFromClip => {
+                self.ensure_snippets_loaded();
+                let clip_txt = self.state.lock().ok().and_then(|s| {
+                    s.clipboard
+                        .iter()
+                        .find(|c| c.image_png.is_none() && !c.text.trim().is_empty())
+                        .map(|c| c.text.clone())
+                });
+                if let Some(content) = clip_txt {
+                    let first_line = content
+                        .trim()
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("Snippet")
+                        .trim();
+                    let title: String = first_line.chars().take(28).collect();
+                    let slug: String = first_line
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(8)
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    let trigger = if slug.is_empty() {
+                        format!("/clip{}", self.snippets_cache.len() + 1)
+                    } else {
+                        format!("/{slug}")
+                    };
+                    self.snippets_cache = snippets::add_snippet(
+                        trigger.clone(),
+                        title.clone(),
+                        content,
+                        "Saved".into(),
+                    );
+                    self.snippets_offset = self.snippets_cache.len().saturating_sub(4);
+                    self.local_dirty = true;
+                    notifications::push_toast(
+                        &self.state,
+                        "Snippet saved",
+                        format!("{trigger} · {title}"),
+                        None,
+                        NoticeKind::Success,
+                    );
+                } else {
+                    notifications::push_toast(
+                        &self.state,
+                        "Snippets",
+                        "Copy some text first to save a snippet",
+                        None,
+                        NoticeKind::Info,
+                    );
+                }
+            }
+            HitAction::DeleteSnippet(id) => {
+                self.snippets_cache = snippets::delete_snippet(id);
+                let max_off = self.snippets_cache.len().saturating_sub(4);
+                self.snippets_offset = self.snippets_offset.min(max_off);
+                self.local_dirty = true;
             }
             HitAction::SelectScratchTab(idx) => {
                 if let Ok(mut s) = self.state.lock() {
@@ -3146,7 +3902,12 @@ impl IslandInner {
                             s.dirty_island = true;
                         }
                     } else {
-                        s.push_notice("Scratchpad", "Clipboard history is empty", None, NoticeKind::Info);
+                        s.push_notice(
+                            "Scratchpad",
+                            "Clipboard history is empty",
+                            None,
+                            NoticeKind::Info,
+                        );
                     }
                 }
             }
@@ -3197,7 +3958,13 @@ impl IslandInner {
                         );
                     }
                     Some(Err(e)) => {
-                        notifications::push_toast(&self.state, "Save Failed", e, None, NoticeKind::Warning);
+                        notifications::push_toast(
+                            &self.state,
+                            "Save Failed",
+                            e,
+                            None,
+                            NoticeKind::Warning,
+                        );
                     }
                     None => {}
                 }
@@ -3236,15 +4003,62 @@ impl IslandInner {
                 self.agents_offset = 0;
                 ai_agents::clear_sessions(&self.state);
             }
+            HitAction::ClearFinishedAgents => {
+                self.agents_offset = 0;
+                if let Ok(mut s) = self.state.lock() {
+                    s.clear_finished_agents();
+                }
+                self.snap_cache = None;
+                self.local_dirty = true;
+            }
+            HitAction::AgentCopyContext {
+                source,
+                status,
+                last_event,
+                detail,
+            } => {
+                let git = git_context::extract_workspace_dir(&detail)
+                    .and_then(|dir| git_context::get_git_context_cached(&dir));
+                let prompt = git_context::build_agent_context_prompt(
+                    &source,
+                    &status,
+                    &last_event,
+                    &detail,
+                    git.as_ref(),
+                );
+                let _ = clipboard::set_clipboard_text(&prompt);
+                if let Ok(mut s) = self.state.lock() {
+                    s.add_clipboard_item(prompt, false);
+                    s.push_notice(
+                        "Context Copied",
+                        format!("{source} · {status}"),
+                        None,
+                        NoticeKind::Clipboard,
+                    );
+                }
+            }
+            HitAction::AgentOpenTerminal(dir) => {
+                git_context::open_terminal_at(&dir);
+                self.set_expanded(false, false);
+            }
+            HitAction::AgentOpenEditor(dir) => {
+                git_context::open_editor_at(&dir);
+                self.set_expanded(false, false);
+            }
             HitAction::ToggleSessionMute(pid) => {
                 if let Ok(mut s) = self.state.lock() {
                     s.audio.push_command(AudioCommand::ToggleSessionMute(pid));
                 }
             }
             HitAction::MixerPage(delta) => {
-                let total = self.state.lock().map(|s| s.audio.sessions.len()).unwrap_or(0);
+                let total = self
+                    .state
+                    .lock()
+                    .map(|s| s.audio.sessions.len())
+                    .unwrap_or(0);
                 let max_off = total.saturating_sub(4);
-                self.mixer_offset = (self.mixer_offset as i32 + delta).clamp(0, max_off as i32) as usize;
+                self.mixer_offset =
+                    (self.mixer_offset as i32 + delta).clamp(0, max_off as i32) as usize;
             }
             HitAction::OpenDownload(idx) => {
                 let path = self
@@ -3276,7 +4090,12 @@ impl IslandInner {
                     let next = cycle_taskbar_position(s.config.taskbar_position);
                     s.config.taskbar_position = next;
                     let _ = s.config.save();
-                    s.push_notice("Taskbar", format!("Moved to {}", next.label()), None, NoticeKind::Info);
+                    s.push_notice(
+                        "Taskbar",
+                        format!("Moved to {}", next.label()),
+                        None,
+                        NoticeKind::Info,
+                    );
                     s.mark_all_dirty();
                 }
             }
@@ -3290,7 +4109,11 @@ impl IslandInner {
                     let _ = s.config.save();
                     s.push_notice(
                         "Telemetry HUD",
-                        if next { "Overlay enabled" } else { "Overlay hidden" },
+                        if next {
+                            "Overlay enabled"
+                        } else {
+                            "Overlay hidden"
+                        },
                         None,
                         NoticeKind::Info,
                     );
@@ -3305,7 +4128,12 @@ impl IslandInner {
                     };
                     let lbl = s.config.shape.label();
                     let _ = s.config.save();
-                    s.push_notice("Island Shape", format!("Switched to {lbl}"), None, NoticeKind::Info);
+                    s.push_notice(
+                        "Island Shape",
+                        format!("Switched to {lbl}"),
+                        None,
+                        NoticeKind::Info,
+                    );
                     s.mark_all_dirty();
                 }
             }
@@ -3335,7 +4163,17 @@ unsafe extern "system" fn island_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<IslandInner>;
+            if !ptr.is_null() {
+                if let Ok(inner) = (&*ptr).try_borrow() {
+                    if inner.clip_search_focused {
+                        return LRESULT(MA_ACTIVATE as isize);
+                    }
+                }
+            }
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
         _ => {}
     }
 
@@ -3405,6 +4243,27 @@ unsafe extern "system" fn island_wnd_proc(
                     inner.handle_mouse_wheel(delta);
                     return LRESULT(0);
                 }
+                WM_MOUSEHWHEEL_MSG => {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    inner.handle_mouse_hwheel(delta);
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN => {
+                    if inner.handle_key_down((wparam.0 & 0xFFFF) as u16) {
+                        return LRESULT(0);
+                    }
+                }
+                WM_CHAR => {
+                    if inner.handle_char(wparam.0 as u32) {
+                        return LRESULT(0);
+                    }
+                }
+                WM_KILLFOCUS => {
+                    if inner.clip_search_focused {
+                        inner.set_clip_search_focus(false);
+                    }
+                    return LRESULT(0);
+                }
                 WM_DROPFILES => {
                     let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
                     inner.handle_drop_files(hdrop);
@@ -3441,7 +4300,8 @@ unsafe extern "system" fn island_wnd_proc(
                                 "WM_WINDOWPOSCHANGED insertAfter=0x{:x} flags=0x{:x}",
                                 wp.hwndInsertAfter.0 as isize, wp.flags.0
                             ));
-                            inner.fg_watch_until = Some(Instant::now() + Duration::from_millis(400));
+                            inner.fg_watch_until =
+                                Some(Instant::now() + Duration::from_millis(400));
                             inner.needs_topmost_reassert = true;
                             inner.reassert_topmost("wpos_changed");
                         }
@@ -3454,7 +4314,6 @@ unsafe extern "system" fn island_wnd_proc(
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
-
 
 // ============================================================================
 // Core Direct2D Rendering Pipeline
@@ -3489,7 +4348,12 @@ pub(crate) fn launch_app_by_name(app_name: &str) {
         );
     }
 
-    fn find_shortcut(dir: &std::path::Path, needle: &str, app_key: &str, depth: usize) -> Option<String> {
+    fn find_shortcut(
+        dir: &std::path::Path,
+        needle: &str,
+        app_key: &str,
+        depth: usize,
+    ) -> Option<String> {
         if depth > 4 {
             return None;
         }
@@ -3603,7 +4467,6 @@ pub(super) fn step_liquid_drop_spring(
     }
     true
 }
-
 
 // Small Formatting & Color Utilities
 // ============================================================================
@@ -3844,8 +4707,8 @@ fn target_tab_for_collapsed_state(s: &SharedState) -> Option<IslandTab> {
         }
     }
 
-    // Priority 2: Running Timer
-    if s.timer.running {
+    // Priority 2: Running Timer or active 20-20-20 eye break
+    if s.timer.running || s.eye_care_break_remaining_sec > 0 {
         return Some(IslandTab::Timer);
     }
 
@@ -3913,7 +4776,11 @@ pub(super) fn measure_hovered_notif_banner_height(
     } else {
         0.0
     };
-    let body_text = if !subtitle.is_empty() { subtitle } else { title };
+    let body_text = if !subtitle.is_empty() {
+        subtitle
+    } else {
+        title
+    };
     let body_px = if !body_text.is_empty() {
         engine
             .measure_text_wrapped(body_text, font, 12.5 * dpi, false, inner_w_px)
@@ -3927,6 +4794,64 @@ pub(super) fn measure_hovered_notif_banner_height(
     let padding_px = 14.0 * dpi;
     let req_h_px = header_px + title_px + body_px + footer_hint_px + padding_px;
     (req_h_px / (dpi * sz_sc)).clamp(108.0, 300.0)
+}
+
+/// Normalize rich/copied text into clean plain text (standard `\n` newlines, stripped stray control chars).
+fn normalize_plain_text(text: &str) -> String {
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    unified
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect()
+}
+
+/// Synthesize `Ctrl+V` into the current foreground window after setting plain text on the clipboard.
+fn send_ctrl_v() {
+    const VK_V: u16 = 0x56;
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_CONTROL.0, false),
+        key(VK_V, false),
+        key(VK_V, true),
+        key(VK_CONTROL.0, true),
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+/// Accumulate horizontal wheel / touchpad deltas into a discrete tab step (`+1` next, `-1` prev).
+fn compute_hwheel_tab_step(accum: &mut i32, delta: i16, reverse_scroll: bool) -> Option<i32> {
+    if delta == 0 {
+        return None;
+    }
+    let d = delta as i32;
+    if *accum != 0 && accum.signum() != d.signum() {
+        *accum = 0;
+    }
+    *accum += d;
+    const THRESHOLD: i32 = 90;
+    if accum.abs() < THRESHOLD {
+        return None;
+    }
+    let step = if *accum > 0 { 1 } else { -1 };
+    *accum = 0;
+    Some(if reverse_scroll { -step } else { step })
 }
 
 #[cfg(test)]
@@ -3983,14 +4908,22 @@ mod tests {
         hover_cfg.hide_in_fullscreen = false;
         hover_cfg.hide_in_fullscreen_attached = false;
         hover_cfg.taskbar_enabled = true;
-        assert!(!should_stealth_collapse(&hover_cfg, false, false, false, false));
+        assert!(!should_stealth_collapse(
+            &hover_cfg, false, false, false, false
+        ));
         hover_cfg.taskbar_enabled = false;
-        assert!(should_stealth_collapse(&hover_cfg, false, false, false, false));
+        assert!(should_stealth_collapse(
+            &hover_cfg, false, false, false, false
+        ));
         // Fullscreen state cooperates with hover hiding: either policy collapses
         // the notch into the mini pill, so it never floats over a game.
-        assert!(should_stealth_collapse(&hover_cfg, false, true, false, false));
+        assert!(should_stealth_collapse(
+            &hover_cfg, false, true, false, false
+        ));
         hover_cfg.hide_in_fullscreen = true;
-        assert!(should_stealth_collapse(&hover_cfg, false, true, false, false));
+        assert!(should_stealth_collapse(
+            &hover_cfg, false, true, false, false
+        ));
     }
 
     #[test]
@@ -4101,5 +5034,31 @@ mod tests {
             (huge_h - 300.0).abs() < 0.01,
             "huge notification should clamp to 300.0, got {huge_h}"
         );
+    }
+
+    #[test]
+    fn hwheel_accumulator_switches_tabs_cleanly_with_reverse_option() {
+        let mut acc = 0i32;
+        assert_eq!(compute_hwheel_tab_step(&mut acc, 40, false), None);
+        assert_eq!(compute_hwheel_tab_step(&mut acc, 60, false), Some(1));
+        assert_eq!(acc, 0);
+
+        assert_eq!(compute_hwheel_tab_step(&mut acc, -120, false), Some(-1));
+        assert_eq!(compute_hwheel_tab_step(&mut acc, 120, true), Some(-1));
+
+        // Direction flip resets accumulator instead of fighting stale remainder
+        assert_eq!(compute_hwheel_tab_step(&mut acc, 50, false), None);
+        assert_eq!(compute_hwheel_tab_step(&mut acc, -50, false), None);
+        assert_eq!(compute_hwheel_tab_step(&mut acc, -50, false), Some(-1));
+    }
+
+    #[test]
+    fn eye_break_maps_collapsed_hover_to_timer_and_plain_text_strips_controls() {
+        let mut s = SharedState::new(AppConfig::default());
+        s.eye_care_break_remaining_sec = 18;
+        assert_eq!(target_tab_for_collapsed_state(&s), Some(IslandTab::Timer));
+
+        let raw = "Hello\r\nWorld\u{0007}\tOK\r!";
+        assert_eq!(normalize_plain_text(raw), "Hello\nWorld\tOK\n!");
     }
 }

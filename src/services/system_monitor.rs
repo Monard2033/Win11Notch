@@ -11,7 +11,9 @@ use sysinfo::{
     RefreshKind, System,
 };
 use windows::core::{GUID, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HLOCAL, NO_ERROR};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HLOCAL, NO_ERROR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
@@ -45,8 +47,191 @@ const PROTECTED_PROCESSES: &[&str] = &[
 
 #[link(name = "powrprof")]
 extern "system" {
-    fn PowerGetActiveScheme(user_root_power_key: *const std::ffi::c_void, active_policy_guid: *mut *mut GUID) -> u32;
-    fn PowerSetActiveScheme(user_root_power_key: *const std::ffi::c_void, scheme_guid: *const GUID) -> u32;
+    fn PowerGetActiveScheme(
+        user_root_power_key: *const std::ffi::c_void,
+        active_policy_guid: *mut *mut GUID,
+    ) -> u32;
+    fn PowerSetActiveScheme(
+        user_root_power_key: *const std::ffi::c_void,
+        scheme_guid: *const GUID,
+    ) -> u32;
+}
+
+// Lightweight native Windows PDH GPU engine utilization query (no extra Cargo feature needed).
+const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PdhFmtCounterValueDouble {
+    c_status: u32,
+    double_value: f64,
+}
+
+#[repr(C)]
+struct PdhFmtCounterValueItemW {
+    sz_name: *mut u16,
+    fmt_value: PdhFmtCounterValueDouble,
+}
+
+#[link(name = "pdh")]
+extern "system" {
+    fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut isize) -> u32;
+    fn PdhCloseQuery(query: isize) -> u32;
+    fn PdhAddEnglishCounterW(
+        query: isize,
+        full_counter_path: *const u16,
+        user_data: usize,
+        counter: *mut isize,
+    ) -> u32;
+    fn PdhCollectQueryData(query: isize) -> u32;
+    fn PdhGetFormattedCounterArrayW(
+        counter: isize,
+        dw_format: u32,
+        lpdw_buffer_size: *mut u32,
+        lpdw_item_count: *mut u32,
+        item_buffer: *mut PdhFmtCounterValueItemW,
+    ) -> u32;
+}
+
+struct GpuPdhMonitor {
+    query: isize,
+    counter: isize,
+    primed: bool,
+    buf: Vec<u8>,
+}
+
+impl GpuPdhMonitor {
+    fn new() -> Option<Self> {
+        unsafe {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
+                return None;
+            }
+            let path: Vec<u16> = "\\GPU Engine(*engtype_3D*)\\Utilization Percentage\0"
+                .encode_utf16()
+                .collect();
+            let mut counter: isize = 0;
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || counter == 0 {
+                let _ = PdhCloseQuery(query);
+                return None;
+            }
+            let primed = PdhCollectQueryData(query) == 0;
+            Some(Self {
+                query,
+                counter,
+                primed,
+                buf: Vec::with_capacity(16 * 1024),
+            })
+        }
+    }
+
+    fn sample(&mut self) -> Option<f32> {
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            if !self.primed {
+                self.primed = true;
+                return None;
+            }
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let rc = PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                std::ptr::null_mut(),
+            );
+            if rc != PDH_MORE_DATA || buf_size == 0 || buf_size > 2 * 1024 * 1024 {
+                return Some(0.0);
+            }
+            if self.buf.len() < buf_size as usize {
+                self.buf.resize(buf_size as usize, 0);
+            }
+            let rc2 = PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                self.buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
+            );
+            if rc2 != 0 {
+                return None;
+            }
+            let items = std::slice::from_raw_parts(
+                self.buf.as_ptr() as *const PdhFmtCounterValueItemW,
+                item_count as usize,
+            );
+            let mut total = 0.0_f64;
+            for item in items {
+                if item.fmt_value.c_status == 0 && item.fmt_value.double_value.is_finite() {
+                    total += item.fmt_value.double_value.max(0.0);
+                }
+            }
+            Some((total as f32).clamp(0.0, 100.0))
+        }
+    }
+}
+
+impl Drop for GpuPdhMonitor {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+/// Returns `true` for common local developer server ports worth highlighting in the Ports Radar.
+pub fn is_dev_server_port(port: u16) -> bool {
+    matches!(
+        port,
+        3000 | 3001
+            | 3333
+            | 4000
+            | 4173
+            | 4200
+            | 4321
+            | 5000
+            | 5173
+            | 5174
+            | 5175
+            | 5500
+            | 6006
+            | 8000
+            | 8001
+            | 8080
+            | 8081
+            | 8443
+            | 8787
+            | 8888
+            | 9000
+            | 9222
+            | 47824
+    )
+}
+
+/// Open `http://localhost:<port>` in the default browser.
+pub fn open_localhost_port(port: u16) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let url = format!("http://localhost:{port}");
+    let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(url_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 static LAST_LOCAL_PLAN_SET_MS: AtomicU64 = AtomicU64::new(0);
@@ -100,8 +285,9 @@ fn classify_power_scheme(guid_lower: &str, name_lower: Option<&str>) -> Option<u
     match guid_lower {
         "a1841308-3541-4fab-bc81-f71556f20b4a" => return Some(0), // Power saver
         "381b4222-f694-41f0-9685-ff5bb260df2e" => return Some(1), // Balanced
-        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
-        | "e9a42b02-d5df-448d-aa00-03f14749eb61" => return Some(2), // High / Ultimate Performance
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" | "e9a42b02-d5df-448d-aa00-03f14749eb61" => {
+            return Some(2)
+        } // High / Ultimate Performance
         _ => {}
     }
     let name = name_lower?;
@@ -289,6 +475,8 @@ fn run_loop(state: AppState) {
     let mut last_taskbar_metrics: Option<(crate::config::TaskbarPosition, String)> = None;
 
     // Initial warmup wait so CPU deltas are valid on first sample
+    let mut gpu_mon = GpuPdhMonitor::new();
+    let mut last_gpu_pct: f32 = 0.0;
     if sleep_interruptible(&state, Duration::from_millis(500)) {
         return;
     }
@@ -385,6 +573,15 @@ fn run_loop(state: AppState) {
         // 5. Battery status via Win32 GetSystemPowerStatus
         let (has_battery, battery_percent, battery_charging) = read_battery_status();
 
+        // 5b. Real GPU 3D engine utilization via Windows PDH (~2.4s cadence)
+        if tick_count % 2 == 0 {
+            if let Some(ref mut gm) = gpu_mon {
+                if let Some(pct) = gm.sample() {
+                    last_gpu_pct = pct;
+                }
+            }
+        }
+
         // 6. Open TCP listening ports every ~5 seconds (every 4th tick)
         let refreshed_ports = if tick_count % 4 == 0 {
             let pid_map: HashMap<u32, String> = sys
@@ -427,6 +624,7 @@ fn run_loop(state: AppState) {
             s.stats.ram_used_gb = ram_used_gb;
             s.stats.ram_total_gb = ram_total_gb;
             s.stats.ram_percent = ram_percent;
+            s.stats.gpu_percent = last_gpu_pct;
             s.stats.net_down_kbps = net_down_kbps;
             s.stats.net_up_kbps = net_up_kbps;
             s.stats.disk_percent = disk_percent;
@@ -578,10 +776,8 @@ pub fn enumerate_tcp_listening_ports(pid_map: &HashMap<u32, String>) -> Vec<Port
     let table_ptr = buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
     let num_entries = unsafe { (*table_ptr).dwNumEntries } as usize;
     let header_size = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-    let max_rows = buffer
-        .len()
-        .saturating_sub(header_size)
-        / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_rows =
+        buffer.len().saturating_sub(header_size) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
     let count = num_entries.min(max_rows);
 
     let rows_ptr = unsafe { (*table_ptr).table.as_ptr() };

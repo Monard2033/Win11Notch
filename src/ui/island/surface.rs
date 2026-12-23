@@ -7,7 +7,9 @@ use crate::config::{
 use crate::state::{ActiveNotice, IslandTab, PetAction, PetState, SharedState};
 use crate::theme::{lerp_f32, resolve_font_family, Rgba, SurfacePalette};
 use crate::ui::icons::{self, IconId};
-use crate::win32::d2d::{extract_album_palette, extract_dominant_color, Canvas, NotchEdge, TextAlign};
+use crate::win32::d2d::{
+    extract_album_palette, extract_dominant_color, Canvas, NotchEdge, TextAlign,
+};
 
 use super::tabs_primary::{
     draw_album_art, draw_visualizer, render_tab_clipboard, render_tab_controls, render_tab_files,
@@ -18,7 +20,7 @@ use super::tabs_secondary::{
     render_tab_system, render_tab_tools,
 };
 use super::{
-    ClipboardFilter, is_hovered, metric_load_color, notice_kind_color, notice_kind_icon, push_hit,
+    is_hovered, metric_load_color, notice_kind_color, notice_kind_icon, push_hit, ClipboardFilter,
     HitAction, HitRegion, LocalUiView, RenderSnapshot, SysSubTab,
 };
 
@@ -86,6 +88,10 @@ pub fn draw_island_preview(
         clip_scroll_y: 0.0,
         clip_max_scroll_y: &preview_max_scroll,
         clip_filter: ClipboardFilter::All,
+        clip_search_focused: false,
+        notes_view_snippets: false,
+        snippets: &[],
+        snippets_offset: 0,
         sys_offset: 0,
         agents_offset: 0,
         mixer_offset: 0,
@@ -120,7 +126,6 @@ pub fn draw_island_preview(
         None,
     );
 }
-
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_stealth_trigger(
@@ -166,7 +171,6 @@ pub(super) fn draw_stealth_trigger(
         action: HitAction::ExpandIsland,
     });
 }
-
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_island_surface(
@@ -506,16 +510,7 @@ pub(super) fn render_island_surface(
             );
         }
         IslandShape::Island => {
-            canvas.stroke_rounded_rect(
-                x,
-                y,
-                w,
-                h,
-                corner_r,
-                corner_r,
-                border_w,
-                border_col,
-            );
+            canvas.stroke_rounded_rect(x, y, w, h, corner_r, corner_r, border_w, border_col);
 
             // Subtle specular inner top highlight (stronger on Glass / Acrylic for rich frosted look)
             let inset = corner_r.min(w * 0.25);
@@ -539,17 +534,7 @@ pub(super) fn render_island_surface(
     // Orbiting Circular Quick Access Arc Buttons outside the card (when expanded & enabled)
     if cfg.orbit_buttons && openness > 0.35 && hits.is_some() {
         render_orbit_buttons(
-            canvas,
-            x,
-            y,
-            w,
-            h,
-            scale,
-            openness,
-            font,
-            state,
-            hover_pos,
-            &mut hits,
+            canvas, x, y, w, h, scale, openness, font, state, hover_pos, &mut hits,
         );
     }
 }
@@ -626,7 +611,13 @@ fn render_orbit_buttons(
     let rim_w = (1.0 * scale).max(0.75);
     let mut labels: Vec<(f32, f32, &str, OrbitTooltipSide, bool, bool)> = Vec::with_capacity(13);
 
-    let draw_orb = |cx: f32, cy: f32, icon: IconId, active: bool, action: HitAction, hits: &mut Option<&mut Vec<HitRegion>>| -> bool {
+    let draw_orb = |cx: f32,
+                    cy: f32,
+                    icon: IconId,
+                    active: bool,
+                    action: HitAction,
+                    hits: &mut Option<&mut Vec<HitRegion>>|
+     -> bool {
         let bx = cx - r;
         let by = cy - r;
         let hov = is_hovered(hover_pos, bx, by, btn_d, btn_d);
@@ -637,10 +628,19 @@ fn render_orbit_buttons(
             Rgba::new(0.0, 0.0, 0.0, (if light { 0.12 } else { 0.24 }) * anim_t),
         );
         let fill = match (light, active) {
-            (true, true) => orb_pal.accent_soft.lerp(Rgba::WHITE, 0.55).with_alpha((if hov { 0.99 } else { 0.96 }) * anim_t),
-            (true, false) => Rgba::from_hex_alpha(0xFFFFFF, (if hov { 0.99 } else { 0.94 }) * anim_t),
-            (false, true) => Rgba::from_hex_alpha(0x1C1C24, (if hov { 0.96 } else { 0.90 }) * anim_t),
-            (false, false) => Rgba::from_hex_alpha(0x0E0E12, (if hov { 0.95 } else { 0.88 }) * anim_t),
+            (true, true) => orb_pal
+                .accent_soft
+                .lerp(Rgba::WHITE, 0.55)
+                .with_alpha((if hov { 0.99 } else { 0.96 }) * anim_t),
+            (true, false) => {
+                Rgba::from_hex_alpha(0xFFFFFF, (if hov { 0.99 } else { 0.94 }) * anim_t)
+            }
+            (false, true) => {
+                Rgba::from_hex_alpha(0x1C1C24, (if hov { 0.96 } else { 0.90 }) * anim_t)
+            }
+            (false, false) => {
+                Rgba::from_hex_alpha(0x0E0E12, (if hov { 0.95 } else { 0.88 }) * anim_t)
+            }
         };
         let rim = orb_pal.ink((if hov || active { 0.32 } else { 0.16 }) * anim_t);
         canvas.fill_circle(cx, cy, r, fill);
@@ -660,9 +660,24 @@ fn render_orbit_buttons(
 
     // Left side: 3 circular buttons staggered in a gentle arc
     let left_items = [
-        (IconId::Grid, state.active_tab == IslandTab::Controls, HitAction::SelectTab(IslandTab::Controls), "Controls"),
-        (IconId::Battery, state.active_tab == IslandTab::System, HitAction::SelectTab(IslandTab::System), "System"),
-        (IconId::Timer, state.active_tab == IslandTab::Timer, HitAction::SelectTab(IslandTab::Timer), "Timer"),
+        (
+            IconId::Grid,
+            state.active_tab == IslandTab::Controls,
+            HitAction::SelectTab(IslandTab::Controls),
+            "Controls",
+        ),
+        (
+            IconId::Battery,
+            state.active_tab == IslandTab::System,
+            HitAction::SelectTab(IslandTab::System),
+            "System",
+        ),
+        (
+            IconId::Timer,
+            state.active_tab == IslandTab::Timer,
+            HitAction::SelectTab(IslandTab::Timer),
+            "Timer",
+        ),
     ];
     for (i, (icon, active, action, label)) in left_items.into_iter().enumerate() {
         let frac = (i as f32 + 0.5) / 3.0;
@@ -675,12 +690,25 @@ fn render_orbit_buttons(
 
     // Right side: 3 circular buttons staggered in a gentle arc
     let right_items = [
-        (IconId::VolumeHigh, state.active_tab == IslandTab::Mixer, HitAction::SelectTab(IslandTab::Mixer), "Mixer"),
         (
-            if state.audio.mic_muted { IconId::MicMute } else { IconId::Mic },
+            IconId::VolumeHigh,
+            state.active_tab == IslandTab::Mixer,
+            HitAction::SelectTab(IslandTab::Mixer),
+            "Mixer",
+        ),
+        (
+            if state.audio.mic_muted {
+                IconId::MicMute
+            } else {
+                IconId::Mic
+            },
             state.audio.mic_muted,
             HitAction::ToggleMicMute,
-            if state.audio.mic_muted { "Unmute Mic" } else { "Mute Mic" },
+            if state.audio.mic_muted {
+                "Unmute Mic"
+            } else {
+                "Mute Mic"
+            },
         ),
         (IconId::Gear, false, HitAction::OpenSettings, "Settings"),
     ];
@@ -695,13 +723,48 @@ fn render_orbit_buttons(
 
     // Bottom arc: 7 circular buttons evenly spaced along a subtle downward curve
     let bottom_items = [
-        (IconId::Folder, state.active_tab == IslandTab::Files, HitAction::SelectTab(IslandTab::Files), "Files"),
-        (IconId::Sparkles, state.active_tab == IslandTab::Agents, HitAction::SelectTab(IslandTab::Agents), "AI Agents"),
-        (IconId::Music, state.active_tab == IslandTab::Music, HitAction::SelectTab(IslandTab::Music), "Music"),
-        (IconId::Clipboard, state.active_tab == IslandTab::Clipboard, HitAction::SelectTab(IslandTab::Clipboard), "Clipboard"),
-        (IconId::Monitor, state.active_tab == IslandTab::Downloads, HitAction::SelectTab(IslandTab::Downloads), "Downloads"),
-        (IconId::Eyedropper, false, HitAction::PickColor, "Color Picker"),
-        (IconId::Sliders, state.active_tab == IslandTab::Tools, HitAction::SelectTab(IslandTab::Tools), "Tools"),
+        (
+            IconId::Folder,
+            state.active_tab == IslandTab::Files,
+            HitAction::SelectTab(IslandTab::Files),
+            "Files",
+        ),
+        (
+            IconId::Sparkles,
+            state.active_tab == IslandTab::Agents,
+            HitAction::SelectTab(IslandTab::Agents),
+            "AI Agents",
+        ),
+        (
+            IconId::Music,
+            state.active_tab == IslandTab::Music,
+            HitAction::SelectTab(IslandTab::Music),
+            "Music",
+        ),
+        (
+            IconId::Clipboard,
+            state.active_tab == IslandTab::Clipboard,
+            HitAction::SelectTab(IslandTab::Clipboard),
+            "Clipboard",
+        ),
+        (
+            IconId::Monitor,
+            state.active_tab == IslandTab::Downloads,
+            HitAction::SelectTab(IslandTab::Downloads),
+            "Downloads",
+        ),
+        (
+            IconId::Eyedropper,
+            false,
+            HitAction::PickColor,
+            "Color Picker",
+        ),
+        (
+            IconId::Sliders,
+            state.active_tab == IslandTab::Tools,
+            HitAction::SelectTab(IslandTab::Tools),
+            "Tools",
+        ),
     ];
     let n = bottom_items.len() as f32;
     let span = (w + 36.0 * scale).max(260.0 * scale);
@@ -723,8 +786,7 @@ fn render_orbit_buttons(
     let border_w = (1.0 * scale).max(0.75);
     canvas.set_alpha_mul(anim_t);
     for (cx, cy, label, side, hov, active) in labels {
-        let (tw, _) =
-            canvas.measure_text(label, font, font_sz, false, 180.0 * scale, 28.0 * scale);
+        let (tw, _) = canvas.measure_text(label, font, font_sz, false, 180.0 * scale, 28.0 * scale);
         let (tip_x, tip_y, tip_w, tip_h) =
             compute_orbit_label_rect(cx, cy, r, tw, side, scale, win_w, bottom_step);
         let tip_r = tip_h * 0.5;
@@ -793,11 +855,20 @@ fn render_collapsed_content(
         hover_pos,
         hits,
     );
-    draw_privacy_dots(canvas, x, y, w, scale, &state.privacy);
+    draw_privacy_dots(
+        canvas,
+        x,
+        y,
+        w,
+        scale,
+        &state.privacy,
+        state.dnd_active,
+        palette,
+    );
 }
 
 /// iOS-style privacy indicators in the top-right corner of the collapsed
-/// notch: green = camera in use, orange = microphone in use.
+/// notch: green = camera in use, orange = microphone in use, muted moon = DND active.
 fn draw_privacy_dots(
     canvas: &Canvas<'_>,
     x: f32,
@@ -805,6 +876,8 @@ fn draw_privacy_dots(
     w: f32,
     scale: f32,
     privacy: &crate::state::PrivacyState,
+    dnd_active: bool,
+    palette: &SurfacePalette,
 ) {
     let mut dots: Vec<Rgba> = Vec::new();
     if !privacy.camera_apps.is_empty() {
@@ -820,6 +893,25 @@ fn draw_privacy_dots(
         canvas.fill_circle(cx, cy, r + 1.2 * scale, Rgba::new(0.0, 0.0, 0.0, 0.55));
         canvas.fill_circle(cx, cy, r, col);
         cx -= r * 2.0 + 3.0 * scale;
+    }
+    if dnd_active {
+        let moon_col = if palette.is_light {
+            Rgba::from_hex(0x6366F1).with_alpha(0.78)
+        } else {
+            Rgba::from_hex(0xA5B4FC).with_alpha(0.78)
+        };
+        let moon_cx = cx - 1.5 * scale;
+        let moon_cy = cy + 0.5 * scale;
+        canvas.fill_circle(moon_cx, moon_cy, 4.4 * scale, moon_col.with_alpha(0.16));
+        icons::draw_icon(
+            canvas,
+            IconId::Moon,
+            moon_cx,
+            moon_cy,
+            7.2 * scale,
+            moon_col,
+            1.2 * scale,
+        );
     }
 }
 
@@ -992,6 +1084,77 @@ fn render_collapsed_activity(
         return;
     }
 
+    // Priority 2b: 20-20-20 Eye-care break countdown pill
+    if state.eye_care_break_remaining_sec > 0 {
+        let secs = state.eye_care_break_remaining_sec;
+        let pulse = 0.65 + 0.35 * pulse_phase.sin();
+        let teal = Rgba::from_hex(0x2DD4BF);
+        let cy = y + h * 0.5;
+        canvas.fill_circle(
+            x + 8.0 * scale,
+            cy - 1.0 * scale,
+            5.0 * scale,
+            teal.with_alpha(0.30 * pulse),
+        );
+        canvas.fill_circle(x + 8.0 * scale, cy - 1.0 * scale, 2.8 * scale, teal);
+        icons::draw_icon(
+            canvas,
+            IconId::Sparkles,
+            x + 22.0 * scale,
+            cy - 1.0 * scale,
+            11.5 * scale,
+            teal,
+            1.4 * scale,
+        );
+        let label = format!("Eye break · {secs}s");
+        canvas.draw_text(
+            &label,
+            x + 32.0 * scale,
+            y - 1.5 * scale,
+            (w - 36.0 * scale).max(20.0),
+            h,
+            font,
+            11.4 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        let ratio = (secs as f32 / 20.0).clamp(0.0, 1.0);
+        let track_x = x + 32.0 * scale;
+        let track_w = (w - 38.0 * scale).max(20.0);
+        let track_y = y + h - 3.5 * scale;
+        canvas.fill_rounded_rect(
+            track_x,
+            track_y,
+            track_w,
+            2.0 * scale,
+            1.0 * scale,
+            1.0 * scale,
+            palette.ink(0.14),
+        );
+        if ratio > 0.01 {
+            canvas.fill_rounded_rect(
+                track_x,
+                track_y,
+                (track_w * ratio).max(3.0 * scale),
+                2.0 * scale,
+                1.0 * scale,
+                1.0 * scale,
+                teal,
+            );
+        }
+        if let Some(list) = hits {
+            list.push(HitRegion {
+                x,
+                y,
+                w,
+                h,
+                action: HitAction::ExpandToTab(IslandTab::Timer),
+            });
+        }
+        return;
+    }
+
     let recent_agent = if cfg.ai_agents_enabled {
         state
             .agents
@@ -1018,7 +1181,12 @@ fn render_collapsed_activity(
             palette.warning
         };
         let cy = y + h * 0.5;
-        canvas.fill_circle(x + 8.0 * scale, cy, 5.5 * scale, dot_col.with_alpha(0.32 * pulse));
+        canvas.fill_circle(
+            x + 8.0 * scale,
+            cy,
+            5.5 * scale,
+            dot_col.with_alpha(0.32 * pulse),
+        );
         canvas.fill_circle(x + 8.0 * scale, cy, 3.0 * scale, dot_col);
 
         let label = format!("{} · {}", agent.source, agent.status);
@@ -1063,7 +1231,11 @@ fn render_collapsed_activity(
             name
         };
         let right = if dl.speed_bps > 0 {
-            format!("{} · {}", super::format_bytes(dl.size_bytes), format_rate(dl.speed_bps))
+            format!(
+                "{} · {}",
+                super::format_bytes(dl.size_bytes),
+                format_rate(dl.speed_bps)
+            )
         } else {
             super::format_bytes(dl.size_bytes)
         };
@@ -1166,8 +1338,7 @@ fn render_collapsed_activity(
             };
             let display_label = if !state.media.artist.is_empty() && title_w >= 150.0 * scale {
                 let combined = format!("{title} · {}", state.media.artist);
-                let (cw, _) =
-                    canvas.measure_text(&combined, font, 11.2 * scale, true, 1000.0, h);
+                let (cw, _) = canvas.measure_text(&combined, font, 11.2 * scale, true, 1000.0, h);
                 if cw <= title_w * 1.15 {
                     combined
                 } else {
@@ -1209,7 +1380,12 @@ fn render_collapsed_activity(
         let pulse = 0.6 + 0.4 * pulse_phase.sin();
         let dot_col = palette.accent;
         let cy = y + h * 0.5;
-        canvas.fill_circle(x + 8.0 * scale, cy, 5.5 * scale, dot_col.with_alpha(0.32 * pulse));
+        canvas.fill_circle(
+            x + 8.0 * scale,
+            cy,
+            5.5 * scale,
+            dot_col.with_alpha(0.32 * pulse),
+        );
         canvas.fill_circle(x + 8.0 * scale, cy, 3.0 * scale, dot_col);
 
         let label = format!("{} · {}", agent.source, agent.status);
@@ -1228,17 +1404,69 @@ fn render_collapsed_activity(
         return;
     }
 
-    // Priority 5: Configured Resting Mode
+    // Priority 5b: Upcoming local calendar meeting pill (lower than active notice/timer/media, higher than resting clock)
+    if let Some((ref title, mins)) = state.upcoming_meeting {
+        let cy = y + h * 0.5;
+        let dot_col = if mins <= 5 {
+            palette.warning
+        } else {
+            palette.accent
+        };
+        canvas.fill_circle(x + 8.0 * scale, cy, 4.4 * scale, dot_col.with_alpha(0.24));
+        canvas.fill_circle(x + 8.0 * scale, cy, 2.6 * scale, dot_col);
+        icons::draw_icon(
+            canvas,
+            IconId::Clock,
+            x + 21.0 * scale,
+            cy,
+            11.2 * scale,
+            dot_col,
+            1.4 * scale,
+        );
+        let meeting_name = if title.trim().is_empty() {
+            "Meeting"
+        } else {
+            title.trim()
+        };
+        let suffix = if mins <= 0 {
+            "Now".to_string()
+        } else {
+            format!("{mins}m")
+        };
+        let label = format!("{meeting_name} · {suffix}");
+        canvas.draw_text(
+            &label,
+            x + 31.0 * scale,
+            y,
+            (w - 35.0 * scale).max(20.0),
+            h,
+            font,
+            11.2 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        return;
+    }
+
+    // Priority 6: Configured Resting Mode
     match cfg.resting_mode {
         RestingMode::Nothing => {
             // Minimal sleek NotchPixel resting pill with subtle hardware sensor accent
             let cy = y + h * 0.5;
             let lens_x = x + w - 12.0 * scale;
             canvas.fill_circle(lens_x, cy, 4.0 * scale, Rgba::new(0.08, 0.12, 0.22, 0.7));
-            canvas.fill_circle(lens_x - 1.0 * scale, cy - 1.0 * scale, 1.3 * scale, palette.accent.with_alpha(0.45));
+            canvas.fill_circle(
+                lens_x - 1.0 * scale,
+                cy - 1.0 * scale,
+                1.3 * scale,
+                palette.accent.with_alpha(0.45),
+            );
         }
         RestingMode::Pet => {
-            let pet_cx = x + 16.0 * scale + (w - 32.0 * scale).max(10.0) * state.pet.x_norm.clamp(0.05, 0.95);
+            let pet_cx = x
+                + 16.0 * scale
+                + (w - 32.0 * scale).max(10.0) * state.pet.x_norm.clamp(0.05, 0.95);
             let pet_cy = y + h * 0.54;
             draw_pet(canvas, pet_cx, pet_cy, scale, cfg.pet, &state.pet, palette);
             if let Some(ref mut list) = hits {
@@ -1267,8 +1495,12 @@ fn render_collapsed_activity(
             let dot_px = 12.0 * scale * text_k;
             let date_px = 11.0 * scale * text_k;
             let gap = 12.0 * scale * text_k;
-            let time_w = canvas.measure_text(&time_s, font, time_px, true, 1000.0, h).0;
-            let date_w = canvas.measure_text(&date_s, font, date_px, false, 1000.0, h).0;
+            let time_w = canvas
+                .measure_text(&time_s, font, time_px, true, 1000.0, h)
+                .0;
+            let date_w = canvas
+                .measure_text(&date_s, font, date_px, false, 1000.0, h)
+                .0;
             let total = time_w + gap + date_w;
             let start = x + ((w - total) * 0.5).max(0.0);
             canvas.draw_text(
@@ -1421,7 +1653,8 @@ fn render_collapsed_notice(
         .unwrap_or_else(|| notice_kind_color(notice.kind, palette));
 
     // Rich popped-down Notification Card for App Notifications
-    if (h >= 60.0 * scale || (notice.kind == crate::state::NoticeKind::Notification && h >= 48.0 * scale))
+    if (h >= 60.0 * scale
+        || (notice.kind == crate::state::NoticeKind::Notification && h >= 48.0 * scale))
         && notice.value.is_none()
     {
         let app_label = notice.app_name.as_deref().unwrap_or("Notification");
@@ -1458,7 +1691,13 @@ fn render_collapsed_notice(
         );
         // Close button top-right
         let close_x = x + w - 20.0 * scale;
-        let close_hov = is_hovered(hover_pos, close_x - 2.0 * scale, y, 24.0 * scale, 26.0 * scale);
+        let close_hov = is_hovered(
+            hover_pos,
+            close_x - 2.0 * scale,
+            y,
+            24.0 * scale,
+            26.0 * scale,
+        );
         if close_hov {
             canvas.fill_rounded_rect(
                 close_x,
@@ -1585,7 +1824,11 @@ fn render_collapsed_notice(
         return;
     }
 
-    let badge_sz = if compact_single_line { 18.0 * scale } else { 20.0 * scale };
+    let badge_sz = if compact_single_line {
+        18.0 * scale
+    } else {
+        20.0 * scale
+    };
     let badge_y = y + (h - badge_sz) * 0.5;
     canvas.fill_rounded_rect(
         x,
@@ -1601,7 +1844,11 @@ fn render_collapsed_notice(
         notice_kind_icon(notice.kind),
         x + badge_sz * 0.5,
         badge_y + badge_sz * 0.5,
-        if compact_single_line { 10.5 * scale } else { 11.5 * scale },
+        if compact_single_line {
+            10.5 * scale
+        } else {
+            11.5 * scale
+        },
         accent,
         1.5 * scale,
     );
@@ -1943,19 +2190,7 @@ fn render_expanded_content(
     let accent = view.dominant_glow.unwrap_or(palette.accent);
     match state.active_tab {
         IslandTab::Music => render_tab_music(
-            canvas,
-            bx,
-            by,
-            bw,
-            bh,
-            scale,
-            cfg,
-            state,
-            palette,
-            font,
-            accent,
-            view,
-            hover_pos,
+            canvas, bx, by, bw, bh, scale, cfg, state, palette, font, accent, view, hover_pos,
             &mut hits,
         ),
         IslandTab::Controls => render_tab_controls(
@@ -2006,6 +2241,7 @@ fn render_expanded_content(
             view.clip_scroll_y,
             view.clip_max_scroll_y,
             view.clip_filter,
+            view.clip_search_focused,
             hover_pos,
             &mut hits,
         ),
@@ -2028,7 +2264,7 @@ fn render_expanded_content(
             &mut hits,
         ),
         IslandTab::Scratchpad => render_tab_scratchpad(
-            canvas, bx, by, bw, bh, scale, state, palette, font, hover_pos, &mut hits,
+            canvas, bx, by, bw, bh, scale, state, palette, font, view, hover_pos, &mut hits,
         ),
         IslandTab::Agents => render_tab_agents(
             canvas,
@@ -2075,7 +2311,7 @@ fn render_expanded_content(
             &mut hits,
         ),
         IslandTab::Tools => render_tab_tools(
-            canvas, bx, by, bw, bh, scale, cfg, palette, font, hover_pos, &mut hits,
+            canvas, bx, by, bw, bh, scale, cfg, state, palette, font, hover_pos, &mut hits,
         ),
     }
 
@@ -2123,10 +2359,21 @@ fn tab_activity_badge(
             color: palette.danger,
             pulsing: false,
         }),
-        IslandTab::Timer if state.timer.running => Some(TabBadge {
+        IslandTab::Timer if state.timer.running || state.eye_care_break_remaining_sec > 0 => {
+            Some(TabBadge {
+                count: None,
+                color: if state.eye_care_break_remaining_sec > 0 {
+                    Rgba::from_hex(0x2DD4BF)
+                } else {
+                    Rgba::from_hex(0xF59E0B)
+                },
+                pulsing: true,
+            })
+        }
+        IslandTab::Tools if state.dnd_active => Some(TabBadge {
             count: None,
-            color: Rgba::from_hex(0xF59E0B),
-            pulsing: true,
+            color: Rgba::from_hex(0x818CF8),
+            pulsing: false,
         }),
         IslandTab::Files if !state.shelf_files.is_empty() => Some(TabBadge {
             count: Some(state.shelf_files.len()),
@@ -2250,15 +2497,7 @@ fn render_top_tab_strip(
         let hovered = is_hovered(hover_pos, cx, y, tw, h);
 
         if hovered && !is_active {
-            canvas.fill_rounded_rect(
-                cx,
-                y,
-                tw,
-                h,
-                7.0 * scale,
-                7.0 * scale,
-                palette.ink(0.06),
-            );
+            canvas.fill_rounded_rect(cx, y, tw, h, 7.0 * scale, 7.0 * scale, palette.ink(0.06));
         }
 
         let icon_col = if is_active || hovered {
@@ -2295,15 +2534,7 @@ fn render_top_tab_strip(
                         badge.color.with_alpha(0.38 * (1.0 - pulse * 0.7)),
                     );
                 }
-                canvas.fill_rounded_rect(
-                    bx - bw * 0.5,
-                    by - bh * 0.5,
-                    bw,
-                    bh,
-                    br,
-                    br,
-                    badge.color,
-                );
+                canvas.fill_rounded_rect(bx - bw * 0.5, by - bh * 0.5, bw, bh, br, br, badge.color);
                 canvas.draw_text(
                     &label,
                     bx - bw * 0.5,
@@ -2456,7 +2687,12 @@ fn draw_pet(
     let wag = ((pet.frame as f32 * 0.6).sin()) * 2.0 * scale;
     match kind {
         PetKind::Bunny => {
-            canvas.fill_circle(cx - dir * 9.5 * scale, y0 + 2.0 * scale, 3.0 * scale, Rgba::WHITE);
+            canvas.fill_circle(
+                cx - dir * 9.5 * scale,
+                y0 + 2.0 * scale,
+                3.0 * scale,
+                Rgba::WHITE,
+            );
         }
         _ => {
             canvas.draw_line(
@@ -2514,23 +2750,95 @@ fn draw_pet(
     // Ears
     match kind {
         PetKind::Cat => {
-            canvas.fill_rounded_rect(hx - 4.2 * scale, hy - 8.2 * scale, 3.2 * scale, 4.8 * scale, 1.2 * scale, 1.2 * scale, body_col);
-            canvas.fill_rounded_rect(hx + 1.0 * scale, hy - 8.2 * scale, 3.2 * scale, 4.8 * scale, 1.2 * scale, 1.2 * scale, body_col);
+            canvas.fill_rounded_rect(
+                hx - 4.2 * scale,
+                hy - 8.2 * scale,
+                3.2 * scale,
+                4.8 * scale,
+                1.2 * scale,
+                1.2 * scale,
+                body_col,
+            );
+            canvas.fill_rounded_rect(
+                hx + 1.0 * scale,
+                hy - 8.2 * scale,
+                3.2 * scale,
+                4.8 * scale,
+                1.2 * scale,
+                1.2 * scale,
+                body_col,
+            );
             canvas.fill_circle(hx - 2.6 * scale, hy - 5.8 * scale, 1.0 * scale, ear_inner);
             canvas.fill_circle(hx + 2.6 * scale, hy - 5.8 * scale, 1.0 * scale, ear_inner);
         }
         PetKind::Dog => {
             // Floppy ears + collar dot
-            canvas.fill_rounded_rect(hx - 6.2 * scale, hy - 3.2 * scale, 2.8 * scale, 6.2 * scale, 1.4 * scale, 1.4 * scale, ear_inner);
-            canvas.fill_rounded_rect(hx + 3.4 * scale, hy - 3.2 * scale, 2.8 * scale, 6.2 * scale, 1.4 * scale, 1.4 * scale, ear_inner);
-            canvas.fill_rounded_rect(cx + dir * 2.0 * scale, y0 + 1.0 * scale, 4.0 * scale, 1.8 * scale, 0.9 * scale, 0.9 * scale, accent_col);
+            canvas.fill_rounded_rect(
+                hx - 6.2 * scale,
+                hy - 3.2 * scale,
+                2.8 * scale,
+                6.2 * scale,
+                1.4 * scale,
+                1.4 * scale,
+                ear_inner,
+            );
+            canvas.fill_rounded_rect(
+                hx + 3.4 * scale,
+                hy - 3.2 * scale,
+                2.8 * scale,
+                6.2 * scale,
+                1.4 * scale,
+                1.4 * scale,
+                ear_inner,
+            );
+            canvas.fill_rounded_rect(
+                cx + dir * 2.0 * scale,
+                y0 + 1.0 * scale,
+                4.0 * scale,
+                1.8 * scale,
+                0.9 * scale,
+                0.9 * scale,
+                accent_col,
+            );
         }
         PetKind::Bunny => {
             // Tall bunny ears
-            canvas.fill_rounded_rect(hx - 3.4 * scale, hy - 11.5 * scale, 2.8 * scale, 7.5 * scale, 1.4 * scale, 1.4 * scale, body_col);
-            canvas.fill_rounded_rect(hx + 0.8 * scale, hy - 11.5 * scale, 2.8 * scale, 7.5 * scale, 1.4 * scale, 1.4 * scale, body_col);
-            canvas.fill_rounded_rect(hx - 2.7 * scale, hy - 10.2 * scale, 1.4 * scale, 5.0 * scale, 0.7 * scale, 0.7 * scale, ear_inner);
-            canvas.fill_rounded_rect(hx + 1.5 * scale, hy - 10.2 * scale, 1.4 * scale, 5.0 * scale, 0.7 * scale, 0.7 * scale, ear_inner);
+            canvas.fill_rounded_rect(
+                hx - 3.4 * scale,
+                hy - 11.5 * scale,
+                2.8 * scale,
+                7.5 * scale,
+                1.4 * scale,
+                1.4 * scale,
+                body_col,
+            );
+            canvas.fill_rounded_rect(
+                hx + 0.8 * scale,
+                hy - 11.5 * scale,
+                2.8 * scale,
+                7.5 * scale,
+                1.4 * scale,
+                1.4 * scale,
+                body_col,
+            );
+            canvas.fill_rounded_rect(
+                hx - 2.7 * scale,
+                hy - 10.2 * scale,
+                1.4 * scale,
+                5.0 * scale,
+                0.7 * scale,
+                0.7 * scale,
+                ear_inner,
+            );
+            canvas.fill_rounded_rect(
+                hx + 1.5 * scale,
+                hy - 10.2 * scale,
+                1.4 * scale,
+                5.0 * scale,
+                0.7 * scale,
+                0.7 * scale,
+                ear_inner,
+            );
         }
     }
 
@@ -2539,15 +2847,34 @@ fn draw_pet(
     let eye_x1 = hx + dir * 1.4 * scale;
     let eye_x2 = hx + dir * 3.8 * scale;
     if pet.action == PetAction::Blink || pet.action == PetAction::Nap {
-        canvas.draw_line(eye_x1 - 1.0 * scale, hy - 0.5 * scale, eye_x1 + 1.0 * scale, hy - 0.5 * scale, 1.2 * scale, eye_col);
-        canvas.draw_line(eye_x2 - 1.0 * scale, hy - 0.5 * scale, eye_x2 + 1.0 * scale, hy - 0.5 * scale, 1.2 * scale, eye_col);
+        canvas.draw_line(
+            eye_x1 - 1.0 * scale,
+            hy - 0.5 * scale,
+            eye_x1 + 1.0 * scale,
+            hy - 0.5 * scale,
+            1.2 * scale,
+            eye_col,
+        );
+        canvas.draw_line(
+            eye_x2 - 1.0 * scale,
+            hy - 0.5 * scale,
+            eye_x2 + 1.0 * scale,
+            hy - 0.5 * scale,
+            1.2 * scale,
+            eye_col,
+        );
     } else {
         canvas.fill_circle(eye_x1, hy - 0.8 * scale, 1.15 * scale, eye_col);
         canvas.fill_circle(eye_x2, hy - 0.8 * scale, 1.15 * scale, eye_col);
     }
 
     // Tiny nose
-    canvas.fill_circle(hx + dir * 3.2 * scale, hy + 1.2 * scale, 0.9 * scale, ear_inner);
+    canvas.fill_circle(
+        hx + dir * 3.2 * scale,
+        hy + 1.2 * scale,
+        0.9 * scale,
+        ear_inner,
+    );
 }
 
 #[cfg(test)]
@@ -2585,7 +2912,10 @@ mod tests {
                     win_w,
                     80.0 * scale,
                 );
-                assert!(lx >= 3.9 * scale, "left label clipped at open_pct={open_pct}");
+                assert!(
+                    lx >= 3.9 * scale,
+                    "left label clipped at open_pct={open_pct}"
+                );
                 assert!(
                     lx + lw <= cx - r - 5.5 * scale,
                     "left label overlapped circle at open_pct={open_pct}: right={} circle_left={}",
@@ -2667,5 +2997,173 @@ mod tests {
         assert_eq!(tab_icon(IslandTab::Agents), IconId::Sparkles);
         assert_eq!(tab_icon(IslandTab::Scratchpad), IconId::Note);
     }
-}
 
+    #[test]
+    fn upgraded_tabs_and_collapsed_activities_render_cleanly_in_dark_and_light() {
+        use std::cell::Cell;
+
+        use crate::services::snippets::default_snippets;
+        use crate::state::{PortEntry, ShelfFile};
+        use crate::win32::d2d::{D2dEngine, LayeredSurface};
+
+        let engine = D2dEngine::new().expect("D2dEngine should initialize");
+        let surface =
+            LayeredSurface::new(&engine, 860, 420).expect("LayeredSurface should initialize");
+        let snips = default_snippets();
+        let max_scroll = Cell::new(0.0f32);
+
+        for style in [SurfaceStyle::Glass, SurfaceStyle::PureWhite] {
+            let mut cfg = AppConfig::default();
+            cfg.surface = style;
+            cfg.eye_care_enabled = true;
+            cfg.dnd_active = true;
+
+            let mut shared = SharedState::new(cfg.clone());
+            shared.dnd_active = true;
+            shared.focus_sessions_today = 3;
+            shared.focus_minutes_today = 75;
+            shared.upcoming_meeting = Some(("Sprint Sync".to_string(), 5));
+            shared.clipboard_search = "http".to_string();
+            shared.add_clipboard_item("https://example.com/api?q=1".to_string(), false);
+            shared.add_clipboard_item(r#"{"ok":true,"count":42}"#.to_string(), false);
+            shared.add_clipboard_item("#3B82F6".to_string(), false);
+            shared.shelf_files.push(ShelfFile {
+                path: r"C:\Temp\report.pdf".to_string(),
+                name: "report.pdf".to_string(),
+                size_bytes: 204_800,
+                is_dir: false,
+            });
+            shared.stats.open_ports.push(PortEntry {
+                protocol: "TCP".to_string(),
+                local_addr: "127.0.0.1".to_string(),
+                port: 5173,
+                pid: 12345,
+                process_name: "vite.exe".to_string(),
+                state: "LISTEN".to_string(),
+            });
+            shared.upsert_agent_session(
+                "Claude Code".to_string(),
+                "running".to_string(),
+                "Working in C:\\Users".to_string(),
+                "Edit".to_string(),
+                false,
+            );
+            shared.active_notice = None;
+
+            // Collapsed upcoming meeting + DND moon
+            let snap_meeting = RenderSnapshot::from_shared(&shared, 0);
+            let view_collapsed = LocalUiView {
+                sys_sub_tab: SysSubTab::Ports,
+                show_qr: false,
+                qr_matrix: None,
+                notif_scroll_y: 0.0,
+                notif_max_scroll_y: &max_scroll,
+                notif_app_filter: None,
+                files_offset: 0,
+                clip_scroll_y: 0.0,
+                clip_max_scroll_y: &max_scroll,
+                clip_filter: ClipboardFilter::All,
+                clip_search_focused: true,
+                notes_view_snippets: true,
+                snippets: &snips,
+                snippets_offset: 0,
+                sys_offset: 0,
+                agents_offset: 0,
+                mixer_offset: 0,
+                downloads_offset: 0,
+                vpn_offset: 0,
+                pulse_phase: 0.7,
+                dominant_glow: None,
+                album_palette: None,
+                show_lyrics: false,
+                lyric_scroll_pos: 0.0,
+                tab_t: 1.0,
+                tab_pill_x: 0.0,
+                openness: 0.0,
+                stealth_mode: false,
+                notif_banner_hovered: false,
+            };
+            let mut hits = Vec::new();
+            assert!(surface
+                .draw(&engine, |canvas| {
+                    render_island_surface(
+                        canvas,
+                        30.0,
+                        8.0,
+                        250.0,
+                        38.0,
+                        1.0,
+                        0.0,
+                        &cfg,
+                        &snap_meeting,
+                        &view_collapsed,
+                        None,
+                        Some(&mut hits),
+                    );
+                })
+                .is_ok());
+
+            // Collapsed 20-20-20 eye break
+            shared.eye_care_break_remaining_sec = 18;
+            let snap_eye = RenderSnapshot::from_shared(&shared, 0);
+            assert!(surface
+                .draw(&engine, |canvas| {
+                    render_island_surface(
+                        canvas,
+                        30.0,
+                        8.0,
+                        230.0,
+                        38.0,
+                        1.0,
+                        0.0,
+                        &cfg,
+                        &snap_eye,
+                        &view_collapsed,
+                        None,
+                        Some(&mut hits),
+                    );
+                })
+                .is_ok());
+
+            // Expanded tabs: Clipboard, Files, Timer, System(Ports), Scratchpad(Snippets), Agents, Tools
+            for tab in [
+                IslandTab::Clipboard,
+                IslandTab::Files,
+                IslandTab::Timer,
+                IslandTab::System,
+                IslandTab::Scratchpad,
+                IslandTab::Agents,
+                IslandTab::Tools,
+            ] {
+                shared.active_tab = tab;
+                let snap = RenderSnapshot::from_shared(&shared, 0);
+                let view_open = LocalUiView {
+                    openness: 1.0,
+                    ..view_collapsed
+                };
+                hits.clear();
+                let res = surface.draw(&engine, |canvas| {
+                    render_island_surface(
+                        canvas,
+                        40.0,
+                        10.0,
+                        510.0,
+                        236.0,
+                        1.0,
+                        1.0,
+                        &cfg,
+                        &snap,
+                        &view_open,
+                        Some((200.0, 110.0)),
+                        Some(&mut hits),
+                    );
+                });
+                assert!(res.is_ok(), "render failed for {style:?} / {tab:?}");
+                assert!(
+                    !hits.is_empty(),
+                    "expected interactive hit regions for {tab:?}"
+                );
+            }
+        }
+    }
+}

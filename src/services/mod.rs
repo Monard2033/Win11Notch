@@ -5,9 +5,13 @@ use crate::state::AppState;
 pub mod ai_agents;
 pub mod audio;
 pub mod brightness;
+pub mod calendar;
 pub mod clipboard;
+pub mod clipboard_smart;
+pub mod currency;
 pub mod downloads;
 pub mod files_shelf;
+pub mod git_context;
 pub mod input_lang;
 pub mod lyrics;
 pub mod media;
@@ -18,9 +22,12 @@ pub mod pet;
 pub mod privacy;
 pub mod quick_tools;
 pub mod scratchpad;
+pub mod snippets;
 pub mod system_monitor;
 pub mod timer;
+pub mod virtual_desktop;
 pub mod vpn;
+pub mod window_snap;
 pub mod wpn_activate;
 
 /// Check whether the application has signaled shutdown.
@@ -101,5 +108,6 @@ pub fn spawn_all(state: AppState) {
     network::spawn(state.clone());
     privacy::spawn(state.clone());
     input_lang::spawn(state.clone());
+    calendar::spawn(state.clone());
     ai_agents::spawn(state);
 }

@@ -115,8 +115,8 @@ impl MotionMode {
     /// Target animation tick interval in milliseconds when active.
     pub fn frame_interval_ms(self) -> u32 {
         match self {
-            MotionMode::Fluid => 4,        // up to 240 fps
-            MotionMode::Balanced => 8,     // up to 120 fps
+            MotionMode::Fluid => 4,         // up to 240 fps
+            MotionMode::Balanced => 8,      // up to 120 fps
             MotionMode::BatterySaver => 33, // 30 fps
         }
     }
@@ -243,10 +243,8 @@ pub enum ClipboardViewMode {
 }
 
 impl ClipboardViewMode {
-    pub const ALL: &'static [ClipboardViewMode] = &[
-        ClipboardViewMode::Cards,
-        ClipboardViewMode::Compact,
-    ];
+    pub const ALL: &'static [ClipboardViewMode] =
+        &[ClipboardViewMode::Cards, ClipboardViewMode::Compact];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -679,6 +677,11 @@ pub struct AppConfig {
     pub ai_agents_enabled: bool,
     pub ai_notify_on_finish: bool,
     pub ai_hook_port: u16,
+
+    // --- Focus / Wellness ---
+    pub dnd_active: bool,
+    pub eye_care_enabled: bool,
+    pub eye_care_interval_min: u32,
 }
 
 impl Default for AppConfig {
@@ -784,6 +787,11 @@ impl Default for AppConfig {
             ai_agents_enabled: true,
             ai_notify_on_finish: true,
             ai_hook_port: 47824,
+
+            // Focus / Wellness
+            dnd_active: false,
+            eye_care_enabled: false,
+            eye_care_interval_min: 20,
         }
     }
 }
@@ -811,6 +819,7 @@ impl AppConfig {
         if self.ai_hook_port == 0 {
             self.ai_hook_port = 47824;
         }
+        self.eye_care_interval_min = self.eye_care_interval_min.clamp(5, 120);
     }
 
     /// Return `true` if notifications from `app` are excluded by the user.
@@ -985,7 +994,8 @@ mod tests {
     #[test]
     fn canonical_app_exclusion_aliases() {
         let mut cfg = AppConfig::default();
-        cfg.excluded_notification_apps.push("Microsoft Teams".to_string());
+        cfg.excluded_notification_apps
+            .push("Microsoft Teams".to_string());
         assert!(cfg.is_notification_app_excluded("ms-teams"));
         assert!(cfg.is_notification_app_excluded("MSTeams_8wekyb3d8bbwe!MSTeams"));
         assert!(!cfg.is_notification_app_excluded("Viber"));
@@ -994,10 +1004,15 @@ mod tests {
         assert_eq!(canonical_app_key("Outlook (new)"), "outlook");
         assert_eq!(canonical_app_key("olk.exe"), "outlook");
         assert_eq!(
-            canonical_app_key("Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"),
+            canonical_app_key(
+                "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"
+            ),
             "outlook"
         );
-        assert_eq!(canonical_app_key("Microsoft.Office.OUTLOOK.EXE.15"), "outlook");
+        assert_eq!(
+            canonical_app_key("Microsoft.Office.OUTLOOK.EXE.15"),
+            "outlook"
+        );
     }
 }
 

@@ -4,47 +4,51 @@ pub mod recent;
 pub mod render;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::size_of;
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowThreadProcessId, LoadCursorW, PostQuitMessage, RegisterClassExW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{FontChoice, PinnedApp, SurfaceStyle};
-use crate::services::quick_tools::{self, PowerCommand};
 use crate::services::notifications;
+use crate::services::quick_tools::{self, PowerCommand};
+use crate::services::snippets::{self, Snippet};
 use crate::state::{AppState, NoticeKind};
 use crate::ui::icons::IconId;
 use crate::win32::d2d::{D2dEngine, LayeredSurface};
 use crate::win32::dpi::{self, MonitorRect};
+use crate::win32::jumplist::{self, ResumeItem};
 use crate::win32::set_capture_exclusion;
 use crate::win32::taskbar_ctrl::{launch_exe, open_windows_start_menu};
 
 use indexer::{
-    build_search_results, compute_anchored_position, resolution_scale, spawn_start_menu_indexer,
-    IndexedApp,
+    build_search_results, compute_anchored_position, dpi_scale_for_monitor, scale_from_dpi,
+    spawn_start_menu_indexer, IndexedApp,
 };
 
 const CURSOR_BLINK_MS: u128 = 530;
@@ -226,13 +230,27 @@ pub(super) fn power_command_for(id: QuickActionId) -> Option<PowerCommand> {
 
 pub(super) const POWER_CONFIRM_WINDOW: Duration = Duration::from_millis(3500);
 const RECENT_MAX: usize = 6;
+const RESUME_MAX: usize = 4;
+pub(super) const PINNED_COLS: usize = 4;
+pub(super) const FOOTER_BUTTON_COUNT: usize = 5;
 
 #[derive(Debug, Clone)]
 pub(super) enum SearchTarget {
     QuickAction(QuickActionId),
-    LaunchPath { path: String },
+    LaunchPath {
+        path: String,
+    },
     /// Copy a text result (calculator) to the clipboard.
     CopyText(String),
+    /// Copy a currency conversion result to the clipboard with a currency toast.
+    CopyCurrency(String),
+    /// Copy a Snippet / Prompt Vault entry to the clipboard.
+    CopySnippet {
+        title: String,
+        content: String,
+    },
+    /// Execute a PowerShell command in Windows Terminal (falling back to powershell.exe).
+    RunTerminalCommand(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +259,9 @@ pub(super) enum SearchCategory {
     Pinned,
     App,
     Calc,
+    Currency,
+    Terminal,
+    Snippet,
     Setting,
     File,
     Folder,
@@ -254,6 +275,9 @@ impl SearchCategory {
             SearchCategory::Pinned => "Pinned",
             SearchCategory::App => "App",
             SearchCategory::Calc => "Calc",
+            SearchCategory::Currency => "FX",
+            SearchCategory::Terminal => "Shell",
+            SearchCategory::Snippet => "Snippet",
             SearchCategory::Setting => "Setting",
             SearchCategory::File => "File",
             SearchCategory::Folder => "Folder",
@@ -265,6 +289,7 @@ impl SearchCategory {
 #[derive(Debug, Clone)]
 pub(super) struct SearchEntry {
     pub(super) title: String,
+    pub(super) subtitle: Option<String>,
     pub(super) category: SearchCategory,
     pub(super) icon: Option<IconId>,
     pub(super) target: SearchTarget,
@@ -280,6 +305,195 @@ pub(super) enum HitAction {
     SelectSearchRow(usize),
     /// Open a recent file (its `.lnk` in the shell Recent folder).
     OpenRecent(String),
+    /// Launch a Resume / Jump List item by index in `StartMenuInner::resume_items`.
+    OpenResume(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HomeFocus {
+    Search,
+    Pinned,
+    Recent,
+    Resume,
+    Footer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HomeNavKey {
+    Tab,
+    BackTab,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HomeSectionCounts {
+    pub(super) pinned: usize,
+    pub(super) recent: usize,
+    pub(super) resume: usize,
+    pub(super) footer: usize,
+}
+
+impl HomeSectionCounts {
+    pub(super) fn count_for(self, section: HomeFocus) -> usize {
+        match section {
+            HomeFocus::Search => 1,
+            HomeFocus::Pinned => self.pinned,
+            HomeFocus::Recent => self.recent,
+            HomeFocus::Resume => self.resume,
+            HomeFocus::Footer => self.footer,
+        }
+    }
+}
+
+const HOME_FOCUS_ORDER: [HomeFocus; 5] = [
+    HomeFocus::Search,
+    HomeFocus::Pinned,
+    HomeFocus::Recent,
+    HomeFocus::Resume,
+    HomeFocus::Footer,
+];
+
+pub(super) fn next_focus_section(
+    current: HomeFocus,
+    reverse: bool,
+    counts: HomeSectionCounts,
+) -> HomeFocus {
+    let cur_pos = HOME_FOCUS_ORDER
+        .iter()
+        .position(|&s| s == current)
+        .unwrap_or(0);
+    let len = HOME_FOCUS_ORDER.len();
+    for step in 1..=len {
+        let idx = if reverse {
+            (cur_pos + len - (step % len)) % len
+        } else {
+            (cur_pos + step) % len
+        };
+        let cand = HOME_FOCUS_ORDER[idx];
+        if counts.count_for(cand) > 0 {
+            return cand;
+        }
+    }
+    HomeFocus::Search
+}
+
+pub(super) fn step_home_selection(
+    focus: HomeFocus,
+    idx: usize,
+    key: HomeNavKey,
+    counts: HomeSectionCounts,
+    pinned_cols: usize,
+) -> (HomeFocus, usize) {
+    match key {
+        HomeNavKey::Tab => return (next_focus_section(focus, false, counts), 0),
+        HomeNavKey::BackTab => return (next_focus_section(focus, true, counts), 0),
+        _ => {}
+    }
+
+    match focus {
+        HomeFocus::Search => match key {
+            HomeNavKey::Down => (next_focus_section(HomeFocus::Search, false, counts), 0),
+            HomeNavKey::Up => (next_focus_section(HomeFocus::Search, true, counts), 0),
+            HomeNavKey::Left | HomeNavKey::Right | HomeNavKey::Tab | HomeNavKey::BackTab => {
+                (HomeFocus::Search, 0)
+            }
+        },
+        HomeFocus::Pinned => {
+            let n = counts.pinned;
+            if n == 0 {
+                return (HomeFocus::Search, 0);
+            }
+            let cols = pinned_cols.max(1);
+            let i = idx.min(n - 1);
+            let next = match key {
+                HomeNavKey::Left => {
+                    if i > 0 {
+                        i - 1
+                    } else {
+                        n - 1
+                    }
+                }
+                HomeNavKey::Right => (i + 1) % n,
+                HomeNavKey::Down => {
+                    if i + cols < n {
+                        i + cols
+                    } else if i / cols < (n - 1) / cols {
+                        n - 1
+                    } else {
+                        i % cols
+                    }
+                }
+                HomeNavKey::Up => {
+                    if i >= cols {
+                        i - cols
+                    } else {
+                        let col = i % cols;
+                        let last_row = (n - 1) / cols;
+                        (last_row * cols + col).min(n - 1)
+                    }
+                }
+                HomeNavKey::Tab | HomeNavKey::BackTab => i,
+            };
+            (HomeFocus::Pinned, next)
+        }
+        HomeFocus::Recent | HomeFocus::Resume => {
+            let n = counts.count_for(focus);
+            if n == 0 {
+                return (HomeFocus::Search, 0);
+            }
+            let i = idx.min(n - 1);
+            let next = match key {
+                HomeNavKey::Up | HomeNavKey::Left => {
+                    if i > 0 {
+                        i - 1
+                    } else {
+                        n - 1
+                    }
+                }
+                HomeNavKey::Down | HomeNavKey::Right => (i + 1) % n,
+                HomeNavKey::Tab | HomeNavKey::BackTab => i,
+            };
+            (focus, next)
+        }
+        HomeFocus::Footer => {
+            let n = counts.footer;
+            if n == 0 {
+                return (HomeFocus::Search, 0);
+            }
+            let i = idx.min(n - 1);
+            let next = match key {
+                HomeNavKey::Left | HomeNavKey::Up => {
+                    if i > 0 {
+                        i - 1
+                    } else {
+                        n - 1
+                    }
+                }
+                HomeNavKey::Right | HomeNavKey::Down => (i + 1) % n,
+                HomeNavKey::Tab | HomeNavKey::BackTab => i,
+            };
+            (HomeFocus::Footer, next)
+        }
+    }
+}
+
+/// Smoothly accumulate horizontal wheel / precision touchpad deltas into discrete
+/// scroll steps (`120` units per detent), resetting on direction change.
+pub(super) fn accumulate_hwheel_steps(accum: &mut i32, delta: i16) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    let d = delta as i32;
+    if (*accum > 0 && d < 0) || (*accum < 0 && d > 0) {
+        *accum = 0;
+    }
+    *accum = accum.saturating_add(d);
+    let steps = *accum / 120;
+    *accum %= 120;
+    steps
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +510,8 @@ pub(super) struct RenderConfigSig {
     pub(super) keep_awake: bool,
     pub(super) pinned_len: usize,
     pub(super) stats_sig: (u8, u8, u8),
+    pub(super) dpi: u32,
+    pub(super) resume_len: usize,
 }
 
 struct StartMenuInner {
@@ -308,6 +524,8 @@ struct StartMenuInner {
     pub(super) win_y: i32,
     pub(super) win_w: u32,
     pub(super) win_h: u32,
+    pub(super) current_dpi: u32,
+    pub(super) anchor_pos: Option<(i32, i32)>,
     pub(super) visible: bool,
     pub(super) opened_at: Instant,
     pub(super) focus_lost: bool,
@@ -316,9 +534,16 @@ struct StartMenuInner {
     pub(super) query: String,
     pub(super) selected_idx: usize,
     pub(super) scroll_offset: usize,
+    pub(super) hwheel_accum: i32,
     pub(super) visible_search_rows: usize,
     pub(super) cached_results: Vec<SearchEntry>,
     pub(super) results_dirty: bool,
+
+    pub(super) home_focus: HomeFocus,
+    pub(super) home_idx: usize,
+    pub(super) rendered_pinned_count: usize,
+    pub(super) rendered_recent_count: usize,
+    pub(super) rendered_resume_count: usize,
 
     pub(super) hover_pos: Option<(f32, f32)>,
     pub(super) hovered_idx: Option<usize>,
@@ -342,9 +567,13 @@ struct StartMenuInner {
     pub(super) files_building: Arc<AtomicBool>,
     pub(super) files_built_at: Option<Instant>,
 
+    /// Snippets / Prompt Vault loaded from `%APPDATA%\NotchMonard\snippets.json`.
+    pub(super) snippets: Vec<Snippet>,
     /// Recent files shown on the home screen (refreshed every time the menu opens).
     pub(super) recent_items: Vec<recent::RecentItem>,
-    /// Shell icons for pinned apps / recent files, keyed by lowercase path.
+    /// "Continuă de unde ai rămas" (recent Explorer folders + Jump List items).
+    pub(super) resume_items: Vec<ResumeItem>,
+    /// Shell icons for pinned apps / recent files / resume items, keyed by lowercase path.
     pub(super) icon_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>>,
     /// A session-ending power action waiting for its confirmation click.
     pub(super) power_armed: Option<(QuickActionId, Instant)>,
@@ -360,8 +589,10 @@ impl StartMenuWindow {
         register_start_menu_class()?;
 
         let hinstance = unsafe { GetModuleHandleW(None)? };
-        let initial_w = 404u32;
-        let initial_h = 464u32;
+        let primary = dpi::primary_monitor();
+        let initial_scale = dpi_scale_for_monitor(&primary);
+        let initial_w = ((416.0 * initial_scale).round() as u32).saturating_add(4);
+        let initial_h = ((460.0 * initial_scale).round() as u32).saturating_add(4);
 
         // No WS_EX_NOACTIVATE: this launcher activates on open so the user can type immediately.
         let hwnd = unsafe {
@@ -406,6 +637,8 @@ impl StartMenuWindow {
             Arc::clone(&indexer_stop),
         );
 
+        let initial_dpi = if primary.dpi > 0 { primary.dpi } else { 96 };
+
         let now = Instant::now();
         let inner = Rc::new(RefCell::new(StartMenuInner {
             hwnd,
@@ -416,6 +649,8 @@ impl StartMenuWindow {
             win_y: 0,
             win_w: initial_w,
             win_h: initial_h,
+            current_dpi: initial_dpi,
+            anchor_pos: None,
             visible: false,
             opened_at: now,
             focus_lost: false,
@@ -423,9 +658,15 @@ impl StartMenuWindow {
             query: String::new(),
             selected_idx: 0,
             scroll_offset: 0,
+            hwheel_accum: 0,
             visible_search_rows: 7,
             cached_results: Vec::new(),
             results_dirty: true,
+            home_focus: HomeFocus::Search,
+            home_idx: 0,
+            rendered_pinned_count: 0,
+            rendered_recent_count: 0,
+            rendered_resume_count: 0,
             hover_pos: None,
             hovered_idx: None,
             pressed_idx: None,
@@ -443,7 +684,9 @@ impl StartMenuWindow {
             shared_files,
             files_building,
             files_built_at: None,
+            snippets: Vec::new(),
             recent_items: Vec::new(),
+            resume_items: Vec::new(),
             icon_cache: HashMap::new(),
             power_armed: None,
         }));
@@ -478,6 +721,9 @@ impl StartMenuWindow {
             inner.hover_pos = None;
             inner.hovered_idx = None;
             inner.pressed_idx = None;
+            inner.hwheel_accum = 0;
+            inner.home_focus = HomeFocus::Search;
+            inner.home_idx = 0;
             (inner.hwnd, was)
         };
         if was_visible && !hwnd.0.is_null() {
@@ -502,10 +748,15 @@ impl StartMenuWindow {
             inner.sync_indexed_apps();
             inner.refresh_file_index_if_stale();
             inner.recent_items = recent::load_recent_items(RECENT_MAX);
+            inner.resume_items = jumplist::recent_resume_items(RESUME_MAX);
+            inner.snippets = snippets::load_snippets();
             inner.power_armed = None;
             inner.query.clear();
             inner.selected_idx = 0;
             inner.scroll_offset = 0;
+            inner.hwheel_accum = 0;
+            inner.home_focus = HomeFocus::Search;
+            inner.home_idx = 0;
             inner.results_dirty = true;
             inner.hover_pos = None;
             inner.hovered_idx = None;
@@ -516,6 +767,8 @@ impl StartMenuWindow {
             inner.last_blink_at = Instant::now();
             inner.opened_at = Instant::now();
             inner.local_dirty = true;
+            inner.current_dpi = if mon.dpi > 0 { mon.dpi } else { 96 };
+            inner.anchor_pos = Some((anchor_x, anchor_y));
 
             let (win_w, win_h) = inner.compute_window_size(&mon);
             let (win_x, win_y) = compute_anchored_position(anchor_x, anchor_y, win_w, win_h, &mon);
@@ -667,20 +920,40 @@ impl StartMenuInner {
             keep_awake: s.keep_awake_active,
             pinned_len: s.config.taskbar_pinned_apps.len(),
             stats_sig: stats_signature(&s.stats),
+            dpi: self.current_dpi,
+            resume_len: self.resume_items.len(),
         })
     }
 
     fn compute_window_size(&self, mon: &MonitorRect) -> (u32, u32) {
-        let s = resolution_scale(mon);
+        let s = if self.current_dpi > 0 {
+            scale_from_dpi(self.current_dpi)
+        } else {
+            dpi_scale_for_monitor(mon)
+        };
+        self.compute_window_size_for_scale(mon, s)
+    }
+
+    fn compute_window_size_for_scale(&self, mon: &MonitorRect, s: f32) -> (u32, u32) {
         let pinned_count = self
             .state
             .lock()
             .map(|st| st.config.taskbar_pinned_apps.len())
             .unwrap_or(0);
 
-        let base_h = if pinned_count > 4 { 496.0 } else { 460.0 };
+        let resume_n = self.resume_items.len().min(RESUME_MAX);
+        let base_h = if resume_n == 0 {
+            if pinned_count > 4 {
+                476.0
+            } else {
+                440.0
+            }
+        } else {
+            let chrome = if pinned_count > 4 { 415.0 } else { 369.0 };
+            chrome + 18.0 + resume_n as f32 * 34.0
+        };
         let pad = 4u32; // 2px border safety margin per side inside LayeredSurface
-        let w = ((400.0 * s).round() as u32)
+        let w = ((416.0 * s).round() as u32)
             .saturating_add(pad)
             .min(mon.work_width().saturating_sub(16).max(280) as u32);
         let h = ((base_h * s).round() as u32)
@@ -689,13 +962,81 @@ impl StartMenuInner {
         (w, h)
     }
 
+    fn handle_dpi_changed(&mut self, new_dpi: u32, suggested_rect: Option<RECT>) {
+        let mon = if let Some(rc) = suggested_rect {
+            let cx = rc.left.saturating_add(rc.right) / 2;
+            let cy = rc.top.saturating_add(rc.bottom) / 2;
+            dpi::monitor_from_point(cx, cy)
+        } else {
+            dpi::monitor_from_window(self.hwnd)
+        };
+        let effective_dpi = if new_dpi > 0 {
+            new_dpi
+        } else if mon.dpi > 0 {
+            mon.dpi
+        } else {
+            96
+        };
+        self.current_dpi = effective_dpi;
+
+        let s = scale_from_dpi(effective_dpi);
+        let (win_w, win_h) = self.compute_window_size_for_scale(&mon, s);
+        let (win_x, win_y) = if let Some((ax, ay)) = self.anchor_pos {
+            if ax >= mon.left && ax <= mon.right && ay >= mon.top && ay <= mon.bottom {
+                compute_anchored_position(ax, ay, win_w, win_h, &mon)
+            } else if let Some(rc) = suggested_rect {
+                clamp_rect_origin_to_monitor(rc.left, rc.top, win_w, win_h, &mon)
+            } else {
+                clamp_rect_origin_to_monitor(self.win_x, self.win_y, win_w, win_h, &mon)
+            }
+        } else if let Some(rc) = suggested_rect {
+            clamp_rect_origin_to_monitor(rc.left, rc.top, win_w, win_h, &mon)
+        } else {
+            clamp_rect_origin_to_monitor(self.win_x, self.win_y, win_w, win_h, &mon)
+        };
+
+        let geom_changed = win_x != self.win_x
+            || win_y != self.win_y
+            || win_w != self.win_w
+            || win_h != self.win_h;
+        self.win_x = win_x;
+        self.win_y = win_y;
+        self.win_w = win_w;
+        self.win_h = win_h;
+        self.local_dirty = true;
+
+        if self.visible && !self.hwnd.0.is_null() {
+            if geom_changed {
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.win_x,
+                        self.win_y,
+                        self.win_w as i32,
+                        self.win_h as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            if self.redraw() {
+                self.local_dirty = false;
+            }
+        }
+    }
+
     pub(super) fn refresh_search_results(&mut self, pinned_apps: &[PinnedApp]) {
         if !self.results_dirty {
             return;
         }
         self.results_dirty = false;
-        self.cached_results =
-            build_search_results(&self.query, pinned_apps, &self.indexed_apps, &self.file_index);
+        self.cached_results = build_search_results(
+            &self.query,
+            pinned_apps,
+            &self.indexed_apps,
+            &self.file_index,
+            &self.snippets,
+        );
         if self.cached_results.is_empty() {
             self.selected_idx = 0;
             self.scroll_offset = 0;
@@ -788,14 +1129,98 @@ impl StartMenuInner {
         self.local_dirty = true;
     }
 
+    fn handle_mouse_hwheel(&mut self, delta: i16) {
+        let steps = accumulate_hwheel_steps(&mut self.hwheel_accum, delta);
+        if steps == 0 || self.query.trim().is_empty() || self.cached_results.is_empty() {
+            return;
+        }
+        let vis = self.visible_search_rows.max(1);
+        let max_off = self.cached_results.len().saturating_sub(vis);
+        let next = if steps > 0 {
+            self.scroll_offset
+                .saturating_add(steps as usize)
+                .min(max_off)
+        } else {
+            self.scroll_offset
+                .saturating_sub(steps.unsigned_abs() as usize)
+        };
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            self.local_dirty = true;
+        }
+    }
+
+    fn home_section_counts(&self) -> HomeSectionCounts {
+        HomeSectionCounts {
+            pinned: self.rendered_pinned_count,
+            recent: self.rendered_recent_count.min(self.recent_items.len()),
+            resume: self.rendered_resume_count.min(self.resume_items.len()),
+            footer: FOOTER_BUTTON_COUNT,
+        }
+    }
+
+    fn activate_home_focus(&mut self) -> Option<HitAction> {
+        match self.home_focus {
+            HomeFocus::Search => None,
+            HomeFocus::Pinned => {
+                let pinned = self
+                    .state
+                    .lock()
+                    .ok()
+                    .map(|s| s.config.taskbar_pinned_apps.clone())
+                    .unwrap_or_default();
+                let tiles = render::build_home_tiles(&pinned);
+                tiles.get(self.home_idx).map(|t| t.action.clone())
+            }
+            HomeFocus::Recent => self
+                .recent_items
+                .get(self.home_idx)
+                .map(|r| HitAction::OpenRecent(r.path.clone())),
+            HomeFocus::Resume => {
+                if self.home_idx < self.resume_items.len() {
+                    Some(HitAction::OpenResume(self.home_idx))
+                } else {
+                    None
+                }
+            }
+            HomeFocus::Footer => match self.home_idx {
+                0 => {
+                    if self.power_armed.is_some() {
+                        self.power_armed = None;
+                        self.local_dirty = true;
+                        None
+                    } else {
+                        Some(HitAction::OpenWindowsStart)
+                    }
+                }
+                1 => Some(HitAction::QuickAction(QuickActionId::LockPc)),
+                2 => Some(HitAction::QuickAction(QuickActionId::Sleep)),
+                3 => Some(HitAction::QuickAction(QuickActionId::Restart)),
+                4 => Some(HitAction::QuickAction(QuickActionId::ShutDown)),
+                _ => None,
+            },
+        }
+    }
+
     fn handle_key_down(&mut self, vk: u16) -> Option<HitAction> {
+        let is_search = !self.query.trim().is_empty();
+
         match vk {
             x if x == VK_ESCAPE.0 => {
                 if !self.query.is_empty() {
                     self.query.clear();
+                    self.home_focus = HomeFocus::Search;
+                    self.home_idx = 0;
                     self.selected_idx = 0;
                     self.scroll_offset = 0;
                     self.results_dirty = true;
+                    self.cursor_on = true;
+                    self.last_blink_at = Instant::now();
+                    self.local_dirty = true;
+                } else if self.home_focus != HomeFocus::Search {
+                    self.home_focus = HomeFocus::Search;
+                    self.home_idx = 0;
+                    self.power_armed = None;
                     self.cursor_on = true;
                     self.last_blink_at = Instant::now();
                     self.local_dirty = true;
@@ -804,43 +1229,122 @@ impl StartMenuInner {
                 }
                 None
             }
+            x if x == VK_TAB.0 => {
+                if !is_search {
+                    let shift_held = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                    let key = if shift_held {
+                        HomeNavKey::BackTab
+                    } else {
+                        HomeNavKey::Tab
+                    };
+                    let counts = self.home_section_counts();
+                    let (next_focus, next_idx) = step_home_selection(
+                        self.home_focus,
+                        self.home_idx,
+                        key,
+                        counts,
+                        PINNED_COLS,
+                    );
+                    self.home_focus = next_focus;
+                    self.home_idx = next_idx;
+                    self.cursor_on = next_focus == HomeFocus::Search;
+                    self.last_blink_at = Instant::now();
+                    self.local_dirty = true;
+                }
+                None
+            }
             x if x == VK_RETURN.0 => {
-                if !self.query.trim().is_empty() {
+                if is_search {
                     // Same path as clicking the row (handles power confirmation,
-                    // calculator copy, settings / web links).
+                    // calculator/currency/snippet copy, terminal commands, settings / web links).
                     self.cached_results
                         .get(self.selected_idx)
                         .map(|_| HitAction::SelectSearchRow(self.selected_idx))
                 } else {
-                    None
+                    self.activate_home_focus()
                 }
             }
-            x if x == VK_UP.0 => {
-                if !self.query.trim().is_empty() && !self.cached_results.is_empty() {
-                    if self.selected_idx > 0 {
-                        self.selected_idx -= 1;
+            x if x == VK_LEFT.0 || x == VK_RIGHT.0 => {
+                if !is_search {
+                    let key = if x == VK_LEFT.0 {
+                        HomeNavKey::Left
                     } else {
-                        self.selected_idx = self.cached_results.len() - 1;
+                        HomeNavKey::Right
+                    };
+                    let counts = self.home_section_counts();
+                    let (next_focus, next_idx) = step_home_selection(
+                        self.home_focus,
+                        self.home_idx,
+                        key,
+                        counts,
+                        PINNED_COLS,
+                    );
+                    if next_focus != self.home_focus || next_idx != self.home_idx {
+                        self.home_focus = next_focus;
+                        self.home_idx = next_idx;
+                        self.local_dirty = true;
                     }
-                    self.ensure_selection_visible();
-                    self.local_dirty = true;
+                }
+                None
+            }
+            x if x == VK_UP.0 => {
+                if is_search {
+                    if !self.cached_results.is_empty() {
+                        if self.selected_idx > 0 {
+                            self.selected_idx -= 1;
+                        } else {
+                            self.selected_idx = self.cached_results.len() - 1;
+                        }
+                        self.ensure_selection_visible();
+                        self.local_dirty = true;
+                    }
+                } else {
+                    let counts = self.home_section_counts();
+                    let (next_focus, next_idx) = step_home_selection(
+                        self.home_focus,
+                        self.home_idx,
+                        HomeNavKey::Up,
+                        counts,
+                        PINNED_COLS,
+                    );
+                    if next_focus != self.home_focus || next_idx != self.home_idx {
+                        self.home_focus = next_focus;
+                        self.home_idx = next_idx;
+                        self.local_dirty = true;
+                    }
                 }
                 None
             }
             x if x == VK_DOWN.0 => {
-                if !self.query.trim().is_empty() && !self.cached_results.is_empty() {
-                    if self.selected_idx + 1 < self.cached_results.len() {
-                        self.selected_idx += 1;
-                    } else {
-                        self.selected_idx = 0;
+                if is_search {
+                    if !self.cached_results.is_empty() {
+                        if self.selected_idx + 1 < self.cached_results.len() {
+                            self.selected_idx += 1;
+                        } else {
+                            self.selected_idx = 0;
+                        }
+                        self.ensure_selection_visible();
+                        self.local_dirty = true;
                     }
-                    self.ensure_selection_visible();
-                    self.local_dirty = true;
+                } else {
+                    let counts = self.home_section_counts();
+                    let (next_focus, next_idx) = step_home_selection(
+                        self.home_focus,
+                        self.home_idx,
+                        HomeNavKey::Down,
+                        counts,
+                        PINNED_COLS,
+                    );
+                    if next_focus != self.home_focus || next_idx != self.home_idx {
+                        self.home_focus = next_focus;
+                        self.home_idx = next_idx;
+                        self.local_dirty = true;
+                    }
                 }
                 None
             }
             x if x == VK_PRIOR.0 => {
-                if !self.query.trim().is_empty() && !self.cached_results.is_empty() {
+                if is_search && !self.cached_results.is_empty() {
                     let step = self.visible_search_rows.max(1);
                     self.selected_idx = self.selected_idx.saturating_sub(step);
                     self.ensure_selection_visible();
@@ -849,7 +1353,7 @@ impl StartMenuInner {
                 None
             }
             x if x == VK_NEXT.0 => {
-                if !self.query.trim().is_empty() && !self.cached_results.is_empty() {
+                if is_search && !self.cached_results.is_empty() {
                     let step = self.visible_search_rows.max(1);
                     self.selected_idx =
                         (self.selected_idx + step).min(self.cached_results.len() - 1);
@@ -859,18 +1363,27 @@ impl StartMenuInner {
                 None
             }
             x if x == VK_HOME.0 => {
-                if !self.query.trim().is_empty() && !self.cached_results.is_empty() {
+                if is_search && !self.cached_results.is_empty() {
                     self.selected_idx = 0;
                     self.ensure_selection_visible();
+                    self.local_dirty = true;
+                } else if !is_search && self.home_focus != HomeFocus::Search {
+                    self.home_idx = 0;
                     self.local_dirty = true;
                 }
                 None
             }
             x if x == VK_END.0 => {
-                if !self.query.trim().is_empty() && !self.cached_results.is_empty() {
+                if is_search && !self.cached_results.is_empty() {
                     self.selected_idx = self.cached_results.len() - 1;
                     self.ensure_selection_visible();
                     self.local_dirty = true;
+                } else if !is_search && self.home_focus != HomeFocus::Search {
+                    let n = self.home_section_counts().count_for(self.home_focus);
+                    if n > 0 {
+                        self.home_idx = n - 1;
+                        self.local_dirty = true;
+                    }
                 }
                 None
             }
@@ -906,8 +1419,11 @@ impl StartMenuInner {
     }
 
     fn on_query_edited(&mut self) {
+        self.home_focus = HomeFocus::Search;
+        self.home_idx = 0;
         self.selected_idx = 0;
         self.scroll_offset = 0;
+        self.hwheel_accum = 0;
         self.results_dirty = true;
         self.cursor_on = true;
         self.last_blink_at = Instant::now();
@@ -928,12 +1444,31 @@ impl StartMenuInner {
                         let id = *id;
                         self.confirm_quick_action(id)
                     }
-                    SearchTarget::LaunchPath { path } => Some(ResolvedExec::LaunchPath(path.clone())),
+                    SearchTarget::LaunchPath { path } => {
+                        Some(ResolvedExec::LaunchPath(path.clone()))
+                    }
                     SearchTarget::CopyText(text) => Some(ResolvedExec::CopyText(text.clone())),
+                    SearchTarget::CopyCurrency(text) => {
+                        Some(ResolvedExec::CopyCurrency(text.clone()))
+                    }
+                    SearchTarget::CopySnippet { title, content } => {
+                        Some(ResolvedExec::CopySnippet {
+                            title: title.clone(),
+                            content: content.clone(),
+                        })
+                    }
+                    SearchTarget::RunTerminalCommand(cmd) => {
+                        Some(ResolvedExec::RunTerminalCommand(cmd.clone()))
+                    }
                 }
             }
             HitAction::LaunchPath(path) => Some(ResolvedExec::LaunchPath(path)),
             HitAction::OpenRecent(path) => Some(ResolvedExec::LaunchPath(path)),
+            HitAction::OpenResume(idx) => self
+                .resume_items
+                .get(idx)
+                .cloned()
+                .map(ResolvedExec::LaunchResume),
             HitAction::QuickAction(id) => self.confirm_quick_action(id),
             HitAction::OpenWindowsStart => Some(ResolvedExec::OpenWindowsStart),
         }
@@ -998,8 +1533,58 @@ pub(super) fn quick_action_spec(id: QuickActionId) -> Option<&'static QuickActio
 enum ResolvedExec {
     LaunchPath(String),
     CopyText(String),
+    CopyCurrency(String),
+    CopySnippet { title: String, content: String },
+    RunTerminalCommand(String),
+    LaunchResume(ResumeItem),
     QuickAction(QuickActionId),
     OpenWindowsStart,
+}
+
+fn clamp_rect_origin_to_monitor(
+    raw_x: i32,
+    raw_y: i32,
+    win_w: u32,
+    win_h: u32,
+    mon: &MonitorRect,
+) -> (i32, i32) {
+    let margin = 10;
+    let min_x = mon.work_left + margin;
+    let max_x = (mon.work_right - win_w as i32 - margin).max(min_x);
+    let min_y = mon.work_top + margin;
+    let max_y = (mon.work_bottom - win_h as i32 - margin).max(min_y);
+    (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+}
+
+fn launch_terminal_command(cmd: String) {
+    let trimmed = cmd.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("start-terminal-cmd".to_string())
+        .spawn(move || {
+            let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
+            // Escape `;` for Windows Terminal's own command-line splitter so PowerShell receives it intact.
+            let wt_cmd = trimmed.replace(';', r"\;");
+            let wt_ok = Command::new("wt.exe")
+                .args([
+                    "-d",
+                    &user_profile,
+                    "powershell",
+                    "-NoExit",
+                    "-Command",
+                    &wt_cmd,
+                ])
+                .spawn()
+                .is_ok();
+            if !wt_ok {
+                let _ = Command::new("powershell.exe")
+                    .current_dir(&user_profile)
+                    .args(["-NoExit", "-Command", &trimmed])
+                    .spawn();
+            }
+        });
 }
 
 fn execute_resolved(cell: &RefCell<StartMenuInner>, exec: ResolvedExec) {
@@ -1011,6 +1596,9 @@ fn execute_resolved(cell: &RefCell<StartMenuInner>, exec: ResolvedExec) {
         inner.hover_pos = None;
         inner.hovered_idx = None;
         inner.pressed_idx = None;
+        inner.hwheel_accum = 0;
+        inner.home_focus = HomeFocus::Search;
+        inner.home_idx = 0;
         (inner.hwnd, inner.state.clone())
     };
 
@@ -1033,6 +1621,34 @@ fn execute_resolved(cell: &RefCell<StartMenuInner>, exec: ResolvedExec) {
                 notifications::push_toast(&state, "Copied", text, None, NoticeKind::Clipboard);
             }
         }
+        ResolvedExec::CopyCurrency(text) => {
+            if crate::services::clipboard::set_clipboard_text(&text).is_ok() {
+                notifications::push_toast(
+                    &state,
+                    "Currency copied",
+                    text,
+                    None,
+                    NoticeKind::Clipboard,
+                );
+            }
+        }
+        ResolvedExec::CopySnippet { title, content } => {
+            if crate::services::clipboard::set_clipboard_text(&content).is_ok() {
+                notifications::push_toast(
+                    &state,
+                    "Snippet copied",
+                    title,
+                    None,
+                    NoticeKind::Clipboard,
+                );
+            }
+        }
+        ResolvedExec::RunTerminalCommand(cmd) => {
+            launch_terminal_command(cmd);
+        }
+        ResolvedExec::LaunchResume(item) => {
+            item.launch();
+        }
         ResolvedExec::QuickAction(id) => execute_quick_action(id, &state),
     }
 }
@@ -1052,7 +1668,11 @@ fn execute_quick_action(id: QuickActionId, state: &AppState) {
                 s.dirty_settings = true;
                 s.push_notice(
                     "Dynamic Island",
-                    if enabled { "Island enabled" } else { "Island hidden" },
+                    if enabled {
+                        "Island enabled"
+                    } else {
+                        "Island hidden"
+                    },
                     None,
                     NoticeKind::Info,
                 );
@@ -1293,6 +1913,24 @@ unsafe extern "system" fn start_menu_wndproc(
             }
             LRESULT(0)
         }
+        WM_MOUSEHWHEEL => {
+            if let Ok(mut inner) = cell.try_borrow_mut() {
+                inner.handle_mouse_hwheel(wparam_wheel_delta(wparam));
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = if lparam.0 != 0 {
+                Some(*(lparam.0 as *const RECT))
+            } else {
+                None
+            };
+            if let Ok(mut inner) = cell.try_borrow_mut() {
+                inner.handle_dpi_changed(new_dpi, suggested);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let resolved = if let Ok(mut inner) = cell.try_borrow_mut() {
                 inner
@@ -1357,5 +1995,114 @@ fn activate_window_for_typing(hwnd: HWND, win_x: i32, win_y: i32, win_w: u32, wi
             }
         }
         let _ = SetFocus(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    #[test]
+    fn tab_cycles_all_home_sections_forward_and_backward() {
+        let counts = HomeSectionCounts {
+            pinned: 6,
+            recent: 3,
+            resume: 4,
+            footer: FOOTER_BUTTON_COUNT,
+        };
+        let mut focus = HomeFocus::Search;
+        for expected in [
+            HomeFocus::Pinned,
+            HomeFocus::Recent,
+            HomeFocus::Resume,
+            HomeFocus::Footer,
+            HomeFocus::Search,
+        ] {
+            let (f, idx) = step_home_selection(focus, 2, HomeNavKey::Tab, counts, PINNED_COLS);
+            assert_eq!(f, expected);
+            assert_eq!(idx, 0);
+            focus = f;
+        }
+
+        for expected in [
+            HomeFocus::Footer,
+            HomeFocus::Resume,
+            HomeFocus::Recent,
+            HomeFocus::Pinned,
+            HomeFocus::Search,
+        ] {
+            let (f, idx) = step_home_selection(focus, 1, HomeNavKey::BackTab, counts, PINNED_COLS);
+            assert_eq!(f, expected);
+            assert_eq!(idx, 0);
+            focus = f;
+        }
+    }
+
+    #[test]
+    fn tab_skips_empty_sections_cleanly() {
+        let counts = HomeSectionCounts {
+            pinned: 4,
+            recent: 0,
+            resume: 0,
+            footer: FOOTER_BUTTON_COUNT,
+        };
+        assert_eq!(
+            next_focus_section(HomeFocus::Pinned, false, counts),
+            HomeFocus::Footer
+        );
+        assert_eq!(
+            next_focus_section(HomeFocus::Footer, true, counts),
+            HomeFocus::Pinned
+        );
+    }
+
+    #[test]
+    fn pinned_grid_arrows_respect_columns_and_partial_rows() {
+        let counts = HomeSectionCounts {
+            pinned: 6,
+            recent: 2,
+            resume: 2,
+            footer: FOOTER_BUTTON_COUNT,
+        };
+        // Row 0: 0, 1, 2, 3 | Row 1: 4, 5
+        assert_eq!(
+            step_home_selection(HomeFocus::Pinned, 0, HomeNavKey::Down, counts, PINNED_COLS),
+            (HomeFocus::Pinned, 4)
+        );
+        assert_eq!(
+            step_home_selection(HomeFocus::Pinned, 4, HomeNavKey::Down, counts, PINNED_COLS),
+            (HomeFocus::Pinned, 0)
+        );
+        // Col 2 in row 0 moves to last available tile (5) in partial row 1
+        assert_eq!(
+            step_home_selection(HomeFocus::Pinned, 2, HomeNavKey::Down, counts, PINNED_COLS),
+            (HomeFocus::Pinned, 5)
+        );
+        // Left wraps from 0 to 5; Right wraps from 5 to 0
+        assert_eq!(
+            step_home_selection(HomeFocus::Pinned, 0, HomeNavKey::Left, counts, PINNED_COLS),
+            (HomeFocus::Pinned, 5)
+        );
+        assert_eq!(
+            step_home_selection(HomeFocus::Pinned, 5, HomeNavKey::Right, counts, PINNED_COLS),
+            (HomeFocus::Pinned, 0)
+        );
+        // Up from row 0 col 1 wraps to row 1 col 1 (index 5)
+        assert_eq!(
+            step_home_selection(HomeFocus::Pinned, 1, HomeNavKey::Up, counts, PINNED_COLS),
+            (HomeFocus::Pinned, 5)
+        );
+    }
+
+    #[test]
+    fn hwheel_accumulator_handles_precision_touchpad_micro_deltas() {
+        let mut accum = 0i32;
+        assert_eq!(accumulate_hwheel_steps(&mut accum, 40), 0);
+        assert_eq!(accumulate_hwheel_steps(&mut accum, 40), 0);
+        assert_eq!(accumulate_hwheel_steps(&mut accum, 40), 1);
+        assert_eq!(accum, 0);
+        // Direction reversal clears stale remainder cleanly
+        assert_eq!(accumulate_hwheel_steps(&mut accum, 50), 0);
+        assert_eq!(accumulate_hwheel_steps(&mut accum, -120), -1);
     }
 }

@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use windows::core::{w, PCWSTR};
 use std::ffi::c_void;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::ValidateRect;
@@ -23,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
     GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    IDC_ARROW, IDC_HAND, MINMAXINFO, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
-    SWP_NOZORDER, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    IDC_ARROW, IDC_HAND, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNA, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
     WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
@@ -506,7 +506,12 @@ struct SettingsInner {
     targets: Vec<ClickTarget>,
     dragging_slider: Option<ActiveSlider>,
 
-    agent_statuses: [(&'static str, &'static str, &'static str, ai_agents::AgentHookStatus); 4],
+    agent_statuses: [(
+        &'static str,
+        &'static str,
+        &'static str,
+        ai_agents::AgentHookStatus,
+    ); 4],
     toggles: HashMap<BoolField, Spring1>,
     last_frame: Instant,
     anim_active: bool,
@@ -667,13 +672,16 @@ impl SettingsWindow {
         }
         let mut wr = RECT::default();
         unsafe {
-            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(inner.hwnd, &mut wr).is_err() {
+            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(inner.hwnd, &mut wr).is_err()
+            {
                 return false;
             }
         }
         let notch_pal = crate::theme::SurfacePalette::for_config(&cfg);
         let from = notch_pal.bg.with_alpha(notch_pal.bg.a.max(0.94));
-        let to = SettingsPalette::new(crate::theme::theme_is_light(&cfg)).bg_app.with_alpha(1.0);
+        let to = SettingsPalette::new(crate::theme::theme_is_light(&cfg))
+            .bg_app
+            .with_alpha(1.0);
         let scale = dpi::monitor_from_window(inner.hwnd).dpi as f32 / 96.0;
         let notch = drop::RectF {
             x: origin[0],
@@ -691,7 +699,11 @@ impl SettingsWindow {
         let (reveal, done) = {
             let mut inner = self.inner.borrow_mut();
             let engine = inner.engine.clone();
-            let live_origin = inner.state.try_lock().ok().and_then(|s| s.settings_drop_origin);
+            let live_origin = inner
+                .state
+                .try_lock()
+                .ok()
+                .and_then(|s| s.settings_drop_origin);
             let Some(d) = inner.drop.as_mut() else {
                 return;
             };
@@ -802,8 +814,12 @@ impl Drop for SettingsWindow {
     }
 }
 
-fn fetch_agent_statuses() -> [(&'static str, &'static str, &'static str, ai_agents::AgentHookStatus); 4]
-{
+fn fetch_agent_statuses() -> [(
+    &'static str,
+    &'static str,
+    &'static str,
+    ai_agents::AgentHookStatus,
+); 4] {
     [
         (
             "claude",
@@ -926,12 +942,8 @@ impl SettingsInner {
 
         // Sync active sidebar tab to visible scroll position unless actively gliding to a clicked tab
         if self.scroll_target.is_none() && self.max_scroll > 0.0 {
-            self.section = active_section_for_scroll(
-                &self.section_offsets,
-                self.scroll_y,
-                self.max_scroll,
-                h,
-            );
+            self.section =
+                active_section_for_scroll(&self.section_offsets, self.scroll_y, self.max_scroll, h);
         }
 
         let section = self.section;
@@ -1127,12 +1139,8 @@ impl SettingsInner {
             self.scroll_y = self.max_scroll;
         }
         if self.scroll_target.is_none() && self.max_scroll > 0.0 {
-            self.section = active_section_for_scroll(
-                &self.section_offsets,
-                self.scroll_y,
-                self.max_scroll,
-                h,
-            );
+            self.section =
+                active_section_for_scroll(&self.section_offsets, self.scroll_y, self.max_scroll, h);
         }
         self.targets = targets;
         self.sync_anim_timer();
@@ -1143,7 +1151,12 @@ fn build_section(
     sec: SettingsSection,
     b: &mut UiBuilder<'_, '_>,
     snap: &SettingsSnapshot,
-    agent_statuses: &[(&'static str, &'static str, &'static str, ai_agents::AgentHookStatus); 4],
+    agent_statuses: &[(
+        &'static str,
+        &'static str,
+        &'static str,
+        ai_agents::AgentHookStatus,
+    ); 4],
 ) {
     match sec {
         SettingsSection::General => build_general(b, snap),
@@ -1428,8 +1441,7 @@ impl SettingsInner {
         match action {
             Action::SelectSection(sec) => {
                 self.section = sec;
-                if let Some(&(_, target_y)) =
-                    self.section_offsets.iter().find(|&&(s, _)| s == sec)
+                if let Some(&(_, target_y)) = self.section_offsets.iter().find(|&&(s, _)| s == sec)
                 {
                     self.scroll_target = Some(target_y.clamp(0.0, self.max_scroll));
                 } else {
@@ -1448,8 +1460,12 @@ impl SettingsInner {
                 let restore_win_tb = false;
                 if let Ok(mut s) = self.state.lock() {
                     match field {
-                        BoolField::IslandEnabled => s.config.island_enabled = !s.config.island_enabled,
-                        BoolField::TaskbarEnabled => s.config.taskbar_enabled = !s.config.taskbar_enabled,
+                        BoolField::IslandEnabled => {
+                            s.config.island_enabled = !s.config.island_enabled
+                        }
+                        BoolField::TaskbarEnabled => {
+                            s.config.taskbar_enabled = !s.config.taskbar_enabled
+                        }
                         BoolField::RunAtStartup => {
                             s.config.run_at_startup = !s.config.run_at_startup;
                             run_at_startup_changed = Some(s.config.run_at_startup);
@@ -1478,7 +1494,9 @@ impl SettingsInner {
                         BoolField::OrbitButtons => {
                             s.config.orbit_buttons = !s.config.orbit_buttons;
                         }
-                        BoolField::ReverseScroll => s.config.reverse_scroll = !s.config.reverse_scroll,
+                        BoolField::ReverseScroll => {
+                            s.config.reverse_scroll = !s.config.reverse_scroll
+                        }
                         BoolField::HideInFullscreen => {
                             s.config.hide_in_fullscreen = !s.config.hide_in_fullscreen;
                         }
@@ -1527,7 +1545,8 @@ impl SettingsInner {
                             s.config.mirror_notifications = !s.config.mirror_notifications;
                         }
                         BoolField::NotificationsClockTimes => {
-                            s.config.notifications_clock_times = !s.config.notifications_clock_times;
+                            s.config.notifications_clock_times =
+                                !s.config.notifications_clock_times;
                         }
                         BoolField::FilesTabEnabled => {
                             s.config.files_tab_enabled = !s.config.files_tab_enabled;
@@ -1536,7 +1555,8 @@ impl SettingsInner {
                             s.config.send_to_phone_enabled = !s.config.send_to_phone_enabled;
                         }
                         BoolField::ClipboardHistoryEnabled => {
-                            s.config.clipboard_history_enabled = !s.config.clipboard_history_enabled;
+                            s.config.clipboard_history_enabled =
+                                !s.config.clipboard_history_enabled;
                         }
                         BoolField::DownloadsWatchEnabled => {
                             s.config.downloads_watch_enabled = !s.config.downloads_watch_enabled;
@@ -1551,11 +1571,21 @@ impl SettingsInner {
                         BoolField::GamerShowEverywhere => {
                             s.config.gamer_show_everywhere = !s.config.gamer_show_everywhere;
                         }
-                        BoolField::GamerShowFps => s.config.gamer_show_fps = !s.config.gamer_show_fps,
-                        BoolField::GamerShowCpu => s.config.gamer_show_cpu = !s.config.gamer_show_cpu,
-                        BoolField::GamerShowGpu => s.config.gamer_show_gpu = !s.config.gamer_show_gpu,
-                        BoolField::GamerShowRam => s.config.gamer_show_ram = !s.config.gamer_show_ram,
-                        BoolField::GamerShowNet => s.config.gamer_show_net = !s.config.gamer_show_net,
+                        BoolField::GamerShowFps => {
+                            s.config.gamer_show_fps = !s.config.gamer_show_fps
+                        }
+                        BoolField::GamerShowCpu => {
+                            s.config.gamer_show_cpu = !s.config.gamer_show_cpu
+                        }
+                        BoolField::GamerShowGpu => {
+                            s.config.gamer_show_gpu = !s.config.gamer_show_gpu
+                        }
+                        BoolField::GamerShowRam => {
+                            s.config.gamer_show_ram = !s.config.gamer_show_ram
+                        }
+                        BoolField::GamerShowNet => {
+                            s.config.gamer_show_net = !s.config.gamer_show_net
+                        }
                         BoolField::HideFromCapture => {
                             s.config.hide_from_capture = !s.config.hide_from_capture;
                         }
@@ -1668,11 +1698,7 @@ impl SettingsInner {
                 }
             }
             Action::ProbeObs => {
-                let port = self
-                    .state
-                    .lock()
-                    .map(|s| s.config.obs_port)
-                    .unwrap_or(4455);
+                let port = self.state.lock().map(|s| s.config.obs_port).unwrap_or(4455);
                 let ok = quick_tools::probe_obs_websocket(port);
                 if let Ok(mut s) = self.state.lock() {
                     s.obs_connected = ok;
@@ -1734,29 +1760,36 @@ impl SettingsInner {
                     s.request_color_picker = true;
                 }
             }
-            Action::ToolDarkMode => {
-                match quick_tools::toggle_windows_dark_mode() {
-                    Ok(is_dark) => {
-                        if let Ok(mut s) = self.state.lock() {
-                            s.push_notice(
-                                "Windows Theme",
-                                if is_dark { "Switched to Dark Mode" } else { "Switched to Light Mode" },
-                                None,
-                                NoticeKind::Info,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        if let Ok(mut s) = self.state.lock() {
-                            s.push_notice("Theme Toggle Failed", err, None, NoticeKind::Warning);
-                        }
+            Action::ToolDarkMode => match quick_tools::toggle_windows_dark_mode() {
+                Ok(is_dark) => {
+                    if let Ok(mut s) = self.state.lock() {
+                        s.push_notice(
+                            "Windows Theme",
+                            if is_dark {
+                                "Switched to Dark Mode"
+                            } else {
+                                "Switched to Light Mode"
+                            },
+                            None,
+                            NoticeKind::Info,
+                        );
                     }
                 }
-            }
+                Err(err) => {
+                    if let Ok(mut s) = self.state.lock() {
+                        s.push_notice("Theme Toggle Failed", err, None, NoticeKind::Warning);
+                    }
+                }
+            },
             Action::ToolEmptyRecycleBin => {
                 quick_tools::empty_recycle_bin();
                 if let Ok(mut s) = self.state.lock() {
-                    s.push_notice("Recycle Bin", "Emptied successfully", None, NoticeKind::Success);
+                    s.push_notice(
+                        "Recycle Bin",
+                        "Emptied successfully",
+                        None,
+                        NoticeKind::Success,
+                    );
                 }
             }
             Action::ToggleNotificationAppExclusion(app) => {
@@ -1815,7 +1848,6 @@ fn force_restore_windows_taskbar() {
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Win32 Class & Window Procedure
@@ -1955,6 +1987,16 @@ unsafe extern "system" fn settings_wndproc(
         WM_MOUSEWHEEL => {
             if let Ok(mut inner) = cell.try_borrow_mut() {
                 inner.handle_wheel(wheel_delta(wparam));
+            }
+            LRESULT(0)
+        }
+        0x020E /* WM_MOUSEHWHEEL */ => {
+            // Horizontal touchpad scroll: shift vertical scroll subtly when no horizontal pane exists
+            let dx = wheel_delta(wparam);
+            if dx != 0 {
+                if let Ok(mut inner) = cell.try_borrow_mut() {
+                    inner.handle_wheel(-dx);
+                }
             }
             LRESULT(0)
         }

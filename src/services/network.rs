@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
     GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
@@ -22,7 +23,6 @@ use windows::Win32::Networking::NetworkListManager::{
     NLM_CONNECTIVITY_IPV6_INTERNET,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 use crate::services::{sleep_interruptible, ComGuard};
@@ -106,7 +106,10 @@ fn active_adapter() -> Option<Candidate> {
         cur = a.Next;
         if a.OperStatus != IfOperStatusUp
             || a.FirstGatewayAddress.is_null()
-            || matches!(a.IfType, IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL | IF_TYPE_PPP)
+            || matches!(
+                a.IfType,
+                IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL | IF_TYPE_PPP
+            )
         {
             continue;
         }
@@ -132,9 +135,7 @@ fn active_adapter() -> Option<Candidate> {
         };
         let better = match &best {
             None => true,
-            Some(b) => {
-                (cand.metric, kind_rank(cand.kind)) < (b.metric, kind_rank(b.kind))
-            }
+            Some(b) => (cand.metric, kind_rank(cand.kind)) < (b.metric, kind_rank(b.kind)),
         };
         if better {
             best = Some(cand);
@@ -255,14 +256,76 @@ pub fn spawn(state: AppState) {
             let _com = ComGuard::init_mta();
             let nlm: Option<INetworkListManager> =
                 unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }.ok();
+            let mut first_sample = true;
             loop {
                 let status = poll(nlm.as_ref());
                 if let Ok(mut s) = state.lock() {
                     if s.network != status {
-                        s.network = status;
+                        let prev = s.network.clone();
+                        s.network = status.clone();
                         s.dirty_taskbar = true;
+                        // Emit a Live Activity toast on real network transitions after initial boot poll
+                        if !first_sample && !s.dnd_active {
+                            if prev.kind != status.kind || prev.name != status.name {
+                                match status.kind {
+                                    NetworkKind::Wifi => {
+                                        let label = if status.name.is_empty() {
+                                            "Wi-Fi".to_string()
+                                        } else {
+                                            status.name.clone()
+                                        };
+                                        s.push_notice(
+                                            format!("Connected to {label}"),
+                                            if status.internet {
+                                                format!("Wi-Fi · {}%", status.signal)
+                                            } else {
+                                                "No Internet".to_string()
+                                            },
+                                            Some((status.signal as f32 / 100.0).clamp(0.0, 1.0)),
+                                            crate::state::NoticeKind::Info,
+                                        );
+                                    }
+                                    NetworkKind::Ethernet => {
+                                        s.push_notice(
+                                            "Ethernet connected",
+                                            if status.name.is_empty() {
+                                                status.ipv4.clone()
+                                            } else {
+                                                status.name.clone()
+                                            },
+                                            None,
+                                            crate::state::NoticeKind::Info,
+                                        );
+                                    }
+                                    NetworkKind::Disconnected => {
+                                        s.push_notice(
+                                            "Network disconnected",
+                                            "No active connection",
+                                            None,
+                                            crate::state::NoticeKind::Warning,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            } else if prev.internet && !status.internet {
+                                s.push_notice(
+                                    "Internet lost",
+                                    status.name.clone(),
+                                    None,
+                                    crate::state::NoticeKind::Warning,
+                                );
+                            } else if !prev.internet && status.internet {
+                                s.push_notice(
+                                    "Back online",
+                                    status.name.clone(),
+                                    None,
+                                    crate::state::NoticeKind::Success,
+                                );
+                            }
+                        }
                     }
                 }
+                first_sample = false;
                 if sleep_interruptible(&state, Duration::from_secs(3)) {
                     break;
                 }
@@ -286,7 +349,10 @@ mod tests {
             internet: false,
             ipv4: "192.168.1.5".into(),
         };
-        assert_eq!(describe(&n), "Wi-Fi: Home (80%) · No Internet · 192.168.1.5");
+        assert_eq!(
+            describe(&n),
+            "Wi-Fi: Home (80%) · No Internet · 192.168.1.5"
+        );
         assert_eq!(describe(&NetworkStatus::default()), "Not connected");
     }
 

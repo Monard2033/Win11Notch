@@ -62,69 +62,88 @@ Rezultatul analizei pe tot proiectul. Secțiunea 1 e deja implementată; restul 
 - **Notificări fluide.** Înălțimea fiecărui card era măsurată din nou cu DirectWrite la fiecare cadru (50 de card-uri), iar scroll-ul sărea câte 44 px. Acum măsurătorile textului sunt păstrate în cache (valabil pentru toate listele), iar scroll-ul e proporțional și animat, ca în Clipboard.
 ## 2. Probleme găsite, încă nereparate
 
-- **`WM_MOUSEHWHEEL` nu e tratat nicăieri.** Scroll-ul orizontal de pe touchpad nu face nimic.
-- **Cod mort.** În Island, `ToggleKeepAwake`, `LockScreen` și `EmptyRecycleBin` au handler, dar nu sunt desenate nicăieri. În Settings, la fel `ToolKeepAwake`.
-- **`gpu_percent` și `fps_estimate` nu sunt măsurate niciodată**, deci afișează mereu 0. Trebuie fie implementate (PDH `\GPU Engine(*)\Utilization Percentage`), fie ascunse.
-- **Start menu-ul nu e DPI-aware.** Scalează după înălțimea monitorului / 1080 și nu tratează `WM_DPICHANGED`.
-- **Fișierele `.bak_*` din `src/`.** Pot fi șterse după ce confirmi că modificările sunt bune.
+- ~~**`WM_MOUSEHWHEEL` nu e tratat nicăieri.** Scroll-ul orizontal de pe touchpad nu face nimic.~~ ✅ *(tratat în Island, Taskbar, Start Menu și Settings)*
+- ~~**Cod mort.** În Island, `ToggleKeepAwake`, `LockScreen` și `EmptyRecycleBin` au handler, dar nu sunt desenate nicăieri. În Settings, la fel `ToolKeepAwake`.~~ ✅ *(toate conectate vizibil în tab-ul Tools și Settings → Tools)*
+- ~~**`gpu_percent` și `fps_estimate` nu sunt măsurate niciodată**, deci afișează mereu 0. Trebuie fie implementate (PDH `\GPU Engine(*)\Utilization Percentage`), fie ascunse.~~ ✅ *(`gpu_percent` măsurat real prin Windows PDH `\GPU Engine(*engtype_3D*)\Utilization Percentage`; cipul `FPS` este ascuns când nu există măsurătoare reală)*
+- ~~**Start menu-ul nu e DPI-aware.** Scalează după înălțimea monitorului / 1080 și nu tratează `WM_DPICHANGED`.~~ ✅ *(scaling pe DPI real per monitor + `WM_DPICHANGED`)*
+- **Fișierele `.bak_*` din `src/`.** Pot fi șterse după ce confirmi că modificările sunt bune. *(păstrate local; ignorate în `.gitignore`)*
 
 ## 3. Idei noi: Island / Notch
 
 1. **Live Activities în notch-ul strâns**, ca pe iPhone:
-   - progresul download-urilor;
-   - timer/pomodoro;
-   - „meeting în 5 min” din calendar;
-   - încărcarea bateriei la conectare;
-   - schimbarea rețelei („Conectat la ArcherC6”).
+   - ~~progresul download-urilor;~~ ✅
+   - ~~timer/pomodoro;~~ ✅
+   - ~~„meeting în 5 min” din calendar;~~ ✅ *(`services/calendar.rs`: WinRT `AppointmentStore` + `*.ics`)*
+   - ~~încărcarea bateriei la conectare;~~ ✅
+   - ~~schimbarea rețelei („Conectat la ArcherC6”).~~ ✅ *(tranziții Wi-Fi / Ethernet / Internet în `services/network.rs`)*
 2. **Clipboard Pro**:
-   - căutare în istoric;
-   - ștergere per element (click dreapta);
-   - „Paste as plain text”;
-   - OCR pe imagini (`Windows.Media.Ocr`, local): copiezi un screenshot și primești textul;
-   - detectare automată de link / culoare / email cu acțiuni rapide.
-3. **Curățarea orbitei.** Settings, Mute Mic și Color Picker apar de 2–3 ori. Pot fi înlocuite cu:
-   - **Focus / Do Not Disturb**: oprește toast-urile și pune statusul;
-   - **Screen recorder**: `Win+Alt+R` / Snipping Tool video;
-   - **Hotspot mobil** (on/off).
-4. **Drop zone pe notch.** Tragi un fișier pe notch: se deschide shelf-ul, cu opțiunile „Trimite pe telefon” / „Copiază calea” / „Arhivează”.
+   - ~~căutare în istoric;~~ ✅ *(bară de căutare live în header)*
+   - ~~ștergere per element (click dreapta);~~ ✅
+   - ~~„Paste as plain text”;~~ ✅
+   - ~~OCR pe imagini (`Windows.Media.Ocr`, local): copiezi un screenshot și primești textul;~~ ✅
+   - ~~detectare automată de link / culoare / email cu acțiuni rapide.~~ ✅ *(+ JSON, Base64, URL-encoded, Unix timestamp, path flip)*
+3. ~~**Curățarea orbitei.** Settings, Mute Mic și Color Picker apar de 2–3 ori. Pot fi înlocuite cu:~~ ✅
+   - ~~**Focus / Do Not Disturb**: oprește toast-urile și pune statusul;~~ ✅ *(toggle în Tools + icon DND subtil în notch)*
+   - ~~**Screen recorder**: `Win+Alt+R` / Snipping Tool video;~~ ✅
+   - ~~**Hotspot mobil** (on/off).~~ ✅
+4. ~~**Drop zone pe notch.** Tragi un fișier pe notch: se deschide shelf-ul, cu opțiunile „Trimite pe telefon” / „Copiază calea” / „Arhivează”.~~ ✅ *(butoane rapide per fișier în shelf: QR Share, Copy path, Zip `.zip`)*
 
 ## 4. Idei noi: Taskbar
 
-1. **Grupare cu badge.** Brave cu 3 ferestre devine o singură iconiță cu „3”. La hover apare lista ferestrelor, cu preview (thumbnail-ul există deja).
-2. **Reordonare prin drag** a aplicațiilor pinned. Ordinea stabilă e acum baza pentru asta.
-3. **Baterie în zona din dreapta** pe laptopuri (`has_battery`). Procent + încărcare; click deschide Power plan (care există deja în Controls).
-4. **Meniu click dreapta pe rețea**:
-   - conectare VPN (`vpn.rs` există);
-   - viteza curentă ↓/↑ (`net_down_kbps` există);
-   - copiere IP local.
-5. **Pill-uri pentru desktopurile virtuale** (1 · 2 · 3) lângă Start.
-6. **Ceas cu calendar.** Click arată luna curentă plus evenimentele de azi (WinRT `AppointmentStore`, local).
+1. ~~**Grupare cu badge.** Brave cu 3 ferestre devine o singură iconiță cu „3”. La hover apare lista ferestrelor, cu preview (thumbnail-ul există deja).~~ ✅ *(grupare cu badge + ciclu ferestre la click implementate; preview thumbnail existent)*
+2. ~~**Reordonare prin drag** a aplicațiilor pinned. Ordinea stabilă e acum baza pentru asta.~~ ✅ *(drag orizontal/vertical cu indicator vizual și salvare în `config.json`)*
+3. ~~**Baterie în zona din dreapta** pe laptopuri (`has_battery`). Procent + încărcare; click deschide Power plan (care există deja în Controls).~~ ✅ *(click deschide `ms-settings:batterysaver`)*
+4. ~~**Meniu click dreapta pe rețea**:~~ ✅
+   - ~~conectare VPN (`vpn.rs` există);~~ ✅
+   - ~~viteza curentă ↓/↑ (`net_down_kbps` există);~~ ✅
+   - ~~copiere IP local.~~ ✅
+5. ~~**Pill-uri pentru desktopurile virtuale** (1 · 2 · 3) lângă Start.~~ ✅ *(`services/virtual_desktop.rs` via registry + `Ctrl+Win+Left/Right`)*
+6. ~~**Ceas cu calendar.** Click arată luna curentă plus evenimentele de azi (WinRT `AppointmentStore`, local).~~ ✅ *(popup interactiv per monitor cu navigare luni și evenimentele zilei selectate)*
 
 ## 5. Idei noi: Start
 
-1. **Căutare inteligentă**:
-   - `=12*7` → calculator;
-   - `100 usd in mdl` → conversie;
-   - `>` → comandă în terminal;
-   - `?` → căutare web.
-2. **Căutare de fișiere** prin indexul Windows Search (`SystemIndex`), cu rezultate grupate pe Aplicații / Fișiere / Setări.
-3. **Deep-link-uri în Setări Windows.** Scrii „bluetooth”, „display”, „sunet” și se deschide direct pagina `ms-settings:` potrivită.
-4. **Navigare completă din tastatură pe ecranul home**: săgeți prin plăci și recente, Tab între secțiuni.
-5. **„Continuă de unde ai rămas”**: ultimele 2–3 foldere deschise în Explorer și ultimele tab-uri din browser (via Jump Lists).
+1. ~~**Căutare inteligentă**:~~ ✅
+   - ~~`=12*7` → calculator;~~ ✅
+   - ~~`100 usd in mdl` → conversie;~~ ✅ *(`services/currency.rs` cu rate offline + refresh zilnic)*
+   - ~~`>` → comandă în terminal;~~ ✅
+   - ~~`?` → căutare web.~~ ✅
+   - ~~`::` → Snippet / Prompt Vault.~~ ✅ *(`services/snippets.rs`)*
+2. ~~**Căutare de fișiere** prin indexul Windows Search (`SystemIndex`), cu rezultate grupate pe Aplicații / Fișiere / Setări.~~ ✅ *(implementat prin indexer propriu rapid `start_menu/files.rs`)*
+3. ~~**Deep-link-uri în Setări Windows.** Scrii „bluetooth”, „display”, „sunet” și se deschide direct pagina `ms-settings:` potrivită.~~ ✅
+4. ~~**Navigare completă din tastatură pe ecranul home**: săgeți prin plăci și recente, Tab între secțiuni.~~ ✅ *(`Tab`/`Shift+Tab` + săgeți pe 4 secțiuni + focus ring accent)*
+5. ~~**„Continuă de unde ai rămas”**: ultimele 2–3 foldere deschise în Explorer și ultimele tab-uri din browser (via Jump Lists).~~ ✅ *(`win32/jumplist.rs`: `recent_resume_items()` cached 30s)*
 
 ## 6. Pași următori recomandați
 
 1. Testează versiunea nouă (vezi mai jos), în special AnyDesk maximizat și scroll-ul pe touchpad în Clipboard.
-2. Aplică scroll-ul proporțional și în celelalte liste (secțiunea 2, primul punct).
-3. Implementează gruparea cu badge + hover list (secțiunea 4.1) și ștergerea per element din Clipboard.
+2. ~~Aplică scroll-ul proporțional și în celelalte liste (secțiunea 2, primul punct).~~ ✅
+3. ~~Implementează gruparea cu badge + hover list (secțiunea 4.1) și ștergerea per element din Clipboard.~~ ✅
 
 Build nou: `target\next\release\Win11Notch.exe`. Instanța care rulează acum blochează `target\release`.
 
 ## 7. Planuri de implementare (Roadmap)
 
-1. **Migrare Layout Engine pe `taffy` (Flexbox / CSS Grid peste Direct2D):**
-   - Integrarea crate-ului Rust pur `taffy` (0 runtime, sub 1 MB) ca motor de layout declarativ tip CSS Flexbox/Grid peste randarea nativă Direct2D la 240Hz și ~20 MB RAM.
-   - Migrare incrementală per tab/componentă fără regresie vizuală sau funcțională, eliminând calculele manuale de pixeli (`x, y, w, h`).
+1. ~~**Migrare Layout Engine pe `taffy` (Flexbox / CSS Grid peste Direct2D):**~~ ✅ *(12/12 tab-uri Island migrate; opțional rămân Settings / Taskbar / Start)*
+   - ~~Integrarea crate-ului Rust pur `taffy` (0 runtime, sub 1 MB) ca motor de layout declarativ tip CSS Flexbox/Grid peste randarea nativă Direct2D la 240Hz și ~20 MB RAM.~~ ✅
+   - ~~Migrare incrementală per tab/componentă fără regresie vizuală sau funcțională, eliminând calculele manuale de pixeli (`x, y, w, h`).~~ ✅
 2. **Target `v1.0.1` — Visual „macOS / Glass” real (DirectComposition + Windows 11 Blur + Direct2D Shaders):**
    - DirectComposition + `DwmSetWindowAttribute` / Acrylic blur real de Windows 11 combinat cu efecte/shadere Direct2D (`D2D1_EFFECT_GAUSSIAN_BLUR`).
    - Aspect autentic de tip CSS `backdrop-filter` nativ pe GPU, cu consum infim de RAM/GPU și fără overhead-ul WebView2/Electron.
+
+## 8. Funcționalități noi contemporane (implementate dec. 2026)
+
+1. ~~**AI Agents Vibecoder Suite (`services/git_context.rs`, `ui/island/tabs_secondary.rs`):**~~ ✅
+   - cheie multi-workspace `(source, workspace_hint)` pentru instanțe paralele ale aceluiași agent;
+   - badge live **Git branch + fișiere modificate** (`main · 3` / `main ✓`);
+   - acțiuni directe pe card: **Copy Context**, **Terminal**, **Editor** și **Clear done**.
+2. ~~**Local Dev Ports Radar (`services/system_monitor.rs`, `ui/island/tabs_secondary.rs`):**~~ ✅
+   - evidențiere automată pentru porturile de dev (`3000`, `5173`, `8000`, `8080`, etc.) cu badge `DEV`;
+   - **Open `http://localhost:<port>`** + **Kill PID** (cu protecție pentru `node.exe` și procese critice).
+3. ~~**Snippet / Prompt Vault (`services/snippets.rs`, Island `Notes | Snippets`, Start `::`):**~~ ✅
+   - stocare persistentă `%APPDATA%\NotchMonard\snippets.json`, căutare rapidă `::` în Start și **+ From Clip** / copy / delete în Island.
+4. ~~**Window Snap Layouts Bar (`services/window_snap.rs`, Island `Tools`):**~~ ✅
+   - aranjare rapidă a ferestrei active (`Left`, `Right`, `Center`, `Max`, `Next ↦`) strict pe `work_rect`-ul monitorului unde se află notch-ul.
+5. ~~**Clipboard Smart Developer Transforms (`services/clipboard_smart.rs`, Island `Clipboard`):**~~ ✅
+   - detecție automată și transformări rapide pentru `URL`, `Email`, `Hex Color` (RGB/HSL), `JSON` (Pretty/Minify), `Base64` (Decode), `URL-encoded`, `Unix timestamp` → dată și `File path` (`\` ↔ `/`).
+6. ~~**20-20-20 Eye-Care & Daily Focus Stats (`services/timer.rs`, Island `Timer` + Live Activity):**~~ ✅
+   - reminder subtil de odihnă a ochilor (oprit automat în joc fullscreen sau DND) + contor zilnic persistent de sesiuni și minute Pomodoro (`focus_stats.json`).
