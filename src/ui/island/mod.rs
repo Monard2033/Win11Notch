@@ -289,6 +289,8 @@ pub(super) enum HitAction {
     ScratchCopy,
     ScratchClear,
     ScratchSave,
+    /// Bring the app of the live call forward (desktop exe path).
+    FocusCallApp(String),
     // Agents
     FocusAgent {
         source: String,
@@ -525,6 +527,8 @@ struct IslandInner {
     hover_open_timer: f32,
     hover_close_timer: f32,
     notif_banner_hovered: bool,
+    /// A call app holds the microphone (live call pill).
+    call_active: bool,
     tracking_mouse: bool,
     hover_pos: Option<(f32, f32)>,
     dragging: Option<DragTarget>,
@@ -690,6 +694,7 @@ impl IslandWindow {
             hover_open_timer: 0.0,
             hover_close_timer: 0.0,
             notif_banner_hovered: false,
+            call_active: false,
             tracking_mouse: false,
             hover_pos: None,
             dragging: None,
@@ -1071,6 +1076,9 @@ impl IslandInner {
             self.hover_close_timer = 0.0;
             self.local_dirty = true;
             self.needs_topmost_reassert = true;
+            if expand {
+                crate::services::brightness::request_ddc_refresh();
+            }
             let next_states = if !expand {
                 Some(crate::win32::dpi::detect_all_monitor_states())
             } else {
@@ -1421,7 +1429,17 @@ impl IslandInner {
         } else {
             media_has_session && media_playing
         };
-        let has_live_pill = eff_has_notice || eff_timer_running || eff_agent_recent || eff_media_playing;
+        // A live call is never hidden by the stealth (fullscreen) collapse.
+        self.call_active = self
+            .state
+            .lock()
+            .map(|s| s.privacy.call.is_some())
+            .unwrap_or(false);
+        let has_live_pill = self.call_active
+            || eff_has_notice
+            || eff_timer_running
+            || eff_agent_recent
+            || eff_media_playing;
         let stealth_mode =
             should_stealth_collapse(&cfg, mon_st.fullscreen, mon_st.maximized, self.expanded, has_live_pill);
         let stealth_hidden = stealth_mode && self.openness.value < STEALTH_SWITCH_OPENNESS;
@@ -1800,6 +1818,8 @@ impl IslandInner {
                 } else {
                     (292.0, 42.0)
                 }
+            } else if self.call_active {
+                (264.0, if top_docked { 40.0 } else { 34.0 })
             } else if timer_running {
                 if media_playing {
                     (256.0, if top_docked { 40.0 } else { 34.0 })
@@ -2968,8 +2988,7 @@ impl IslandInner {
             HitAction::ClearShelfFiles => {
                 self.files_offset = 0;
                 if let Ok(mut s) = self.state.lock() {
-                    s.shelf_files.clear();
-                    s.dirty_island = true;
+                    s.clear_shelf_files();
                 }
             }
             HitAction::CopyClipboardItem(idx) => {
@@ -3173,6 +3192,14 @@ impl IslandInner {
                     }
                     None => {}
                 }
+            }
+            HitAction::FocusCallApp(exe_path) => {
+                // Single-instance call apps (Telegram, Viber...) hand a second
+                // launch to the running instance, which shows its window.
+                if !exe_path.trim().is_empty() {
+                    crate::win32::taskbar_ctrl::launch_exe(&exe_path);
+                }
+                self.set_expanded(false, false);
             }
             HitAction::FocusAgent { source, detail } => {
                 let running_apps = self

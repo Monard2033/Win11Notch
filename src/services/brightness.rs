@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,9 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY,
+};
 
 use crate::services::{should_quit, ComGuard};
 use crate::state::{AppState, MonitorBrightnessEntry, NoticeKind};
@@ -35,6 +37,9 @@ pub const MAX_BRIGHTNESS_MONITORS: usize = 3;
 /// Empty `device_name` means broadcast to all monitors (legacy fallback).
 static PENDING_UPDATES: OnceLock<Mutex<Vec<(String, u32)>>> = OnceLock::new();
 static LAST_LOCAL_SET_MS: AtomicU64 = AtomicU64::new(0);
+/// One DDC/CI re-read requested (Island opened). DDC/CI is never polled on a
+/// timer: every I2C transaction closes the monitor's own on-screen menu.
+static DDC_REFRESH: AtomicBool = AtomicBool::new(false);
 static WORKER_THREAD: OnceLock<Mutex<Option<Thread>>> = OnceLock::new();
 
 #[repr(C)]
@@ -109,6 +114,13 @@ pub fn request_set_for(device_name: &str, percent: u32) {
         enqueue_pending(&mut q, device_name, percent);
     }
     LAST_LOCAL_SET_MS.store(now_epoch_ms(), Ordering::Release);
+    wake_worker();
+}
+
+/// Re-read DDC/CI monitors once (e.g. when the Island opens), so changes made
+/// with the monitor's own buttons show up without polling the I2C bus.
+pub fn request_ddc_refresh() {
+    DDC_REFRESH.store(true, Ordering::Release);
     wake_worker();
 }
 
@@ -258,8 +270,9 @@ fn run_loop(state: AppState) {
                     }
                     publish_to_state(&state, &tracked, false);
                 } else {
-                    // Refresh WMI every cycle (1.2s) and DDC/CI every 3rd cycle (3.6s) to avoid I2C spam.
-                    let poll_ddcci = poll_cycle % 3 == 0;
+                    // Refresh WMI every cycle (1.2s). DDC/CI only on request: any
+                    // DDC/CI read closes the monitor's OSD menu within seconds.
+                    let poll_ddcci = DDC_REFRESH.swap(false, Ordering::AcqRel);
                     let wmi_readings = wmi_svc
                         .as_ref()
                         .map(wmi_get_all_brightness)
@@ -432,7 +445,11 @@ fn device_interface_matches_wmi(device_interface_id: &str, wmi_instance: &str) -
         .map(|(prefix, _)| prefix)
         .unwrap_or(wmi_instance)
         .to_ascii_lowercase();
-    !dev_norm.is_empty() && !wmi_norm.is_empty() && (dev_norm == wmi_norm || wmi_norm.starts_with(&dev_norm) || dev_norm.starts_with(&wmi_norm))
+    !dev_norm.is_empty()
+        && !wmi_norm.is_empty()
+        && (dev_norm == wmi_norm
+            || wmi_norm.starts_with(&dev_norm)
+            || dev_norm.starts_with(&wmi_norm))
 }
 
 fn discover_monitors(
@@ -440,10 +457,7 @@ fn discover_monitors(
     dxva: Option<&Dxva2Api>,
 ) -> Vec<TrackedMonitor> {
     let displays = enumerate_displays();
-    let wmi_instances = wmi
-        .as_ref()
-        .map(wmi_get_all_brightness)
-        .unwrap_or_default();
+    let wmi_instances = wmi.as_ref().map(wmi_get_all_brightness).unwrap_or_default();
 
     let mut used_wmi = vec![false; wmi_instances.len()];
     let mut results: Vec<TrackedMonitor> = Vec::with_capacity(MAX_BRIGHTNESS_MONITORS);
@@ -452,10 +466,10 @@ fn discover_monitors(
     for (idx, disp) in displays.iter().enumerate() {
         let display_index = (idx + 1) as u8;
         // 1. Exact WMI match via DeviceID <-> InstanceName (internal laptop panels)
-        if let Some((w_idx, (inst_name, pct))) = wmi_instances
-            .iter()
-            .enumerate()
-            .find(|(wi, (inst, _))| !used_wmi[*wi] && device_interface_matches_wmi(&disp.device_interface_id, inst))
+        if let Some((w_idx, (inst_name, pct))) =
+            wmi_instances.iter().enumerate().find(|(wi, (inst, _))| {
+                !used_wmi[*wi] && device_interface_matches_wmi(&disp.device_interface_id, inst)
+            })
         {
             used_wmi[w_idx] = true;
             results.push(TrackedMonitor {
@@ -662,11 +676,7 @@ fn wmi_get_all_brightness(svc: &IWbemServices) -> Vec<(String, u32)> {
     out
 }
 
-fn wmi_set_brightness(
-    svc: &IWbemServices,
-    target_instance: Option<&str>,
-    percent: u32,
-) -> bool {
+fn wmi_set_brightness(svc: &IWbemServices, target_instance: Option<&str>, percent: u32) -> bool {
     wmi_set_brightness_res(svc, target_instance, percent).unwrap_or(false)
 }
 
@@ -768,7 +778,10 @@ struct Dxva2Api {
 impl Dxva2Api {
     unsafe fn load() -> Option<Self> {
         let hmod = LoadLibraryW(w!("dxva2.dll")).ok()?;
-        let p_num = GetProcAddress(hmod, PCSTR(b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr()))?;
+        let p_num = GetProcAddress(
+            hmod,
+            PCSTR(b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr()),
+        )?;
         let p_phys = GetProcAddress(hmod, PCSTR(b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr()))?;
         let p_get = GetProcAddress(hmod, PCSTR(b"GetMonitorBrightness\0".as_ptr()))?;
         let p_set = GetProcAddress(hmod, PCSTR(b"SetMonitorBrightness\0".as_ptr()))?;
@@ -856,7 +869,8 @@ mod tests {
 
     #[test]
     fn device_interface_matches_wmi_instance_name() {
-        let dev_id = r"\\?\DISPLAY#BOE0CE4#4&2af07c85&1&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let dev_id =
+            r"\\?\DISPLAY#BOE0CE4#4&2af07c85&1&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
         let wmi_inst = r"DISPLAY\BOE0CE4\4&2af07c85&1&UID8388688_0";
         assert!(device_interface_matches_wmi(dev_id, wmi_inst));
         assert!(!device_interface_matches_wmi(

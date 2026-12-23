@@ -17,6 +17,65 @@ use crate::state::{AppState, NoticeKind, ShelfFile};
 
 const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024; // 100 MB safety cap
 
+/// `%APPDATA%\NotchMonard\files_shelf.json`: the parked paths, newest first.
+/// Lives with the config, so it survives restarts and reinstalls.
+fn shelf_store_path() -> PathBuf {
+    crate::config::AppConfig::config_dir().join("files_shelf.json")
+}
+
+/// Parked items from the last session; paths that no longer exist are dropped.
+pub fn load_shelf() -> Vec<ShelfFile> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(shelf_store_path()) else {
+        return Vec::new();
+    };
+    let paths: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let meta = fs::metadata(&path).ok()?;
+            let name = Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            Some(ShelfFile {
+                path,
+                name,
+                size_bytes: meta.len(),
+                is_dir: meta.is_dir(),
+            })
+        })
+        .take(32)
+        .collect()
+}
+
+/// Persist the shelf (atomic replace). Errors are ignored: the shelf still
+/// works in memory.
+pub fn save_shelf(files: &[ShelfFile]) {
+    if cfg!(test) {
+        return;
+    }
+    let dir = crate::config::AppConfig::config_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let Ok(json) = serde_json::to_string_pretty(&paths) else {
+        return;
+    };
+    let path = shelf_store_path();
+    let tmp = dir.join("files_shelf.json.tmp");
+    if fs::write(&tmp, json).is_err() {
+        return;
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
 /// Add a list of file/folder paths to the Files Shelf, reading filesystem metadata.
 pub fn add_paths_to_shelf(state: &AppState, paths: Vec<PathBuf>) {
     if paths.is_empty() {
@@ -191,7 +250,11 @@ fn handle_client(mut stream: TcpStream, state: AppState) {
                     break pos + 4;
                 }
                 if raw.len() > 32 * 1024 {
-                    write_text_response(&mut stream, "431 Request Header Fields Too Large", "Headers too large");
+                    write_text_response(
+                        &mut stream,
+                        "431 Request Header Fields Too Large",
+                        "Headers too large",
+                    );
                     return;
                 }
             }
@@ -251,17 +314,26 @@ fn handle_client(mut stream: TcpStream, state: AppState) {
                 return;
             };
             if shelf_file.is_dir {
-                write_text_response(&mut stream, "400 Bad Request", "Cannot download a directory");
+                write_text_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Cannot download a directory",
+                );
                 return;
             }
             serve_file_download(&mut stream, Path::new(&shelf_file.path), &shelf_file.name);
         }
         ("POST", "/upload") => {
             if content_length == 0 || content_length > MAX_UPLOAD_BYTES {
-                write_text_response(&mut stream, "413 Payload Too Large", "Upload empty or exceeds 100MB limit");
+                write_text_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "Upload empty or exceeds 100MB limit",
+                );
                 return;
             }
-            let Some(body) = read_exact_body(&mut stream, &raw[header_end..], content_length) else {
+            let Some(body) = read_exact_body(&mut stream, &raw[header_end..], content_length)
+            else {
                 write_text_response(&mut stream, "400 Bad Request", "Incomplete upload");
                 return;
             };
@@ -273,7 +345,11 @@ fn handle_client(mut stream: TcpStream, state: AppState) {
                     write_text_response(&mut stream, "400 Bad Request", "No file received");
                 }
             } else {
-                write_text_response(&mut stream, "400 Bad Request", "Expected multipart/form-data");
+                write_text_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Expected multipart/form-data",
+                );
             }
         }
         ("POST", "/text") => {
@@ -281,7 +357,8 @@ fn handle_client(mut stream: TcpStream, state: AppState) {
                 write_text_response(&mut stream, "413 Payload Too Large", "Text too long");
                 return;
             }
-            let Some(body) = read_exact_body(&mut stream, &raw[header_end..], content_length) else {
+            let Some(body) = read_exact_body(&mut stream, &raw[header_end..], content_length)
+            else {
                 write_text_response(&mut stream, "400 Bad Request", "Incomplete body");
                 return;
             };
@@ -324,7 +401,11 @@ fn serve_file_download(stream: &mut TcpStream, path: &Path, filename: &str) {
     let _ = io::copy(&mut file, stream);
 }
 
-fn read_exact_body(stream: &mut TcpStream, already_read: &[u8], content_length: usize) -> Option<Vec<u8>> {
+fn read_exact_body(
+    stream: &mut TcpStream,
+    already_read: &[u8],
+    content_length: usize,
+) -> Option<Vec<u8>> {
     let mut body = Vec::with_capacity(content_length);
     let take = already_read.len().min(content_length);
     body.extend_from_slice(&already_read[..take]);
@@ -344,7 +425,10 @@ fn read_exact_body(stream: &mut TcpStream, already_read: &[u8], content_length: 
 fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     for part in content_type.split(';') {
         let p = part.trim();
-        if let Some(rest) = p.strip_prefix("boundary=").or_else(|| p.strip_prefix("BOUNDARY=")) {
+        if let Some(rest) = p
+            .strip_prefix("boundary=")
+            .or_else(|| p.strip_prefix("BOUNDARY="))
+        {
             return Some(rest.trim_matches('"').to_string());
         }
     }
@@ -427,7 +511,10 @@ fn handle_multipart_upload(body: &[u8], boundary: &str, state: &AppState) -> usi
 
 fn extract_disposition_filename(headers: &str) -> Option<String> {
     for line in headers.lines() {
-        if line.to_ascii_lowercase().starts_with("content-disposition:") {
+        if line
+            .to_ascii_lowercase()
+            .starts_with("content-disposition:")
+        {
             if let Some(idx) = line.find("filename=\"") {
                 let rest = &line[idx + "filename=\"".len()..];
                 if let Some(end) = rest.find('"') {
@@ -443,7 +530,9 @@ fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw);
     let cleaned: String = base
         .chars()
-        .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control())
+        .filter(|&c| {
+            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
+        })
         .collect();
     cleaned.trim().trim_matches('.').to_string()
 }

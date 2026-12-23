@@ -871,6 +871,70 @@ fn render_collapsed_activity(
         return;
     }
 
+    // Priority 1b: Live call (Telegram / Viber / Teams / Skype...)
+    if let Some(ref call) = state.privacy.call {
+        let cy = y + h * 0.5;
+        let pulse = 0.65 + 0.35 * pulse_phase.sin();
+        let green = palette.success;
+        canvas.fill_circle(
+            x + 7.0 * scale,
+            cy,
+            4.5 * scale,
+            green.with_alpha(0.28 * pulse),
+        );
+        canvas.fill_circle(x + 7.0 * scale, cy, 2.8 * scale, green);
+        icons::draw_icon(
+            canvas,
+            IconId::Phone,
+            x + 21.0 * scale,
+            cy,
+            12.0 * scale,
+            green,
+            1.5 * scale,
+        );
+        let elapsed = call.elapsed_label(Local::now().timestamp_millis());
+        let time_w = 54.0 * scale;
+        let label = if call.video {
+            format!("{} · Video call", call.app)
+        } else {
+            format!("{} · Call", call.app)
+        };
+        canvas.draw_text(
+            &label,
+            x + 31.0 * scale,
+            y,
+            (w - 31.0 * scale - time_w).max(10.0),
+            h,
+            font,
+            12.0 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        canvas.draw_text(
+            &elapsed,
+            x + w - time_w,
+            y,
+            time_w - 4.0 * scale,
+            h,
+            font,
+            12.0 * scale,
+            true,
+            green,
+            TextAlign::Right,
+        );
+        if let Some(ref mut list) = hits {
+            list.push(HitRegion {
+                x,
+                y,
+                w,
+                h,
+                action: HitAction::FocusCallApp(call.exe_path.clone()),
+            });
+        }
+        return;
+    }
+
     // Priority 2: Running Timer countdown (+ mini music indicator if playing)
     if state.timer.running {
         let pulse = 0.65 + 0.35 * pulse_phase.sin();

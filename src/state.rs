@@ -223,7 +223,36 @@ pub struct InputLang {
 pub struct PrivacyState {
     pub camera_apps: Vec<String>,
     pub mic_apps: Vec<String>,
+    /// A call app (Telegram, Viber, Teams, Skype...) holding the microphone.
+    pub call: Option<CallInfo>,
 }
+
+/// Live call, inferred from a known call app using the microphone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallInfo {
+    /// Display name ("Telegram").
+    pub app: String,
+    /// Executable path of a desktop app (empty for Store apps).
+    pub exe_path: String,
+    /// Unix ms when the app took the microphone (call start).
+    pub started_unix_ms: i64,
+    /// The same app also has the camera: video call.
+    pub video: bool,
+}
+
+impl CallInfo {
+    /// Elapsed call time as `m:ss` or `h:mm:ss`.
+    pub fn elapsed_label(&self, now_unix_ms: i64) -> String {
+        let secs = ((now_unix_ms - self.started_unix_ms).max(0) / 1000) as u64;
+        let (h, m, s) = (secs / 3600, (secs / 60) % 60, secs % 60);
+        if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
+        } else {
+            format!("{m}:{s:02}")
+        }
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnEntry {
@@ -760,7 +789,7 @@ impl SharedState {
             audio: AudioState::default(),
             stats: SystemStats::default(),
             clipboard: Vec::new(),
-            shelf_files: Vec::new(),
+            shelf_files: crate::services::files_shelf::load_shelf(),
             downloads: Vec::new(),
             notifications: Vec::new(),
             active_notice: None,
@@ -1354,13 +1383,21 @@ impl SharedState {
             self.shelf_files.truncate(32);
         }
         self.dirty_island = true;
+        crate::services::files_shelf::save_shelf(&self.shelf_files);
     }
 
     pub fn remove_shelf_file(&mut self, idx: usize) {
         if idx < self.shelf_files.len() {
             self.shelf_files.remove(idx);
             self.dirty_island = true;
+            crate::services::files_shelf::save_shelf(&self.shelf_files);
         }
+    }
+
+    pub fn clear_shelf_files(&mut self) {
+        self.shelf_files.clear();
+        self.dirty_island = true;
+        crate::services::files_shelf::save_shelf(&self.shelf_files);
     }
 
     /// Insert or update an AI Agent live session by `source`, keeping the most recently
