@@ -118,6 +118,8 @@ struct InUse {
     exe_path: String,
     /// FILETIME (100ns since 1601) when the use started.
     started: u64,
+    /// Capturing process (0 when only the registry reported the use).
+    pid: u32,
 }
 
 fn in_use(capability: &str) -> Vec<InUse> {
@@ -136,6 +138,7 @@ fn in_use(capability: &str) -> Vec<InUse> {
                             name: display_name(&app, true),
                             exe_path: app.replace('#', "\\"),
                             started,
+                            pid: 0,
                         });
                     }
                 }
@@ -150,6 +153,7 @@ fn in_use(capability: &str) -> Vec<InUse> {
                     name: display_name(&sub, false),
                     exe_path: String::new(),
                     started,
+                    pid: 0,
                 });
             }
         }
@@ -182,15 +186,44 @@ fn unix_ms_to_filetime(ms: i64) -> u64 {
     ((ms + 11_644_473_600_000).max(0) as u64) * 10_000
 }
 
-/// When each capturing exe was first seen, so a call keeps its start time.
+/// `%APPDATA%\NotchMonard\capture_seen.json`: when each capturing process
+/// (`path|pid`) was first seen, so a call keeps its real start time across a
+/// restart of NotchMonard.
+fn seen_store_path() -> std::path::PathBuf {
+    crate::config::AppConfig::config_dir().join("capture_seen.json")
+}
+
+/// When each capturing process (`path|pid`) was first seen.
 fn first_seen() -> &'static Mutex<HashMap<String, u64>> {
     static SEEN: std::sync::OnceLock<Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
-    SEEN.get_or_init(|| Mutex::new(HashMap::new()))
+    SEEN.get_or_init(|| {
+        let map = if cfg!(test) {
+            HashMap::new()
+        } else {
+            std::fs::read_to_string(seen_store_path())
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default()
+        };
+        Mutex::new(map)
+    })
+}
+
+fn save_seen(map: &HashMap<String, u64>) {
+    if cfg!(test) {
+        return;
+    }
+    let dir = crate::config::AppConfig::config_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        if let Ok(json) = serde_json::to_string(map) {
+            let _ = std::fs::write(seen_store_path(), json);
+        }
+    }
 }
 
 /// Processes with an active session on any microphone (needs COM on this thread).
 fn active_capture_sessions() -> Vec<InUse> {
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, u32)> = Vec::new();
     unsafe {
         let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -223,8 +256,8 @@ fn active_capture_sessions() -> Vec<InUse> {
                     continue;
                 }
                 if let Some(path) = process_path(pid) {
-                    if !paths.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
-                        paths.push(path);
+                    if !paths.iter().any(|(p, _)| p.eq_ignore_ascii_case(&path)) {
+                        paths.push((path, pid));
                     }
                 }
             }
@@ -234,11 +267,19 @@ fn active_capture_sessions() -> Vec<InUse> {
     let Ok(mut seen) = first_seen().lock() else {
         return Vec::new();
     };
-    seen.retain(|k, _| paths.iter().any(|p| p.to_ascii_lowercase() == *k));
-    paths
+    let key = |path: &str, pid: u32| format!("{}|{pid}", path.to_ascii_lowercase());
+    let before = seen.len();
+    seen.retain(|k, _| paths.iter().any(|(p, pid)| key(p, *pid) == *k));
+    let mut changed = seen.len() != before;
+    let list = paths
         .into_iter()
-        .map(|path| {
-            let started = *seen.entry(path.to_ascii_lowercase()).or_insert(now);
+        .map(|(path, pid)| {
+            let k = key(&path, pid);
+            if !seen.contains_key(&k) {
+                seen.insert(k.clone(), now);
+                changed = true;
+            }
+            let started = seen[&k];
             let name = std::path::Path::new(&path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -247,9 +288,14 @@ fn active_capture_sessions() -> Vec<InUse> {
                 name,
                 exe_path: path,
                 started,
+                pid,
             }
         })
-        .collect()
+        .collect();
+    if changed {
+        save_seen(&seen);
+    }
+    list
 }
 
 /// Registry entries plus live WASAPI capture sessions, one per app.
@@ -309,12 +355,97 @@ fn detect_call(mic: &[InUse], cam: &[InUse]) -> Option<CallInfo> {
         .filter(|u| call_app_name(&u.name).is_some())
         .max_by_key(|u| u.started)?;
     let app = call_app_name(&u.name)?;
+    let (window, peer) = call_window(u.pid, app);
     Some(CallInfo {
         app: app.to_string(),
         exe_path: u.exe_path.clone(),
+        pid: u.pid,
+        window,
+        peer,
         started_unix_ms: filetime_to_unix_ms(u.started),
         video: cam.iter().any(|c| call_app_name(&c.name) == Some(app)),
     })
+}
+
+/// The call's own window and the peer's name from its title. Call apps
+/// (Telegram, Viber...) open the call in a second, smaller top-level window
+/// titled with the contact; with a single window, that window is used.
+fn call_window(pid: u32, app: &str) -> (isize, String) {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+    struct Ctx {
+        pid: u32,
+        found: Vec<(isize, i64, bool, String)>,
+    }
+    unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+        if wpid != ctx.pid || !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            4,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        let iconic = IsIconic(hwnd).as_bool();
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let area = ((r.right - r.left) as i64) * ((r.bottom - r.top) as i64);
+        if !iconic && area < 200 * 150 {
+            return BOOL(1);
+        }
+        ctx.found.push((hwnd.0 as isize, area, iconic, title));
+        BOOL(1)
+    }
+    if pid == 0 {
+        return (0, String::new());
+    }
+    let mut ctx = Ctx { pid, found: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    match ctx.found.len() {
+        0 => (0, String::new()),
+        1 => (ctx.found[0].0, String::new()),
+        _ => {
+            // Smallest restored window = the call window (the main one is larger).
+            let pick = ctx
+                .found
+                .iter()
+                .filter(|w| !w.2)
+                .min_by_key(|w| w.1)
+                .or_else(|| ctx.found.first())
+                .cloned()
+                .unwrap_or_default();
+            let title = pick.3.trim().trim_start_matches('\u{200e}').trim().to_string();
+            let peer = if title.to_ascii_lowercase().contains(&app.to_ascii_lowercase()) {
+                String::new()
+            } else {
+                title
+            };
+            (pick.0, peer)
+        }
+    }
 }
 
 pub fn poll() -> PrivacyState {
@@ -384,6 +515,6 @@ mod tests {
             133_485_408_000_000_000
         );
         let p = poll();
-        eprintln!("privacy now: cam={:?} mic={:?}", p.camera_apps, p.mic_apps);
+        eprintln!("privacy now: cam={:?} mic={:?} call={:?}", p.camera_apps, p.mic_apps, p.call);
     }
 }

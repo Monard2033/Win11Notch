@@ -894,11 +894,7 @@ fn render_collapsed_activity(
         );
         let elapsed = call.elapsed_label(Local::now().timestamp_millis());
         let time_w = 54.0 * scale;
-        let label = if call.video {
-            format!("{} · Video call", call.app)
-        } else {
-            format!("{} · Call", call.app)
-        };
+        let label = call.label();
         canvas.draw_text(
             &label,
             x + 31.0 * scale,
@@ -929,7 +925,11 @@ fn render_collapsed_activity(
                 y,
                 w,
                 h,
-                action: HitAction::FocusCallApp(call.exe_path.clone()),
+                action: HitAction::FocusCall {
+                    window: call.window,
+                    pid: call.pid,
+                    exe_path: call.exe_path.clone(),
+                },
             });
         }
         return;
@@ -1792,6 +1792,10 @@ fn render_collapsed_notice(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
+/// Height (logical px) of the live-call strip under the Notifications tab bar;
+/// that tab grows by `CALL_STRIP_H + 6` while a call is active.
+pub(super) const CALL_STRIP_H: f32 = 34.0;
+
 fn render_expanded_content(
     canvas: &Canvas<'_>,
     x: f32,
@@ -1836,6 +1840,93 @@ fn render_expanded_content(
         (0.75 * scale).max(0.5),
         palette.ink(0.08),
     );
+
+    // 1b. Live call strip on the Notifications tab: one click brings the call
+    // window forward.
+    let mut div_y = div_y;
+    let call = state
+        .privacy
+        .call
+        .as_ref()
+        .filter(|_| state.active_tab == IslandTab::Notifications);
+    if let Some(call) = call {
+        let sh = CALL_STRIP_H * scale;
+        let sy = div_y + 6.0 * scale;
+        let sx = x + 2.0 * scale;
+        let sw = (w - 4.0 * scale).max(40.0);
+        let green = palette.success;
+        let hovered = hover_pos.is_some_and(|(hx, hy)| hx >= sx && hx <= sx + sw && hy >= sy && hy <= sy + sh);
+        canvas.fill_rounded_rect(
+            sx,
+            sy,
+            sw,
+            sh,
+            sh * 0.5,
+            sh * 0.5,
+            green.with_alpha(if hovered { 0.24 } else { 0.15 }),
+        );
+        let cy = sy + sh * 0.5;
+        let pulse = 0.65 + 0.35 * view.pulse_phase.sin();
+        canvas.fill_circle(sx + 14.0 * scale, cy, 4.5 * scale, green.with_alpha(0.30 * pulse));
+        canvas.fill_circle(sx + 14.0 * scale, cy, 2.8 * scale, green);
+        icons::draw_icon(canvas, IconId::Phone, sx + 30.0 * scale, cy, 13.0 * scale, green, 1.5 * scale);
+        let btn_w = 64.0 * scale;
+        let time_w = 58.0 * scale;
+        let text_x = sx + 42.0 * scale;
+        canvas.draw_text(
+            &call.label(),
+            text_x,
+            sy,
+            (sw - (text_x - sx) - time_w - btn_w - 8.0 * scale).max(10.0),
+            sh,
+            font,
+            12.5 * scale,
+            true,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        canvas.draw_text(
+            &call.elapsed_label(Local::now().timestamp_millis()),
+            sx + sw - btn_w - time_w - 6.0 * scale,
+            sy,
+            time_w,
+            sh,
+            font,
+            12.5 * scale,
+            true,
+            green,
+            TextAlign::Right,
+        );
+        let bxx = sx + sw - btn_w - 4.0 * scale;
+        let bh2 = sh - 8.0 * scale;
+        canvas.fill_rounded_rect(bxx, sy + 4.0 * scale, btn_w, bh2, bh2 * 0.5, bh2 * 0.5, green.with_alpha(if hovered { 0.95 } else { 0.80 }));
+        canvas.draw_text(
+            "Show",
+            bxx,
+            sy + 4.0 * scale,
+            btn_w,
+            bh2,
+            font,
+            11.5 * scale,
+            true,
+            Rgba::new(1.0, 1.0, 1.0, 1.0),
+            TextAlign::Center,
+        );
+        if let Some(ref mut list) = hits {
+            list.push(HitRegion {
+                x: sx,
+                y: sy,
+                w: sw,
+                h: sh,
+                action: HitAction::FocusCall {
+                    window: call.window,
+                    pid: call.pid,
+                    exe_path: call.exe_path.clone(),
+                },
+            });
+        }
+        div_y = sy + sh;
+    }
 
     // 2. Active Tab Body (smooth iOS/macOS easeOutCubic slide + fade)
     let bx = x + 2.0 * scale;

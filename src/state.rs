@@ -234,6 +234,12 @@ pub struct CallInfo {
     pub app: String,
     /// Executable path of a desktop app (empty for Store apps).
     pub exe_path: String,
+    /// Capturing process (0 if unknown).
+    pub pid: u32,
+    /// The call's own window (0 if not found).
+    pub window: isize,
+    /// Contact / meeting name from the call window's title (may be empty).
+    pub peer: String,
     /// Unix ms when the app took the microphone (call start).
     pub started_unix_ms: i64,
     /// The same app also has the camera: video call.
@@ -241,6 +247,16 @@ pub struct CallInfo {
 }
 
 impl CallInfo {
+    /// "Telegram · Victor" (or "Telegram · Call" without a peer name).
+    pub fn label(&self) -> String {
+        let kind = if self.video { "Video call" } else { "Call" };
+        if self.peer.is_empty() {
+            format!("{} · {kind}", self.app)
+        } else {
+            format!("{} · {}", self.app, self.peer)
+        }
+    }
+
     /// Elapsed call time as `m:ss` or `h:mm:ss`.
     pub fn elapsed_label(&self, now_unix_ms: i64) -> String {
         let secs = ((now_unix_ms - self.started_unix_ms).max(0) / 1000) as u64;
@@ -252,7 +268,6 @@ impl CallInfo {
         }
     }
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnEntry {

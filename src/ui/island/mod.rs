@@ -289,8 +289,12 @@ pub(super) enum HitAction {
     ScratchCopy,
     ScratchClear,
     ScratchSave,
-    /// Bring the app of the live call forward (desktop exe path).
-    FocusCallApp(String),
+    /// Bring the live call's window (or its app) forward.
+    FocusCall {
+        window: isize,
+        pid: u32,
+        exe_path: String,
+    },
     // Agents
     FocusAgent {
         source: String,
@@ -1782,7 +1786,12 @@ impl IslandInner {
                 IslandTab::Controls => 236.0,
                 _ => 228.0,
             };
-            (base_w * open_scale, base_h * open_scale)
+            let call_h = if self.call_active && active_tab == IslandTab::Notifications {
+                surface::CALL_STRIP_H + 6.0
+            } else {
+                0.0
+            };
+            (base_w * open_scale, (base_h + call_h) * open_scale)
         } else if stealth_hidden {
             (120.0, 22.0)
         } else {
@@ -3193,10 +3202,20 @@ impl IslandInner {
                     None => {}
                 }
             }
-            HitAction::FocusCallApp(exe_path) => {
-                // Single-instance call apps (Telegram, Viber...) hand a second
-                // launch to the running instance, which shows its window.
-                if !exe_path.trim().is_empty() {
+            HitAction::FocusCall {
+                window,
+                pid,
+                exe_path,
+            } => {
+                use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+                let hwnd = windows::Win32::Foundation::HWND(window as *mut core::ffi::c_void);
+                if window != 0 && unsafe { IsWindow(hwnd).as_bool() } {
+                    crate::win32::taskbar_ctrl::focus_hwnd_force(hwnd);
+                } else if pid != 0 {
+                    crate::win32::taskbar_ctrl::activate_background_app(pid, &exe_path);
+                } else if !exe_path.trim().is_empty() {
+                    // Single-instance call apps hand a second launch to the
+                    // running instance, which shows its window.
                     crate::win32::taskbar_ctrl::launch_exe(&exe_path);
                 }
                 self.set_expanded(false, false);
@@ -3776,6 +3795,15 @@ impl IslandInner {
 /// mirroring `surface::render_collapsed_content` priority order.
 fn target_tab_for_collapsed_state(s: &SharedState) -> Option<IslandTab> {
     let now = Instant::now();
+    // Live call pill: open on Notifications, where its "Show" strip lives.
+    if s.privacy.call.is_some()
+        && !s
+            .active_notice
+            .as_ref()
+            .is_some_and(|n| n.expires_at > now)
+    {
+        return Some(IslandTab::Notifications);
+    }
     // Priority 1: Live notice / toast / HUD
     if let Some(ref notice) = s.active_notice {
         if notice.expires_at > now {
