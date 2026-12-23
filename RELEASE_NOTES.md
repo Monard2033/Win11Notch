@@ -1,4 +1,4 @@
-## Win11Notch v0.5.8
+## Win11Notch v0.6.0
 
 Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Detachable & Top-Bar-Dockable Taskbar**, and **Desktop Utility Suite** built in pure Rust + Win32 + Direct2D/DirectWrite.
 
@@ -6,7 +6,19 @@ Fast, ultra-low-RAM native **Windows 11 Dynamic Island / MacBook Notch**, **Deta
 
 ---
 
-### What's New in v0.5.8
+### What's New in v0.6.0
+
+- **Live Call Pill & Notifications Call Strip (`src/services/privacy.rs`, `src/ui/island/`):**
+  - Known calling apps (Telegram, Viber, Teams, Skype, WhatsApp, Discord, Zoom, etc.) actively capturing the microphone now display a live call pill with elapsed duration in the collapsed notch.
+  - The pill names the peer from the call window's title (e.g. `"Telegram · Victor Starshiy"`); clicking brings that call window forward (falling back to the app's main window or relaunching it), and hovering opens the Island on the **Notifications** tab.
+  - Added a live-call strip with a **Show** button on the **Notifications** tab.
+  - Reads microphone capture directly from live WASAPI capture sessions (also feeding privacy dots) since `CapabilityAccessManager` can stop updating, and persists call start times in `%APPDATA%\NotchMonard\capture_seen.json` (keyed by exe and PID) so restarts no longer reset call duration.
+- **Persistent Files Shelf (`src/services/files_shelf.rs`):**
+  - Parked file paths now persist across restarts and reinstalls in `%APPDATA%\NotchMonard\files_shelf.json` (missing paths are automatically dropped on load).
+- **Stop DDC/CI Brightness Polling (`src/services/brightness.rs`):**
+  - DDC/CI monitors are no longer polled every 3.6s (I2C reads repeatedly closed the monitor's own OSD menu). Brightness is now re-read at startup, on display topology changes, and when the Island opens.
+
+### Previous Highlights (v0.5.8)
 
 - **Reliable SMTC Album Art Fetching (`src/services/media.rs`):**
   - Added automatic delayed thumbnail retries (`650ms` interval, up to 15 attempts) plus a `1.6s` post-change re-check so Chromium/Brave YouTube album art updates seamlessly instead of getting stuck on the browser fallback icon.
